@@ -247,6 +247,9 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         /// A `>` right before another `>`: the first half of `>>`, `>>>`, `>>=`,
         /// or a type argument list closing right before another.
         GT_JOINED = ">joined",
+        /// A `>` no operand can follow, so it closes a type argument list:
+        /// `expectTypeOf(fn<T>)`, `fn<T>.prop`, `const x = fn<T>;`.
+        GT_END = ">end",
         BANG = "!",
         TILDE = "~",
         PLUS = "+",
@@ -431,6 +434,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
     _decorator_path: precedence _name {
         postfix "." _property_name => member_expression,
         postfix arguments => call_expression,
+        postfix &(type_arguments arguments) type_arguments arguments => call_expression,
     },
 
     _signature: [type_parameters] formal_parameters [type_annotation_return],
@@ -504,6 +508,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         postfix arguments => call_expression,
         postfix template_string => call_expression,
         postfix &(type_arguments (arguments | template_string)) type_arguments (arguments | template_string) => call_expression,
+        postfix &(_ended_type_arguments) type_arguments => instantiation_expression,
         postfix "." (_property_name | PRIVATE) => member_expression,
         postfix "?." (_property_name | PRIVATE) => member_expression,
         postfix "?." arguments => call_expression,
@@ -539,6 +544,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         postfix arguments => call_expression,
         postfix template_string => call_expression,
         postfix &(type_arguments (arguments | template_string)) type_arguments (arguments | template_string) => call_expression,
+        postfix &(_ended_type_arguments) type_arguments => instantiation_expression,
         postfix "." (_property_name | PRIVATE) => member_expression,
         postfix "?." (_property_name | PRIVATE) => member_expression,
         postfix "?." arguments => call_expression,
@@ -587,7 +593,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
     /// A `{` after `=>` opens a block: the expression form starts with no `{`.
     _arrow_body: statement_block | &("async" "function") function_expression | &("function") function_expression | class | _expression_st,
     function_expression: ["async"] "function" ["*"] [_name] _signature statement_block,
-    class: decorator* "class" [_name] [variance_type_parameters] [LINE_END] [class_heritage] class_body,
+    class: decorator* "class" [_class_name] [variance_type_parameters] [LINE_END] [class_heritage] class_body,
     parenthesized_expression: "(" _expressions ")",
     /// A template literal: its opening backtick, its text and one node per
     /// substitution, then the closing backtick. `` `plain` `` is this node with
@@ -675,7 +681,8 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         | type_parameter,
     type_parameter: ["const"] ["in"] _name ["extends" _type] ["=" _type],
     type_arguments: "<" (_type %? ",") _gt,
-    _gt: ">" | GT_JOINED,
+    _ended_type_arguments: "<" (_type %? ",") GT_END,
+    _gt: ">" | GT_END | GT_JOINED,
 
     _type: precedence _primary_type {
         cond: postfix "extends" _type@union "?" _type ":" _type => conditional_type,
@@ -715,7 +722,7 @@ rust_graph_deep::grammar! { TYPESCRIPT {
     _tuple_element: &(["..."] _name ["?"] ":") named_tuple_member | rest_type | _type ["?"],
     named_tuple_member: ["..."] _name ["?"] ":" _type,
     rest_type: "..." _type,
-    type_query: "typeof" (_entity_name | _dynamic_import) [type_arguments],
+    type_query: "typeof" (("this" ("." _property_name)*) | _entity_name | _dynamic_import) [type_arguments],
     infer_type: "infer" _name,
     literal_type: STRING | NUMBER | "-" NUMBER,
     _type_path: precedence _type_name {
@@ -745,6 +752,14 @@ rust_graph_deep::grammar! { TYPESCRIPT {
         IDENT | "async" | "get" | "set" | "static" | "of" | "from" | "as" | "type" | "interface"
         | "namespace" | "module" | "declare" | "abstract" | "readonly" | "public" | "private"
         | "protected" | "implements" | "keyof" | "infer" | "is" | "asserts" | "unique"
+        | "satisfies" | "override" | "accessor" | "global",
+    /// A class expression's optional name: omits `"implements"` so
+    /// `class implements Foo { ... }` parses as an anonymous class with an
+    /// implements clause instead of consuming `"implements"` as the class name.
+    _class_name:
+        IDENT | "async" | "get" | "set" | "static" | "of" | "from" | "as" | "type" | "interface"
+        | "namespace" | "module" | "declare" | "abstract" | "readonly" | "public" | "private"
+        | "protected" | "keyof" | "infer" | "is" | "asserts" | "unique"
         | "satisfies" | "override" | "accessor" | "global",
     /// A type's name: not the words that start a type operator.
     _type_name:
@@ -1300,7 +1315,7 @@ fn lex_jsx_tag(c: &mut Cursor) -> Kind {
         let kind = lex(c, false);
         match kind {
             LT => jsx_update(index, |frame| frame.angles += 1),
-            GT | GT_JOINED => jsx_update(index, |frame| frame.angles = frame.angles.saturating_sub(1)),
+            GT | GT_END | GT_JOINED => jsx_update(index, |frame| frame.angles = frame.angles.saturating_sub(1)),
             LINE_END => return WHITESPACE,
             _ => {}
         }
@@ -1535,7 +1550,7 @@ fn operator(c: &mut Cursor) -> Kind {
         (b'<', _, _) => (LT, 1),
         (b'>', b'>', _) => (GT_JOINED, 1),
         (b'>', b'=', _) => (GE, 2),
-        (b'>', _, _) => (GT, 1),
+        (b'>', _, _) => (greater(c), 1),
         (b'~', _, _) => (TILDE, 1),
         (b'+', b'+', _) => (INCREMENT, 2),
         (b'+', b'=', _) => (PLUS_EQ, 2),
@@ -1570,3 +1585,32 @@ fn operator(c: &mut Cursor) -> Kind {
     kind
 }
 
+
+/// The kind of a `>` that no `>` or `=` follows: `GT_END` when the next
+/// significant byte cannot start an expression operand, so `fn<T>)`, `fn<T>.x`,
+/// `fn<T>;`, etc. can be recognized as instantiation expressions even across
+/// delimiter-firewall boundaries.
+fn greater(c: &Cursor) -> Kind {
+    let rest = code_after(c, 1);
+    match rest.first().copied().unwrap_or(0) {
+        b')' | b',' | b';' | b']' | b'}' | b':' | 0 => GT_END,
+        b'.' if !rest.get(1).is_some_and(u8::is_ascii_digit) => GT_END,
+        b'?' if rest.get(1) == Some(&b'.') && !rest.get(2).is_some_and(u8::is_ascii_digit) => GT_END,
+        _ => GT,
+    }
+}
+
+/// The source after `ahead`, from the first byte that is code (skipping ASCII
+/// whitespace and line/block comments).
+fn code_after<'s>(c: &Cursor<'s>, ahead: usize) -> &'s [u8] {
+    let mut rest = c.rest().get(ahead..).unwrap_or(&[]).trim_ascii_start();
+    loop {
+        let close: &[u8] = match rest {
+            [b'/', b'/', ..] => b"\n",
+            [b'/', b'*', ..] => b"*/",
+            _ => return rest,
+        };
+        let end = rest[2..].windows(close.len()).position(|bytes| bytes == close);
+        rest = end.map_or(&[][..], |end| &rest[2 + end + close.len()..]).trim_ascii_start();
+    }
+}

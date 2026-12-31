@@ -3,8 +3,51 @@
 use super::*;
 
 
+#[inline]
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else { return true; };
+    let n = needle.len();
+    if haystack.len() < n { return false; }
+    let mut i = 0;
+    let limit = haystack.len() - n;
+    while i <= limit {
+        let Some(off) = haystack[i..=limit].iter().position(|&b| b == first) else { return false; };
+        let at = i + off;
+        if &haystack[at..at + n] == needle { return true; }
+        i = at + 1;
+    }
+    false
+}
+
+/// Fast byte pre-check for `callee.method!(` so `if (!(x))` does not trigger
+/// the slow line-scan path.
+#[inline]
+fn has_non_null_call(haystack: &[u8]) -> bool {
+    let mut i = 1;
+    while i + 1 < haystack.len() {
+        let Some(off) = haystack[i..haystack.len() - 1].iter().position(|&b| b == b'!') else { return false; };
+        let at = i + off;
+        if haystack[at + 1] == b'(' {
+            let prev = haystack[at - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+                return true;
+            }
+        }
+        i = at + 1;
+    }
+    false
+}
+
 impl<'a> Walker<'a> {
     pub(crate) fn augment_typescript_r45(&mut self) {
+        if self.src.is_empty() || self.facts.symbols.is_empty() { return; }
+        if !bytes_contain(self.src, b"= class implements ")
+            && !bytes_contain(self.src, b"new (class extends ")
+            && !bytes_contain(self.src, b": typeof ")
+            && !has_non_null_call(self.src)
+        {
+            return;
+        }
         let text = String::from_utf8_lossy(self.src);
         let lines: Vec<&str> = text.lines().collect();
         let n_lines = lines.len();
