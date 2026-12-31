@@ -315,6 +315,7 @@ impl Shaper {
             };
             if rest.iter().all(annotates) {
                 self.judged[*start] = true;
+                self.declares(start + 1);
                 for part in rest {
                     self.mark(part.1, QUALIFIER);
                 }

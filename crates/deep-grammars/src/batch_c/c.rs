@@ -224,7 +224,7 @@ rust_graph_deep::grammar! { C {
     /// The semicolon is optional: `E(ENOTEMPTY, "Directory not empty")` is a
     /// whole macro statement of its own in musl's `__strerror.h`, and requiring
     /// the `;` made every one of its 95 lines an error.
-    macro_call_statement: IDENT arguments _qualifying_macro* [";"],
+    macro_call_statement: IDENT (PARAMETERS parameter_list | arguments) _qualifying_macro* [";"],
     /// `GUARD(1, 2)`: a macro that is a statement, a member or an item and has
     /// no `;` of its own.
     macro_line: IDENT [arguments | PARAMETERS parameter_list],
@@ -322,7 +322,9 @@ rust_graph_deep::grammar! { C {
     /// `__asm__ __volatile__ ("..." : "=m"(x) : : "memory");`. The template and
     /// each operand are string literals, so the colons are separators rather
     /// than punctuation the expression grammar would have to swallow.
-    asm_statement: "asm" _asm_qualifier* (asm_body | IDENT+) ";",
+    /// Alternative bodies across `#if`/`#else` appear consecutively because
+    /// directives are trivia.
+    asm_statement: "asm" _asm_qualifier* (asm_body+ | IDENT+) ";",
     _asm_qualifier: "volatile" | "inline" | "goto",
     asm_body: "(" [asm_template] _asm_operand_list* ")",
     /// A template is string literals with macros spliced between them:
@@ -1137,6 +1139,10 @@ mod kinds {
             ("enum color { COLORS(ENTRY) LAST };", "arguments", "(ENTRY)"),
             ("void f(void) { x = (word)(unsigned char)in[3]; }", "user_cast_expression", "(word)(unsigned char)in[3]"),
             ("int f(int a) {\n#if A\n  if (a &&\n#else\n  if (!a &&\n#endif\n      ready) return 1;\n}\n", "return_statement", "return 1;"),
+            ("NORETURN(void *dln_load(const char *));", "macro_call_statement", "NORETURN(void *dln_load(const char *));"),
+            ("NOINLINE(struct ctx *current_ctx(void));", "macro_call_statement", "NOINLINE(struct ctx *current_ctx(void));"),
+            ("void f(void) { __asm__ __volatile__ (\"flushw\" : : : \"%o7\") (\"ta 0x03\"); }", "asm_statement", "__asm__ __volatile__ (\"flushw\" : : : \"%o7\") (\"ta 0x03\");"),
+            ("#if 0\nDate: Wed, 24 Apr 91 — prose!\n#endif\nint ok(void) { return 1; }\n", "return_statement", "return 1;"),
         ] {
             let mut workspace = Workspace::default();
             workspace.parse(src.as_bytes(), &C, &Budget::default()).unwrap();
