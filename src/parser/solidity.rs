@@ -47,8 +47,9 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_solidity(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
+        let raw = cut(self.src);
+        let (mut toks, mut line) = (Vec::with_capacity(raw.len()), 1);
+        for token in raw {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
             }

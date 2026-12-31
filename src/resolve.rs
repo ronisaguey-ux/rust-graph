@@ -2802,6 +2802,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         return bound(row, Tag::Extracted, "this-constructor", false);
                     }
                 }
+                // In Solidity `self` is not a keyword and is the standard
+                // parameter name in library functions, so `self.f()` may call
+                // a `using ... for ...` attached function.
+                if facts.tag == "SOL" {
+                    let var_class = facts.vars.iter().find(|(var, _)| var == "self").map(|(_, class)| class.as_str());
+                    return self.attached(file, facts, var_class, parts[1]);
+                }
                 return Outcome::Unknown;
             }
             // `this.m()` in a static block has no class frame of its own:
@@ -2816,6 +2823,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 if let Some((row, strategy)) = self.typed_method(file, facts, &var, parts[2]) {
                     return bound(row, Tag::Inferred, strategy, false);
                 }
+            }
+            if facts.tag == "SOL" && parts.len() > 1 {
+                let var_class = (parts.len() == 2)
+                    .then(|| facts.vars.iter().find(|(var, _)| var == "self").map(|(_, class)| class.as_str()))
+                    .flatten();
+                return self.attached(file, facts, var_class, parts[parts.len() - 1]);
             }
             return Outcome::Unknown;
         }
