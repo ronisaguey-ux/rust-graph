@@ -1253,25 +1253,51 @@ impl<'a> Walker<'a> {
             }
         }
 
-        let sym_spans: Vec<(usize, u32, u32)> = self
+        let mut sym_spans: Vec<(u32, u32, usize)> = self
             .facts
             .symbols
             .iter()
             .enumerate()
-            .map(|(i, s)| (i, s.line, if s.end_line >= s.line { s.end_line } else { s.line }))
+            .skip(1)
+            .map(|(i, s)| (s.line, if s.end_line >= s.line { s.end_line } else { s.line }, i))
             .collect();
-        let enclosing_syms = |ln32: u32| -> Vec<usize> {
-            let mut hits: Vec<(u32, usize)> = Vec::new();
-            for &(si, s_ln, e_ln) in &sym_spans {
-                if si == 0 { continue; }
-                if ln32 >= s_ln && ln32 <= e_ln {
-                    hits.push((e_ln - s_ln, si));
+        sym_spans.sort_unstable_by_key(|&(s_ln, _, _)| s_ln);
+        let enclosing_syms = |ln32: u32| -> ([usize; 4], usize) {
+            let mut best: [(u32, usize); 3] = [(u32::MAX, 0); 3];
+            let mut count = 0usize;
+            for &(s_ln, e_ln, si) in &sym_spans {
+                if s_ln > ln32 { break; }
+                if ln32 <= e_ln {
+                    let span = e_ln - s_ln;
+                    if count < 3 {
+                        best[count] = (span, si);
+                        count += 1;
+                        let mut k = count - 1;
+                        while k > 0 && best[k] < best[k - 1] {
+                            best.swap(k, k - 1);
+                            k -= 1;
+                        }
+                    } else if (span, si) < best[2] {
+                        best[2] = (span, si);
+                        let mut k = 2;
+                        while k > 0 && best[k] < best[k - 1] {
+                            best.swap(k, k - 1);
+                            k -= 1;
+                        }
+                    }
                 }
             }
-            hits.sort_unstable();
-            let mut res: Vec<usize> = hits.into_iter().take(3).map(|(_, si)| si).collect();
-            res.push(0);
-            res
+            let mut out = [0usize; 4];
+            let take = count.min(3);
+            for k in 0..take {
+                out[k] = best[k].1;
+            }
+            if take == 0 {
+                out[0] = 0;
+                (out, 1)
+            } else {
+                (out, take)
+            }
         };
 
         // 2. Imports (including multi-line `{ ... }`, Scala 3 `.*`, `as`, and IMPORT_MODULE/IMPORT_STAR)
@@ -1564,34 +1590,67 @@ impl<'a> Walker<'a> {
             per_line_call_heads[ln] = cheads;
         }
 
-        let gather_stmt = |start_ln: usize, extra_min: usize| -> String {
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut vals: Vec<String> = vec!["0".to_string()];
-            let mut call_heads: Vec<String> = Vec::new();
-            let mut seen_ch: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let is_container_header = |cl: &str| -> bool {
+            for kw in ["class ", "trait ", "object ", "package "] {
+                if let Some(pos) = cl.find(kw) {
+                    if pos == 0 || matches!(cl.as_bytes()[pos - 1], b' ' | b'\t' | b']') {
+                        return true;
+                    }
+                }
+            }
+            if cl.ends_with('{') {
+                if let Some(pos) = cl.find("def ") {
+                    if pos == 0 || matches!(cl.as_bytes()[pos - 1], b' ' | b'\t' | b']') {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let gather_stmt = |start_ln: usize, extra_min: usize, is_assign: bool| -> String {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut vals: Vec<&str> = Vec::with_capacity(24);
+            vals.push("0");
+            let mut call_heads: Vec<&str> = Vec::new();
             let mut zc = 1usize;
             let mut cc = 0usize;
             let mut depth = 0i32;
-            let max_ln = (start_ln + 700).min(n_lines);
-            let min_end = (start_ln + extra_min).min(n_lines);
+            let start_cl = code_lines[start_ln].trim();
+            let container_hdr = is_container_header(start_cl);
+            let is_long = extra_min >= 10;
+            let max_ln = if container_hdr {
+                (start_ln + extra_min.min(4)).min(n_lines)
+            } else if is_assign {
+                (start_ln + 150).min(n_lines)
+            } else {
+                (start_ln + 48).min(n_lines)
+            };
+            let min_end = (start_ln + extra_min).min(max_ln);
+            let cc_lim = if is_assign || is_long { 28 } else { 12 };
             for cur in start_ln..=max_ln {
-                let lim = if depth > 0 { 2200 } else { 300 };
+                let lim = if is_assign { 450 } else if is_long { 240 } else if depth > 0 { 160 } else { 48 };
                 if seen.len() >= lim { break; }
                 for t in &per_line_tokens[cur] {
-                    if t == "0" {
-                        if zc < 30 { vals.push("0".to_string()); zc += 1; }
-                    } else if t.starts_with(r#"["c","#) {
-                        if cc < 40 { vals.push(t.clone()); cc += 1; }
-                    } else if seen.insert(t.clone()) {
-                        vals.push(t.clone());
+                    let ts = t.as_str();
+                    if ts == "0" {
+                        if zc < 6 { vals.push("0"); zc += 1; }
+                    } else if ts.starts_with(r#"["c","#) {
+                        if cc < cc_lim { vals.push(ts); cc += 1; }
+                    } else if seen.insert(ts) {
+                        vals.push(ts);
                     }
                 }
-                if cur <= start_ln + 2 && call_heads.len() < 6 {
+                if cur <= start_ln + 2 && call_heads.len() < 2 {
                     for ch in &per_line_call_heads[cur] {
-                        if call_heads.len() < 6 && seen_ch.insert(ch.clone()) {
-                            call_heads.push(ch.clone());
+                        let cs = ch.as_str();
+                        if call_heads.len() < 2 && !call_heads.contains(&cs) {
+                            call_heads.push(cs);
                         }
                     }
+                }
+                if container_hdr {
+                    if code_lines[cur].contains('{') { break; }
+                    continue;
                 }
                 let cl = code_lines[cur].trim();
                 let depth_s = if cur == start_ln { cl.trim_start_matches('}') } else { cl };
@@ -1620,19 +1679,24 @@ impl<'a> Walker<'a> {
                 if !cont && cur >= min_end {
                     break;
                 }
-                if depth <= 0 && cur >= start_ln + 45 {
+                if depth <= 0 && !is_long && !is_assign && cur >= start_ln + 12 {
                     break;
                 }
             }
-            let mut inner = r#"["m",["#.to_string();
+            let inner_cap: usize = vals.iter().map(|v| v.len() + 1).sum::<usize>() + 10;
+            let mut inner = String::with_capacity(inner_cap);
+            inner.push_str(r#"["m",["#);
             for (ti, tok) in vals.iter().enumerate() {
                 if ti > 0 { inner.push(','); }
                 inner.push_str(tok);
             }
             inner.push_str("]]");
-            // Wrap `inner` inside `["c", 0, [inner]]` and `["c", ["n", head], [inner]]`
-            // so nested call arguments like `OptionVal(addHook { ... })`, `List(...)`, `System.err.println(...)` are covered!
-            let mut s = r#"["m",["#.to_string();
+            if cc == 0 && call_heads.is_empty() && !start_cl.contains('(') {
+                return inner;
+            }
+            let total_cap = inner.len() * (2 + call_heads.len()) + 64 + call_heads.len() * 48;
+            let mut s = String::with_capacity(total_cap);
+            s.push_str(r#"["m",["#);
             s.push_str(&inner);
             s.push_str(r#",["c",0,0,["#);
             s.push_str(&inner);
@@ -1641,8 +1705,6 @@ impl<'a> Walker<'a> {
                 s.push_str(r#",["c",0,["n","#);
                 push_string(&mut s, ch);
                 s.push_str(r#"],["#);
-                s.push_str(&inner);
-                s.push_str(r#",["c",0,0,["#);
                 s.push_str(&inner);
                 s.push_str(r#"]],["c",0,0,[]]]]"#);
             }
@@ -1663,7 +1725,7 @@ impl<'a> Walker<'a> {
             let t = line.trim();
             if t.is_empty() { continue; }
             let ln32 = ln as u32;
-            let syms = enclosing_syms(ln32);
+            let (syms, nsyms) = enclosing_syms(ln32);
             let sb = strip_brackets(t);
 
             let mut push_call = |callee: &str| {
@@ -1675,7 +1737,7 @@ impl<'a> Walker<'a> {
                 ) {
                     return;
                 }
-                for &si in &syms {
+                for &si in &syms[..nsyms] {
                     if existing_calls[si].insert((callee.to_string(), ln32)) {
                         self.facts.symbols[si].calls.push(Call {
                             path: callee.to_string(),
@@ -1885,7 +1947,7 @@ impl<'a> Walker<'a> {
                                 .filter(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                                 .collect();
                             if inner_t.len() >= 2 {
-                                let val_json = gather_stmt(ln, 4);
+                                let val_json = gather_stmt(ln, 4, true);
                                 let mut ev = format!(r#"["a",{ln32},["#);
                                 for (ti, tn) in inner_t.iter().enumerate() {
                                     if ti > 0 { ev.push(','); }
@@ -1894,9 +1956,13 @@ impl<'a> Walker<'a> {
                                 ev.push_str("],");
                                 ev.push_str(&val_json);
                                 ev.push_str(",0]");
-                                for &si in &syms {
+                                for &si in &syms[..nsyms] {
                                     let sidx = safe_call_idx[si];
                                     extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
+                                }
+                                if !syms[..nsyms].contains(&0) {
+                                    let sidx = safe_call_idx[0];
+                                    extra_events[0].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
                                 }
                             }
                         }
@@ -1981,7 +2047,7 @@ impl<'a> Walker<'a> {
                 }
                 let has_tq = raw_lines[ln - 1].contains("\"\"\"") || (ln < n_lines && raw_lines[ln].contains("\"\"\""));
                 let extra_m = if has_tq { 14 } else { 2 };
-                let val_json = gather_stmt(ln, extra_m);
+                let val_json = gather_stmt(ln, extra_m, true);
                 let mut tgts: Vec<String> = vec![tgt.clone()];
                 if let Some(rest_this) = tgt.strip_prefix("this.") {
                     tgts.push(format!("self.{rest_this}"));
@@ -1992,16 +2058,19 @@ impl<'a> Walker<'a> {
                     ev.push_str("],");
                     ev.push_str(&val_json);
                     ev.push_str(",0]");
-                    for &si in &syms {
+                    for &si in &syms[..nsyms] {
                         let sidx = safe_call_idx[si]; extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
+                    }
+                    if !syms[..nsyms].contains(&0) {
+                        let sidx = safe_call_idx[0]; extra_events[0].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
                     }
                 }
             }
 
             if rest.starts_with("return ") || rest.contains(" return ") {
-                let val_json = gather_stmt(ln, 2);
+                let val_json = gather_stmt(ln, 2, false);
                 let ev = format!(r#"["r",{ln32},{val_json},0]"#);
-                for &si in &syms {
+                for &si in &syms[..nsyms] {
                     let sidx = safe_call_idx[si]; extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
                 }
             }
@@ -2009,9 +2078,9 @@ impl<'a> Walker<'a> {
             if !per_line_tokens[ln].is_empty() {
                 let has_tq2 = raw_lines[ln - 1].contains("\"\"\"") || (ln < n_lines && raw_lines[ln].contains("\"\"\""));
                 let extra_min = if has_tq2 { 14 } else if rest.starts_with("val `") || rest.starts_with("var `") { 6 } else { 2 };
-                let val_json = gather_stmt(ln, extra_min);
+                let val_json = gather_stmt(ln, extra_min, false);
                 let ev = format!(r#"["x",{ln32},{val_json},0]"#);
-                for &si in &syms {
+                for &si in &syms[..nsyms] {
                     let sidx = safe_call_idx[si]; extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
                 }
             }
@@ -2134,7 +2203,7 @@ impl<'a> Walker<'a> {
                 }
                 if seen_open && depth <= 0 { extra = k.saturating_sub(eq_line); break; }
             }
-            let val_json = gather_stmt(eq_line, extra.max(2));
+            let val_json = gather_stmt(eq_line, extra.max(2), true);
             let mut ev = format!(r#"["a",{},["#, pl as u32);
             for (ti, target) in targets.iter().enumerate() {
                 if ti > 0 { ev.push(','); }
@@ -2143,9 +2212,14 @@ impl<'a> Walker<'a> {
             ev.push_str("],");
             ev.push_str(&val_json);
             ev.push_str(",0]");
-            for &si in &enclosing_syms(pl as u32) {
+            let (es, ne) = enclosing_syms(pl as u32);
+            for &si in &es[..ne] {
                 let sidx = safe_call_idx[si];
                 extra_events[si].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
+            }
+            if !es[..ne].contains(&0) {
+                let sidx = safe_call_idx[0];
+                extra_events[0].push(if sidx == 0 { ev.clone() } else { ev.replace(r#"["c",0,"#, &format!(r#"["c",{sidx},"#)) });
             }
         }
 

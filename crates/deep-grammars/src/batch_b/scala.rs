@@ -162,6 +162,7 @@ rust_graph_deep::grammar! { SCALA {
         KW_INFIX = "infix",
         KW_GIVEN = "given",
         KW_USING = "using",
+        KW_MACRO = "macro",
         KW_EXPORT = "export",
         KW_YIELD = "yield",
         KW_EQ_REF = "eq",
@@ -283,7 +284,7 @@ rust_graph_deep::grammar! { SCALA {
     trait_definition: [definition_modifiers] "trait" _type_def_name [type_parameters] [extends_clause] [template_body],
     object_definition: [definition_modifiers] "object" _type_def_name [extends_clause] [template_body],
     enum_definition: [definition_modifiers] "enum" _name [type_parameters] [constructor_modifier] class_parameters* [extends_clause] [template_body],
-    _type_def_name: _name | "::" | OP_IDENT,
+    _type_def_name: _name | "::" | "+:" | ":+" | OP_IDENT,
     def_definition: [definition_modifiers] "def" _def_name [type_parameters] parameter_clause* [":" _type [type_refinement]] [def_body],
     type_refinement: "{" _template_item* "}",
     _def_name:
@@ -295,7 +296,7 @@ rust_graph_deep::grammar! { SCALA {
         | "::" | ":::" | "++" | "--" | "->" | "+:" | ":+"
         | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | "::=" | "+:=" | ":+=" | "||=" | "&&="
         | OP_IDENT,
-    def_body: "=" _expression | block,
+    def_body: &("=" "macro" _expression) "=" "macro" _expression | "=" _expression | block,
     val_definition: [definition_modifiers] ("val" | "var") (_binding % ","),
     _binding:
         parenthesized_expression [":" _type] "=" _expression
@@ -318,11 +319,10 @@ rust_graph_deep::grammar! { SCALA {
     type_definition: [definition_modifiers] "type" _type_def_name [type_parameters] (("<:" | ">:") _type)* ["=" _type],
 
     class_parameters: "(" (class_parameter %? ",") ")",
-    class_parameter: [definition_modifiers] ["using"] [_class_parameter_kind] _name ":" ["=>"] _type ["=" _expression],
+    class_parameter: [definition_modifiers] (&("using" (_class_parameter_kind | _name)) "using" [_class_parameter_kind] _name | [_class_parameter_kind] _name) ":" ["=>"] _type ["=" _expression],
     _class_parameter_kind: "val" | "var",
     parameter_clause: "(" (parameter %? ",") ")",
-    parameter: (annotation | _parameter_kind)* _name ":" ["=>"] _type ["=" _expression],
-    _parameter_kind: "implicit" | "using",
+    parameter: (annotation | "implicit")* (&("using" _name) "using" _name | _name) ":" ["=>"] _type ["=" _expression],
 
     extends_clause: "extends" _parent ("with" _parent)*,
     _parent: _type_atom (type_arguments | "#" _name | annotation)* arguments*,
@@ -411,7 +411,7 @@ rust_graph_deep::grammar! { SCALA {
     // ---- expressions ----
 
     _expression: precedence _primary {
-        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "||=" | "&&=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | "::=" | "+:=" | ":+=" | GT_JOINED ">=" => assignment,
+        assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "||=" | "&&=" | "^=" | "<<=" | ">>=" | "++=" | "--=" | "::=" | "+:=" | ":+=" | GT_JOINED ">=" | GT_JOINED ">>=" => assignment,
         lambda: right "=>" => lambda_expression,
         match: postfix "match" match_block => match_expression,
         ascribe: postfix ":" _ascription => type_ascription,
@@ -441,6 +441,7 @@ rust_graph_deep::grammar! { SCALA {
 
     _primary:
         NUMBER | FLOAT | CHAR | SYMBOL | OP_IDENT
+        | "+=" | "-=" | "++=" | "--=" | &("/" arguments) "/"
         | string_literal
         | "true" | "false" | "null"
         | "this" | "super"
@@ -462,13 +463,13 @@ rust_graph_deep::grammar! { SCALA {
 
     _name:
         IDENT
-        | "inline" | "open" | "transparent" | "infix" | "using" | "export" | "enum" | "given"
+        | "inline" | "open" | "transparent" | "infix" | "using" | "macro" | "export" | "enum" | "given"
         | "eq" | "ne" | "to" | "until" | "max" | "min" | "by",
     /// `(x)` or `(a, b)`: a parenthesised expression or a tuple, and a typed
     /// lambda parameter list (`(value: String) => ...`), which is the same
     /// brackets with a binding after the name.
     parenthesized_expression: "(" (_paren_item %? ",") ")",
-    _paren_item: &(_name ":" _ascription ("|" _pattern_alt)+) _pattern | &(_name ":") typed_binding | _infix_expr,
+    _paren_item: &(_name ":" _pattern_type "|") _pattern | &(_name ":") typed_binding | _infix_expr,
     typed_binding: _name ":" _ascription,
     arguments: "(" (_argument %? ",") ")",
     _argument: &(_name "=") named_argument | &("using" _infix_expr) "using" _infix_expr | _infix_expr,
@@ -492,10 +493,11 @@ rust_graph_deep::grammar! { SCALA {
         | ">:" _type
         | OP_IDENT _type
         | "#" _name
+        | type_refinement
         | annotation,
-    _type_atom: _type_path | "::" | OP_IDENT | tuple_type,
+    _type_atom: _type_path | "::" | OP_IDENT | tuple_type | type_refinement | "true" | "false",
     _type_path: ("this" | "super" | _name) ("." (_name | "type" | "this" | "::" | OP_IDENT))*,
-    tuple_type: "(" ((type_refinement | ["=>"] _type) %? ",") ")",
+    tuple_type: "(" ((["=>"] _type) %? ",") ")",
     type_arguments: "[" (_type %? ",") "]",
 } }
 
@@ -554,7 +556,7 @@ fn word(c: &mut Cursor) -> Kind {
     // Scala identifiers may end with `_` followed by operator characters
     // (e.g. `unary_~`, `unary_+`, `unary_-`, `unary_!`, `length_=`).
     if length >= 2 && text[length - 1] == b'_' && is_trailing_op(c) {
-        c.eat_while(is_op_suffix_byte);
+        c.eat_while(|byte| is_op_suffix_byte(byte) || byte == b':');
         return IDENT;
     }
     let kw = keyword(text);
@@ -632,6 +634,7 @@ fn keyword(text: &[u8]) -> Kind {
         b"infix" => KW_INFIX,
         b"given" => KW_GIVEN,
         b"using" => KW_USING,
+        b"macro" => KW_MACRO,
         b"export" => KW_EXPORT,
         b"yield" => KW_YIELD,
         b"eq" => KW_EQ_REF,
@@ -858,9 +861,15 @@ fn eat_suffix(c: &mut Cursor, letters: &[u8]) {
 }
 
 fn operator(c: &mut Cursor) -> Kind {
+    if c.starts_with(b"++=:") || c.starts_with(b"#:::") {
+        c.bump_n(4);
+        return OP_IDENT;
+    }
     let (a, b, d) = (c.peek(), c.peek_at(1), c.peek_at(2));
     let (kind, width) = match (a, b, d) {
         (b'=', b':', b'=') => (OP_IDENT, 3),
+        (b'#', b'#', b'#') => (OP_IDENT, 3),
+        (b'>', b':', b'>') => (OP_IDENT, 3),
         (b'=', b'?', b'>') => (OP_IDENT, 3),
         (b'&', b'~', b'=') => (OP_IDENT, 3),
         (b'#', b':', b':') => (OP_IDENT, 3),
@@ -891,6 +900,7 @@ fn operator(c: &mut Cursor) -> Kind {
         (b':', b':', _) => (COLONCOLON, 2),
         (b'+', b':', _) => (PLUS_COLON, 2),
         (b':', b'+', _) => (COLON_PLUS, 2),
+        (b':', b'-', _) => (OP_IDENT, 2),
         (b'#', b'#', _) => (OP_IDENT, 2),
         (b'#', b'<', _) => (OP_IDENT, 2),
         (b'#', b'>', _) => (OP_IDENT, 2),
@@ -1061,6 +1071,46 @@ mod tests {
         let src = "object A {\n  given intShow: Show[Int] with {\n    def show(value: Int): String = value.toString\n  }\n  given Show[String] = (value: String) => value\n  def render[A](value: A)(using show: Show[A]): String = show.show(value)\n}\n";
         assert!(clean(src), "{}", sexp(src));
         assert!(sexp("given intShow: Show[Int] with { }\n").contains("(given_definition"));
+    }
+
+    #[test]
+    fn scala_operators_macros_refinements_and_patterns_parse_cleanly() {
+        let src = r#"package demo
+object +: {
+  def unapply[T](xs: List[T]): Option[(T, List[T])] = None
+}
+object :+ {
+  def unapply[T](xs: List[T]): Option[(List[T], T)] = None
+}
+trait Ops[A] {
+  type Tupled[F[+_]] = { type Ap[X, Y] = F[(X, Y)] }
+  def isEmpty: false = false
+  def >:>(that: Ops[A]): Boolean = false
+  def ###(other: Ops[A]): Ops[A] = other
+  def :-(node: A): Ops[A] = this
+  def ++=:(elems: List[A]): this.type = this
+  def #:::[B >: A](prefix: List[B]): List[B] = prefix
+  def reverse_:::[B >: A](prefix: List[B]): List[B] = prefix
+  def s(args: Any*): String = macro ???
+  def drop[Repr](coll: Repr)(implicit it: Ops[Repr] { type C <: Repr }): Repr = coll
+  def after[T](using: Int)(value: => T): T = {
+    var x = 16
+    x >>>= 1
+    val term = coll.asInstanceOf[{ def isTerminal(): Boolean }].isTerminal()
+    val child = /(value)
+    elems.foreach(+=)
+    while (x > 0) +=(x)
+    val alt = value match {
+      case e @ (_: IllegalArgumentException | _: RuntimeException) => throw e
+      case other => other
+    }
+    this :- other
+    prefix reverse_::: prefix
+    alt
+  }
+}
+"#;
+        assert!(clean(src), "{}", sexp(src));
     }
 
     /// A `for` with a guard and `yield` is an expression, so it can be the body
