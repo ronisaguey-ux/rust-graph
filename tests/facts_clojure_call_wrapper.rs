@@ -68,3 +68,51 @@ fn large_top_level_form_scales_call_and_constant_caps() {
 fn char_literals_do_not_desync_strings_or_comments() {
     no_loss("(ns demo.charlit)\n\n(def escape-xml-map\n  (zipmap \"'<>\\\"&\" (map #(str \\& % \\;) '[apos lt gt quot amp])))\n\n(defn quote-str [w s]\n  (.append w \\\")\n  (.write w s)\n  (.append w \\\"))\n");
 }
+
+#[test]
+fn apostrophe_symbols_and_syntax_quoted_defs_parse_without_cst_errors() {
+    let source = "(ns demo.syntax\n  (:require [clojure.string :as str]))\n\n(defn step [in']\n  (let [name' (str in')]\n    (if (nil? in')\n      nil\n      [name' in'])))\n\n(defmacro defroutes [name & routes]\n  `(def ~name (list ~@routes)))\n\n(defmacro def-gen [gname]\n  `(do\n     (defn ~(symbol (str \"make-\" gname)) [x]\n       x)\n     (def ^{:private true} ~'table {:a 1})))\n";
+    no_loss(source);
+
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rg-clojure-cst-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("syntax.clj"), source).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", "--compare", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .output()
+        .expect("build --compare runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("cst errors"),
+        "expected zero CST errors for apostrophe symbols and syntax-quoted defs:\n{stderr}"
+    );
+}
+
+#[test]
+fn defmacro_metadata_is_skipped_and_calls_are_deduplicated() {
+    let source = "(ns demo.meta)\n\n(defmacro ^:no-doc let-request [[bindings request] & body]\n  `(let [~bindings ~request]\n     (do ~@body)))\n\n(defmacro ^{:private true :doc \"hi\"} hidden-macro [x]\n  `(inc ~x))\n\n(defn ^:private ^String format-name [x]\n  (str x))\n";
+    no_loss(source);
+
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rg-clojure-meta-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    let file = dir.join("meta.clj");
+    std::fs::write(&file, source).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["parse-file", file.to_str().expect("a UTF-8 path")])
+        .output()
+        .expect("parse-file runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).expect("UTF-8 output");
+    assert!(stdout.contains(r#""name":"let-request""#), "missing let-request:\n{stdout}");
+    assert!(stdout.contains(r#""name":"hidden-macro""#), "missing hidden-macro:\n{stdout}");
+    assert!(stdout.contains(r#""name":"format-name""#), "missing format-name:\n{stdout}");
+    assert!(!stdout.contains(r#""name":":no-doc""#), "spurious :no-doc symbol:\n{stdout}");
+    assert!(!stdout.contains(r#""name":":private""#), "spurious :private symbol:\n{stdout}");
+}

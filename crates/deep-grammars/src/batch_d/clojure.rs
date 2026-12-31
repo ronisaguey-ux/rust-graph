@@ -62,8 +62,11 @@ rust_graph_deep::grammar! { CLOJURE {
 
     _form: ns_form | definition_form | quoted_form | hash_form | reader_form | meta_form | list | vector | map | atom,
 
-    ns_form: "(" "ns" meta_form* SYMBOL _form* ")",
-    definition_form: "(" definition_head meta_form* SYMBOL _form* ")",
+    // Syntax-quoted macros write `(def ~name ...)` or `(defn ~(symbol ...) ...)`,
+    // so the name slot after metadata may be either a symbol or a reader form.
+    ns_form: "(" "ns" meta_form* _def_name _form* ")",
+    definition_form: "(" definition_head meta_form* _def_name _form* ")",
+    _def_name: SYMBOL | reader_form,
     definition_head: "def" | "defn" | "defn-" | "defmacro",
 
     // `^:private (defn ...)`, `(defn ^String name ...)`, `[^long x]`: the
@@ -158,7 +161,10 @@ pub fn lex_clojure(c: &mut Cursor) -> Kind {
     }
 }
 
+// `'` is a non-terminating macro character in Clojure's reader: a leading `'`
+// quotes the next form, while an interior or trailing `'` is part of the symbol
+// or keyword (`in'`, `name'`, `form'`).
 fn symbol_byte(byte: u8) -> bool {
     !byte.is_ascii_whitespace()
-        && !matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b';' | b'\'' | b'`' | b'~' | b'@' | b'^' | b',')
+        && !matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b';' | b'`' | b'~' | b'@' | b'^' | b',')
 }
