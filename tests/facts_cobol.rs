@@ -261,6 +261,34 @@ fn data_division_hierarchy_and_condition_names() {
 }
 
 #[test]
+fn a_move_to_a_group_reaches_its_fields() {
+    let body = r##"       IDENTIFICATION DIVISION.
+       PROGRAM-ID. GROUPS.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-REC.
+           05  WS-GROUP.
+               10  WS-LEAF PIC X(4).
+           05  FILLER.
+               10  WS-FILLER-LEAF PIC X(4).
+           05  WS-FLAG PIC X.
+               88  IS-YES VALUE 'Y'.
+       01  WS-SRC  PIC X(4).
+       01  WS-OUT  PIC X(4).
+       PROCEDURE DIVISION.
+       MAIN.
+           MOVE WS-SRC TO WS-REC.
+           MOVE WS-GROUP TO WS-OUT.
+           STOP RUN.
+"##;
+    let facts = [
+        r#"["a",16,["ws-rec","ws-group","ws-leaf","ws-filler-leaf","ws-flag"],["n","ws-src"],0]"#,
+        r#"["a",17,["ws-out"],["n","ws-group"],0]"#,
+    ];
+    both("group-move", body, &facts, &[r#"["a",16,["ws-rec"],"#]);
+}
+
+#[test]
 fn file_section_select_status_and_write_link() {
     let body = r##"       IDENTIFICATION DIVISION.
        PROGRAM-ID. FILES.
@@ -287,7 +315,7 @@ fn file_section_select_status_and_write_link() {
         r#"["a",6,["ws-stat"],["n","out-file"],0]"#,
         r#"["a",11,["out-rec"],["n","out-file"],0]"#,
         r#"["a",12,["out-name"],["n","out-rec"],0]"#,
-        r#"["a",18,["out-rec"],["n","ws-in"],0]"#,
+        r#"["a",18,["out-rec","out-name"],["n","ws-in"],0]"#,
         r#"["a",18,["out-file"],["n","out-rec"],0]"#,
         r#"["a",19,["out-file"],["n","out-rec"],0]"#,
     ];

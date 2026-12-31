@@ -15,6 +15,10 @@ pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
     /// The text of each data item that no statement changes.
     fixed: HashMap<String, String>,
+    /// Each data group's named fields, in declaration order.
+    groups: HashMap<String, Vec<String>>,
+    /// Data Division hierarchy links, which do not reach fields.
+    links: HashMap<u32, Vec<String>>,
     /// The program around what is read.
     program: String,
 }
@@ -47,7 +51,7 @@ fn each_target(target: &Expr, see: &mut dyn FnMut(String, bool)) {
 }
 
 impl<'s, S: Sink> Writer<'s, S> {
-    pub(crate) fn write(sink: &'s mut S, CobolProgram { body, fixed }: CobolProgram) {
+    pub(crate) fn write(sink: &'s mut S, CobolProgram { body, fixed, groups, links }: CobolProgram) {
         let fixed = if fixed.is_empty() {
             HashMap::new()
         } else {
@@ -59,7 +63,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                 .map(|(name, (val, _))| (name, val))
                 .collect()
         };
-        Writer { sink, fixed, program: String::new() }.statement(&body);
+        Writer { sink, fixed, groups, links, program: String::new() }.statement(&body);
     }
 
     /// Reads an expression for its events.
@@ -120,6 +124,19 @@ impl<'s, S: Sink> Writer<'s, S> {
         each_target(target, &mut |path, part| {
             names.push(quoted(&path));
             weak |= part;
+            if self.links.get(&line).is_some_and(|names| names.iter().any(|name| name == &path)) {
+                return;
+            }
+            // A move into a group changes every named field under it.
+            let key = path.rsplit('.').next().unwrap_or(&path);
+            if let Some(fields) = self.groups.get(&path).or_else(|| self.groups.get(key)) {
+                for field in fields {
+                    let name = quoted(field);
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
         });
         self.calls_in(target, &mut calls);
         self.effect(&merged(calls), line);
