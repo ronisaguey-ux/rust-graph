@@ -304,12 +304,41 @@ impl<'a> Walker<'a> {
                 parts.retain(|part| part != "0");
                 Some(mixed(parts))
             }
-            // `sizeof(TYPE(node))`: the macro is called.
+            "nullptr" => Some(String::from("[\"n\",\"nullptr\"]")),
+            // `sizeof(TYPE(node))` calls the macro; `sizeof(Box<T, 0>)` keeps
+            // constant template arguments alongside the type words.
             "sizeof_expression" => {
                 let operand = self.child_of_kind(id, "sizeof_operand")?;
-                let group = self.child_of_kind(operand, "parenthesized_expression")?;
-                let call = self.child_of_kind(group, "call_expression")?;
-                Some(self.form(call))
+                if let Some(group) = self.child_of_kind(operand, "parenthesized_expression") {
+                    if let Some(call) = self.child_of_kind(group, "call_expression") {
+                        return Some(self.form(call));
+                    }
+                }
+                if self.c_has_kind(operand, "template_arguments") {
+                    let mut parts: Vec<String> = self
+                        .c_words_of(operand)
+                        .into_iter()
+                        .map(|word| {
+                            let mut part = String::from("[\"n\",");
+                            push_string(&mut part, &word);
+                            part.push(']');
+                            part
+                        })
+                        .collect();
+                    if self.c_has_kind(operand, "number") || self.c_has_kind(operand, "char_literal") {
+                        parts.push(String::from("0"));
+                    }
+                    if !parts.is_empty() {
+                        return Some(mixed(parts));
+                    }
+                }
+                None
+            }
+            // `[&] { value = x.load(); return f(value); }`: a lambda passed as
+            // an expression evaluates to the names, calls, and constants inside.
+            "lambda_expression" => {
+                let parts = self.cpp_lambda_parts(id);
+                (!parts.is_empty()).then(|| mixed(parts))
             }
             // `[] { ... }()`: an immediately-invoked lambda evaluates to the
             // names in its body and any call arguments rather than `0`.
@@ -318,38 +347,7 @@ impl<'a> Walker<'a> {
                 if self.kind(callee) != "lambda_expression" {
                     return None;
                 }
-                let mut parts = Vec::new();
-                let mut stack = vec![callee];
-                while let Some(node) = stack.pop() {
-                    match self.kind(node) {
-                        "identifier" | "true" | "false" | "nullptr" | "int" | "bool" | "char" | "short" | "long" | "float" | "double" | "void" | "signed" | "unsigned" => {
-                            let name = self.text_string(node);
-                            if !name.is_empty() {
-                                let mut part = String::from("[\"n\",");
-                                push_string(&mut part, &name);
-                                part.push(']');
-                                parts.push(part);
-                            }
-                        }
-                        "number" => parts.push(String::from("0")),
-                        "scoped_type_name" | "qualified_expression" => {
-                            if let Some(path) = self.c_path(node) {
-                                let mut part = String::from("[\"n\",");
-                                push_string(&mut part, &path);
-                                part.push(']');
-                                parts.push(part);
-                            }
-                            if let Some(args) = self.child_of_kind(node, "template_arguments") {
-                                stack.push(args);
-                            }
-                        }
-                        _ => {
-                            for child in self.children(node).into_iter().rev() {
-                                stack.push(child);
-                            }
-                        }
-                    }
-                }
+                let mut parts = self.cpp_lambda_parts(callee);
                 if let Some(list) = self.child_of_kind(id, "arguments") {
                     let args = self.c_item_form(&[list]);
                     if args != "0" {
@@ -360,5 +358,50 @@ impl<'a> Walker<'a> {
             }
             _ => None,
         }
+    }
+
+    fn cpp_lambda_parts(&mut self, lambda: u32) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut stack = vec![lambda];
+        while let Some(node) = stack.pop() {
+            match self.kind(node) {
+                "call_expression" | "new_expression" => {
+                    parts.push(self.form(node));
+                }
+                "lambda_capture" => {
+                    parts.push(String::from("0"));
+                    for child in self.children(node).into_iter().rev() {
+                        stack.push(child);
+                    }
+                }
+                "identifier" | "true" | "false" | "nullptr" | "int" | "bool" | "char" | "short" | "long" | "float" | "double" | "void" | "signed" | "unsigned" => {
+                    let name = self.text_string(node);
+                    if !name.is_empty() {
+                        let mut part = String::from("[\"n\",");
+                        push_string(&mut part, &name);
+                        part.push(']');
+                        parts.push(part);
+                    }
+                }
+                "number" | "string_literal" | "char_literal" => parts.push(String::from("0")),
+                "scoped_type_name" | "qualified_expression" => {
+                    if let Some(path) = self.c_path(node) {
+                        let mut part = String::from("[\"n\",");
+                        push_string(&mut part, &path);
+                        part.push(']');
+                        parts.push(part);
+                    }
+                    if let Some(args) = self.child_of_kind(node, "template_arguments") {
+                        stack.push(args);
+                    }
+                }
+                _ => {
+                    for child in self.children(node).into_iter().rev() {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        parts
     }
 }

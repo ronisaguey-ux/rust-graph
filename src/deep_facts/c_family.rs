@@ -1274,11 +1274,12 @@ impl<'a> Walker<'a> {
         };
         // `{ A = 0 , B , C }`: the separators are children too, and the node
         // after an `=` is that member's initialiser rather than a new member.
-        let mut members: Vec<(String, u32, bool)> = Vec::new();
+        let mut members: Vec<(String, u32, Option<u32>)> = Vec::new();
         let mut after_eq = false;
         for child in self.children(body) {
             let kind = self.kind(child);
             if matches!(kind, "{" | "}" | ",") {
+                after_eq = false;
                 continue;
             }
             if kind == "=" {
@@ -1287,7 +1288,7 @@ impl<'a> Walker<'a> {
             }
             if after_eq {
                 if let Some(last) = members.last_mut() {
-                    last.2 = true;
+                    last.2 = Some(child);
                 }
                 after_eq = false;
                 continue;
@@ -1295,13 +1296,13 @@ impl<'a> Walker<'a> {
             if kind == "identifier" {
                 let name = self.text_string(child);
                 let line = self.line(child);
-                members.push((name, line, false));
+                members.push((name, line, None));
             }
         }
         let declarator = self
             .child_of_kind(id, "direct_declarator")
             .and_then(|node| self.declarator_of(node));
-        if !members.iter().any(|member| member.2) {
+        if !members.iter().any(|member| member.2.is_some()) {
             // `enum { A, B } e;`: one value, the words before the brace, the
             // enumerators as a list, and the declared name.
             let mut parts: Vec<String> = words.iter().map(|word| name_form(word)).collect();
@@ -1324,13 +1325,28 @@ impl<'a> Walker<'a> {
             let value = format!("[\"m\",[{}]]", parts.join(","));
             self.event(&format!("[\"x\",{decl_line},{value}]"));
         }
-        if let Some((first, line, _)) = members.first() {
+        if let Some((first, line, first_init)) = members.first() {
+            let first_val = first_init.map(|init| self.form(init)).unwrap_or_else(|| "0".to_string());
             let value = if members.len() == 1 {
-                "0".to_string()
+                first_val
             } else {
-                let mut parts = vec!["0".to_string()];
+                let mut parts = vec![first_val];
                 for member in &members[1..] {
-                    parts.push(name_form(&member.0));
+                    let name = name_form(&member.0);
+                    let entry = match member.2 {
+                        Some(init) => {
+                            let init_form = self.form(init);
+                            if init_form != "0" {
+                                format!("[\"m\",[{name},{init_form}]]")
+                            } else if self.c_writes_a_constant(init) {
+                                format!("[\"m\",[{name},0]]")
+                            } else {
+                                name
+                            }
+                        }
+                        None => name,
+                    };
+                    parts.push(entry);
                 }
                 format!("[\"t\",[{}]]", parts.join(","))
             };
@@ -2598,7 +2614,10 @@ impl<'a> Walker<'a> {
     /// wrote the constant 0, so every assignment whose value was `++x`,
     /// `x++` or `--x` disagreed with the lexer (curl's fnmatch loop).
     pub(crate) fn c_update_form(&mut self, id: u32) -> Option<String> {
-        if self.kind(id) == "macro_string" || self.kind(id) == "string" && self.child_of_kind(id, "arguments").is_some() {
+        if self.kind(id) == "macro_string"
+            || self.kind(id) == "string"
+                && (self.child_of_kind(id, "arguments").is_some() || self.child_of_kind(id, "identifier").is_some())
+        {
             return Some(self.c_string_form(id));
         }
         if self.kind(id) != "update_expression" {
