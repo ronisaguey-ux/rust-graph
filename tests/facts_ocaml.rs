@@ -179,3 +179,26 @@ let f (type a) : a tree -> (int -> 'b) = fun t -> walk (t : a tree :> _)
     ];
     both("types", body, &facts, &[r#"["int""#, r#"["tree""#, r#"["a""#, r#"["string""#, r#"["list""#]);
 }
+
+#[test]
+fn an_external_primitive_type_is_a_type_and_does_not_swallow_external_values() {
+    let body = r##"type t = external "word"
+type 'a u = private external "w1" "w2"
+and v = external "w3"
+external hash : t -> int = "c_hash"
+module type S = sig
+  type raw = external "raw_t"
+  val read : raw -> int
+end
+let use_it x =
+  let type local_t = external "local" in
+  process x
+"##;
+    let facts = [
+        r#""name":"hash","owner":"","file":"a.ml","line":4"#,
+        r#""id":"a.ml:S.read","name":"read","owner":"S""#,
+        r#""name":"use_it","owner":"","file":"a.ml","line":9"#,
+        r#"["process",11,null,null,0]"#,
+    ];
+    both("external_types", body, &facts, &[r#"["word""#, r#"["w1""#, r#"["raw_t""#, r#"["local""#]);
+}

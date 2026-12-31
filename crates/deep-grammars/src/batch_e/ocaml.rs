@@ -240,7 +240,7 @@ rust_graph_deep::grammar! { OCAML {
     _type_part:
         _type_piece
         | "and" | "nonrec" | "private" | "constraint"
-        | "=" | ":=" | "+=" | "|" | "+" | "-" | "!" | ";" | PREFIX_OP | ADD_OP,
+        | "=" ["private"] ["external"] | ":=" | "+=" | "|" | "+" | "-" | "!" | ";" | PREFIX_OP | ADD_OP,
     type_expression: _type_piece+,
     _type_piece: _plain_type | "->",
     _plain_type:
@@ -454,8 +454,13 @@ fn pair(bracket: Bracket) -> (Kind, Kind) {
 
 /// The keyword that `text` is, or that it starts with: `let*`.
 fn keyword(text: &[u8]) -> Kind {
-    let end = text.iter().position(|byte| !byte.is_ascii_lowercase()).unwrap_or(text.len());
-    match &text[..end] {
+    let word = if text.last().is_some_and(u8::is_ascii_lowercase) {
+        text
+    } else {
+        let end = text.iter().position(|byte| !byte.is_ascii_lowercase()).unwrap_or(text.len());
+        &text[..end]
+    };
+    match word {
         b"and" => KW_AND,
         b"as" => KW_AS,
         b"assert" => KW_ASSERT,
