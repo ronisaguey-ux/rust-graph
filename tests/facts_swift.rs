@@ -326,3 +326,76 @@ fn many_duplicate_keys_on_one_line_stay_consistent() {
     ];
     both("dup_keys", &body, &facts, &[]);
 }
+
+#[test]
+fn parenthesized_existential_and_generic_closure_types_resolve() {
+    let body = r#"protocol Monitor {
+    func track()
+}
+protocol Provider {
+    func load()
+}
+struct Box<Value> {
+    func write(_ f: () -> Void) {}
+}
+struct Client {
+    var monitor: (any Monitor)?
+    var provider: (any Provider & Sendable)?
+    var cleanup: Box<(() -> Void)?>
+    var pair: (Monitor, Provider)?
+    var callback: (@Sendable (Monitor) -> Void)?
+    func run(extra: inout (any Monitor)?) {
+        monitor?.track()
+        provider?.load()
+        cleanup.write {}
+        extra?.track()
+        pair?.0.track()
+        callback?(monitor!)
+    }
+}
+"#;
+    let facts = [
+        r#"["monitor.track",17,"a.swift:Monitor.track",null,0]"#,
+        r#"["provider.load",18,"a.swift:Provider.load",null,0]"#,
+        r#"["cleanup.write",19,"a.swift:Box.write",null,0]"#,
+        r#"["extra.track",20,"a.swift:Monitor.track",null,0]"#,
+    ];
+    let absent = [
+        r#"["pair.track",21,"a.swift:Monitor.track""#,
+        r#"["callback",22,"a.swift:Monitor"#,
+    ];
+    both("paren_existential", body, &facts, &absent);
+}
+
+#[test]
+fn self_params_and_optional_unwrap_bindings_resolve() {
+    let body = r#"protocol Monitor {
+    func ping()
+}
+struct Session {
+    static let shared = Self()
+    var monitor: (any Monitor)?
+    func step() {}
+    func merge(_ other: Self) {
+        other.step()
+        let copy = Self()
+        copy.step()
+        guard let active = monitor else { return }
+        active.ping()
+        if let mirrored = self.monitor {
+            mirrored.ping()
+        }
+        let ref = Session.shared
+        ref.step()
+    }
+}
+"#;
+    let facts = [
+        r#"["other.step",9,"a.swift:Session.step",null,0]"#,
+        r#"["copy.step",11,"a.swift:Session.step",null,0]"#,
+        r#"["active.ping",13,"a.swift:Monitor.ping",null,0]"#,
+        r#"["mirrored.ping",15,"a.swift:Monitor.ping",null,0]"#,
+        r#"["ref.step",18,"a.swift:Session.step",null,0]"#,
+    ];
+    both("self_and_unwrap", body, &facts, &[]);
+}
