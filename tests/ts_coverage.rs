@@ -223,3 +223,134 @@ fn the_known_typescript_gaps_are_still_gaps() {
     }
     assert!(closed.is_empty(), "these rows now read cleanly, move them to COVERAGE: {closed:?}");
 }
+
+#[test]
+fn generic_decorator_calls_parse_without_errors_or_bogus_symbols() {
+    let source = r#"
+type EventTypes = 'a' | 'b';
+class Handler {
+    @EventPattern<EventTypes>('a')
+    onEvent() {}
+}
+"#;
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::TypeScript).expect("deep parse");
+    assert_eq!(cst.errors, 0, "generic decorator call should produce 0 CST errors");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::TypeScript);
+    assert!(
+        !deep.symbols.iter().any(|s| s.name == "EventTypes" && s.owner == "Handler"),
+        "generic decorator type argument must not become a bogus member symbol on Handler: {:?}",
+        deep.symbols.iter().map(|s| (&s.name, &s.owner, s.kind)).collect::<Vec<_>>()
+    );
+    let method = deep.symbols.iter().find(|s| s.name == "onEvent").expect("onEvent symbol");
+    assert!(
+        method.bases.iter().any(|b| b == "EventTypes"),
+        "expected EventTypes in onEvent bases, got {:?}",
+        method.bases
+    );
+    let verdict = pipeline::loses_in(&lexer_facts(source), &deep, source);
+    assert!(!verdict.lost(), "{}", verdict.detail());
+}
+
+#[test]
+fn anonymous_class_expression_with_implements_preserves_body_and_bases() {
+    let source = r#"
+interface ProxyContract {
+    exclude(path: string): this;
+}
+class Builder {
+    private static readonly ConfigProxy = class implements ProxyContract {
+        private routes: string[] = [];
+        exclude(path: string): this {
+            this.routes.push(path);
+            return this;
+        }
+    };
+}
+"#;
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::TypeScript).expect("deep parse");
+    assert_eq!(cst.errors, 0, "class implements expression should produce 0 CST errors");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::TypeScript);
+    assert!(
+        !deep.symbols.iter().any(|s| s.name == "ProxyContract" && s.kind == facts::KIND_FUNCTION),
+        "implements target must not become a bogus function symbol"
+    );
+    let proxy = deep.symbols.iter().find(|s| s.name == "ConfigProxy").expect("ConfigProxy symbol");
+    assert!(
+        proxy.bases.iter().any(|b| b == "ProxyContract"),
+        "expected ProxyContract in ConfigProxy bases, got {:?}",
+        proxy.bases
+    );
+    assert!(
+        proxy.end_line > proxy.line,
+        "ConfigProxy span should cover its class body, got {}..{}",
+        proxy.line,
+        proxy.end_line
+    );
+    assert!(
+        deep.symbols.iter().any(|s| s.name == "exclude" && s.owner == "ConfigProxy"),
+        "expected exclude method inside ConfigProxy"
+    );
+    let verdict = pipeline::loses_in(&lexer_facts(source), &deep, source);
+    assert!(!verdict.lost(), "{}", verdict.detail());
+}
+
+#[test]
+fn typeof_this_in_type_query_parses_without_errors() {
+    let source = r#"
+class Adapter {
+    private corsHook?: (req: string) => void;
+    makeHandler() {
+        return (
+            name: string,
+            hookFn: NonNullable<typeof this.corsHook>,
+        ) => {
+            hookFn(name);
+        };
+    }
+}
+"#;
+    let cst = deep_integration::parse_file(source.as_bytes(), Lang::TypeScript).expect("deep parse");
+    assert_eq!(cst.errors, 0, "typeof this.prop in type_query should produce 0 CST errors");
+    let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::TypeScript);
+    let arrow = deep
+        .symbols
+        .iter()
+        .find(|s| s.name.starts_with("<anonymous>@"))
+        .expect("anonymous arrow symbol");
+    assert!(
+        arrow.bases.iter().any(|b| b == "NonNullable") && arrow.bases.iter().any(|b| b == "corsHook"),
+        "expected NonNullable and corsHook in arrow bases, got {:?}",
+        arrow.bases
+    );
+    let verdict = pipeline::loses_in(&lexer_facts(source), &deep, source);
+    assert!(!verdict.lost(), "{}", verdict.detail());
+}
+
+#[test]
+fn ts47_instantiation_expressions_and_comparisons_parse_cleanly() {
+    let cases = [
+        "expectTypeOf(createWithContext<CustomApplication>).returns.toEqualTypeOf<Promise<CustomApplication>>();\n",
+        "foo(bar<T>);\n",
+        "foo(bar<T>, 1);\n",
+        "const a = makeBox<number>;\n",
+        "const b = (makeBox<number>);\n",
+        "const c = [makeBox<number>];\n",
+        "const d = { f: makeBox<number> };\n",
+        "const e = makeBox<number>.length;\n",
+        "const f = makeBox<number>?.length;\n",
+        "const g = cond ? makeBox<number> : other;\n",
+        "const h = Map<K, Set<V>>;\n",
+        "const cmp1 = x > .5;\n",
+        "const cmp2 = x > y;\n",
+        "const cmp3 = x >\n  y;\n",
+        "const call1 = fn<T>(x);\n",
+        "const call2 = fn<T>`tpl`;\n",
+    ];
+    for source in cases {
+        let cst = deep_integration::parse_file(source.as_bytes(), Lang::TypeScript).expect("deep parse");
+        assert_eq!(cst.errors, 0, "expected 0 CST errors for: {source}");
+        let deep = deep_facts::extract(source.as_bytes(), &cst, Lang::TypeScript);
+        let verdict = pipeline::loses_in(&lexer_facts(source), &deep, source);
+        assert!(!verdict.lost(), "fallback on {source}: {}", verdict.detail());
+    }
+}
