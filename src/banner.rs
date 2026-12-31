@@ -1,14 +1,33 @@
 //! The startup banner: the rust-graph mark drawn in copper half blocks.
 //!
-//! Colour is applied only when stdout is a terminal and \`NO_COLOR\` is unset,
-//! so piped output stays clean (valid JSON on \`build --stdout\`, greppable
-//! \`languages\`). The mark is the same circuit-tree as \`assets/logo.svg\`,
+//! Colour is applied only when stdout is a terminal and `NO_COLOR` is unset,
+//! so piped output stays clean (valid JSON on `build --stdout`, greppable
+//! `languages`). The mark is the same circuit-tree as `assets/logo.svg`,
 //! rasterised to a 38x20 cell grid so the binary carries no image decoder.
 
 use std::io::{IsTerminal, Write};
 
 const MARK: &[&str] = &[
-__MARK__
+    "              ▄   ██   ▄",
+    "           ▄  █▀▄    ▄▀█  ▄",
+    "       █▄  █ █   ▀██▀   █ █  ▄▄",
+    "     ▄   ▀▀██  █ ▄██▄ █  ██▀▀   ▄",
+    "     ▀▄ █▄  ▀▄  █▀  ▀█  ▄▀  ▄█ ▄▀",
+    "  ▀▀▀ █   █   ██  ▄▄  ██   █   █ ▀▀▀",
+    " ▄▄▄▄▄██▄▄█▄  ██ █  ▄▄██  ▄█▄▄██▄▄▄▄▄",
+    " ▀█▄  ▄   ▀██▄██  ██  ██▄██▀  ▄▄  ▄█▀",
+    "▄▄ ▀█  ▀▄  █  ▀██▄▄ ▄██▀  █  ▄▀  █▀ ▄▄",
+    "▀▀▀▀██▄ ▀  ▀█   ▀████▀   █▀  ▀ ▄██▀▀▀▀",
+    " ▄▄▀▀  ▀▄▄▄▄██▄  ████  ▄██▄▄▄▄▀  ▀▀▄▄",
+    " ▀▀  ▀▄ ▄▀▀▀▀ ██████████ ▀▀▀▀▄ ▄▀  ▀▀",
+    "   ▀█ ▀█▀       ▀███▀        ▀█▀ ▀▀",
+    "                 ███▄",
+    "                ▄████",
+    "                ██████",
+    "          ▄▄▄▄▀▀ █ ▀█ ▀▀▄▄▄▄",
+    "        █▀  █  ▄█▀  ▀█▄  █  ▀█",
+    "           █▀▀█▄ ▀▄▄█ ▄█▀▀█",
+    "              ▀▀  ██  ▀▀",
 ];
 
 const WORDMARK: &str = "R U S T - G R A P H";
