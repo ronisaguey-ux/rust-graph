@@ -7058,6 +7058,48 @@ fn dotted_piece(text: &str) -> bool {
         }
     }
 
+    /// Whether a JS expression node is a bare numeric literal (or unary +/-/~
+    /// applied to one). The one-pass lexer drops bare numeric operands from a
+    /// binary merge (`nread === 0` -> `n:nread`, `x | 0` -> `n:x`), while
+    /// keeping strings (`'foo'` -> `0`), booleans/null, and parenthesized
+    /// numeric literals (`(1)` -> `0`).
+    fn js_numeric_operand(&self, id: u32) -> bool {
+        match self.kind(id) {
+            "number" => true,
+            "unary_expression" => {
+                self.expression_child(id).is_some_and(|child| self.js_numeric_operand(child))
+            }
+            _ => false,
+        }
+    }
+
+    /// Flat, numeric-elided merge for a JS `binary_expression` chain, matching
+    /// `crate::expr`'s one-pass representation (`a && b && c` -> `m:[a,b,c]`,
+    /// `nread === 0` -> `n:nread`, `1 + 2` -> `0`). Iterative so deep chains
+    /// never hit `MAX_READ_DEPTH`.
+    fn js_binary_form(&mut self, root: u32) -> String {
+        let mut stack = vec![root];
+        let mut operands: Vec<u32> = Vec::new();
+        while let Some(node) = stack.pop() {
+            if self.kind(node) == "binary_expression" {
+                let children = self.children(node);
+                // Push in reverse so operands pop in source left-to-right order.
+                for &child in children.iter().rev() {
+                    if self.binary_operand(child) {
+                        stack.push(child);
+                    }
+                }
+            } else if !self.js_numeric_operand(node) {
+                operands.push(node);
+            }
+        }
+        match operands.len() {
+            0 => "0".to_string(),
+            1 => self.form(operands[0]),
+            _ => self.merge_form(&operands),
+        }
+    }
+
     /// How many reader frames may nest before the value is truncated.
     ///
     /// The readers recurse through a call's callee and receiver, a path's
@@ -7674,6 +7716,9 @@ fn dotted_piece(text: &str) -> bool {
                 // its right operand — the lexer reads `m:[n:type,0]` and the
                 // CST wrote `0`. A word that is not one of this arm's operators
                 // is an operand.
+                if self.facts.tag == "JS" && kind == "binary_expression" {
+                    return self.js_binary_form(id);
+                }
                 let mut items: Vec<u32> = self
                     .children(id)
                     .into_iter()
@@ -7866,6 +7911,12 @@ fn dotted_piece(text: &str) -> bool {
                     && self.expression_child(id).is_some_and(|child| self.kind(child) == "number")
                 {
                     return "0".to_string();
+                }
+                if self.facts.tag == "JS" {
+                    return match self.expression_child(id) {
+                        Some(child) => self.form(child),
+                        None => "0".to_string(),
+                    };
                 }
                 match self.expression_child(id) {
                     Some(child) => {
