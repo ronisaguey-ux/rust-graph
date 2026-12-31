@@ -22,6 +22,9 @@ pub struct Row {
     pub key_at: u32,
     pub key_len: u16,
     pub kind: u8,
+    /// Number of parameters a function declares: Erlang names a function by
+    /// its name and arity, so two definitions of one name are different rows.
+    pub arity: u16,
     /// `VIS_PUBLIC`, `VIS_PROTECTED` or `VIS_PRIVATE`: a glob import only
     /// brings in what the importing module may see.
     pub visibility: u8,
@@ -125,6 +128,7 @@ impl Index {
                 key_at,
                 key_len: symbol.key.len().min(u16::MAX as usize) as u16,
                 kind: symbol.kind,
+                arity: symbol.params.len().min(u16::MAX as usize) as u16,
                 visibility: symbol.visibility,
             });
         }

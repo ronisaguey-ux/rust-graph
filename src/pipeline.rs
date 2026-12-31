@@ -1466,6 +1466,11 @@ fn resolve_file(
     }
     for (position, symbol) in facts.symbols.iter().enumerate() {
         let caller = format!("{path}:{}", symbol.key);
+        let arities = if facts.tag == "ERL" && !symbol.calls.is_empty() {
+            crate::resolve::call_arities(&symbol.events)
+        } else {
+            Vec::new()
+        };
         if symbol.kind != KIND_MODULE || !symbol.events.is_empty() {
             let mut row = symbol_row(path, &facts.tag, symbol);
             // The Coroner fields ride after the row's own: the row is appended to,
@@ -1497,10 +1502,11 @@ fn resolve_file(
             // Every augmenter's slot reservation now carries the same non-identifier
             // sentinel, so no reader has to be listed here by name.
             let reserved = call.path.starts_with('<') && call.path.ends_with('>');
+            let arity = arities.get(position).copied().flatten();
             match if reserved {
                 Outcome::Unknown
             } else {
-                resolver.call_at(&call.path, symbol, position, id, facts, scope)
+                resolver.call_arity_at(&call.path, symbol, position, id, facts, scope, arity)
             } {
                 Outcome::Bound(bound) => {
                     let target = index.id(&bound.row);
