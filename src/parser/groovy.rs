@@ -8,7 +8,7 @@
 use super::d_tree::{name, Expr, Node, Routine, Try, Type};
 use super::fortran::MAX_DEPTH;
 use super::groovy_record::Writer;
-use super::groovy_tree::{annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, reference, text_of, trailed};
+use super::groovy_tree::{annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, marked, reference, text_of, trailed};
 use super::Parser;
 use crate::lexer::groovy_scan::Level;
 use crate::lexer::groovy_tokens::{cut, Bracket, Class, Token};
@@ -48,8 +48,9 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_groovy(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
+        let raw = cut(self.src);
+        let (mut toks, mut line) = (Vec::with_capacity(raw.len() / 2 + 1), 1);
+        for token in raw {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
             }
@@ -422,7 +423,7 @@ impl<'a> Reader<'a> {
                 }
                 Class::Postfix => {
                     let op = self.bump();
-                    left.marked(op, line, self.line)
+                    marked(left, op, line, self.line)
                 }
                 Class::Dot => {
                     self.bump();
@@ -549,7 +550,7 @@ impl<'a> Reader<'a> {
             Some(Class::Quote) => self.string(),
             Some(Class::Prefix) => {
                 let op = self.bump();
-                return self.expression(PREFIX).marked(op, line, self.line);
+                return marked(self.expression(PREFIX), op, line, self.line);
             }
             Some(Class::Type) => {
                 let of = self.bump();

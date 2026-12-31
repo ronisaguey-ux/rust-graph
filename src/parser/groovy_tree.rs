@@ -147,6 +147,20 @@ pub(crate) fn checked(sides: Vec<Expr>, line: u32, end: u32) -> Node {
     Node::Body(vec![Expr::new(Node::Merge(sides), line, end), Expr::nothing(end, end)])
 }
 
+/// `inner` marked by a prefix or postfix operator. A cast `(Type) inner` or
+/// `inner as Type` preserves its target type in `Node::Instance` so assignments
+/// and member calls can infer the type without emitting the type as a value.
+pub(crate) fn marked(inner: Expr, op: &[u8], line: u32, end: u32) -> Expr {
+    let cast = op
+        .strip_prefix(b"as")
+        .filter(|rest| rest.first().is_some_and(|byte| byte.is_ascii_whitespace()))
+        .or_else(|| op.strip_prefix(b"(").and_then(|rest| rest.strip_suffix(b")")));
+    if let Some(ty) = cast.and_then(class) {
+        return Expr::new(Node::Instance(Box::new(inner), vec![Expr::new(Node::Name(ty), line, end)]), line, end);
+    }
+    inner.marked(op, line, end)
+}
+
 /// The name of a method or a type.
 pub(crate) fn text_of(name: &[u8]) -> String {
     String::from_utf8_lossy(bare(name)).into_owned()
