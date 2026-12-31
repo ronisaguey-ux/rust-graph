@@ -7,14 +7,14 @@ use crate::parser::d_tree::{name, Expr, Node, Routine, Try, Type};
 use crate::parser::fortran::MAX_DEPTH;
 use crate::parser::groovy_record::Writer;
 use crate::parser::groovy_tree::{
-    annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, reference, text_of, trailed,
+    annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, marked, reference, text_of, trailed,
 };
 
 impl Walker<'_> {
     pub(crate) fn run_groovy(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let items = self.g_items(&self.children(self.stack[0].node), 0);
+            let items = self.g_children_items(self.stack[0].node, 0);
             Writer::write(self, &Expr::body(items, 1, line));
         }
         self.facts.lines = line;
@@ -46,7 +46,7 @@ impl Walker<'_> {
     fn g_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
         let (line, end) = (left.line, self.end_line(id));
         let Some(last) = rest.last().copied() else { return left };
-        let inner = || self.g_items(&self.children(last), depth);
+        let inner = || self.g_children_items(last, depth);
         match self.kind(id) {
             "assignment" if rest.len() > 1 => Expr::assign(self.text(rest[0]), left, self.g_nested(last, depth)),
             "pair" if rest.len() > 1 => Expr::pair(left, self.g_nested(last, depth)),
@@ -58,7 +58,7 @@ impl Walker<'_> {
                 }
                 _ => left,
             },
-            "update" => left.marked(self.text(last), line, end),
+            "update" => marked(left, self.text(last), line, end),
             "member" if rest.len() > 1 => match self.kind(last) {
                 "identifier" => Expr::member(left, bare(self.text(last)), self.line(last)),
                 "command" => self.g_command(Some(left), &self.children(last), depth),
@@ -86,9 +86,28 @@ impl Walker<'_> {
         parts.iter().filter(|part| self.g_is_value(**part)).map(|part| self.g_nested(*part, depth)).collect()
     }
 
+    #[inline]
+    fn g_has_children(&self, id: u32) -> bool {
+        self.node(id).first_child != NONE
+    }
+
+    /// Direct child values of `parent` without allocating an intermediate child list.
+    fn g_children_items(&self, parent: u32, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            if self.g_is_value(child) {
+                out.push(self.g_nested(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
+    }
+
     /// True for all but the words, the operators and the brackets of a shape.
+    #[inline]
     fn g_is_value(&self, id: u32) -> bool {
-        matches!(self.kind(id), "identifier" | "key" | "constant" | "string" | "declared_name") || !self.children(id).is_empty()
+        matches!(self.kind(id), "identifier" | "key" | "constant" | "string" | "declared_name") || self.g_has_children(id)
     }
 
     fn g_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -97,7 +116,7 @@ impl Walker<'_> {
 
     /// The items of the bracket `kind` among `parts`, if it is there.
     fn g_inside(&self, parts: &[u32], kind: &str, depth: u32) -> Option<Vec<Expr>> {
-        self.g_find(parts, kind).map(|found| self.g_items(&self.children(found), depth))
+        self.g_find(parts, kind).map(|found| self.g_children_items(found, depth))
     }
 
     /// What an `if` or its like tests.
@@ -111,7 +130,7 @@ impl Walker<'_> {
     fn g_body(&self, parts: &[u32], depth: u32) -> Expr {
         let found = parts.iter().skip(1).rfind(|part| {
             !matches!(self.kind(**part), "head" | "annotation" | "case_label" | "default_label" | "else_clause" | "catch_clause" | "finally_clause")
-                && !self.children(**part).is_empty()
+                && self.g_has_children(**part)
         });
         let line = parts.first().map_or(1, |first| self.line(*first));
         found.map_or_else(|| Expr::nothing(line, line), |body| self.g_nested(*body, depth))
@@ -152,15 +171,21 @@ impl Walker<'_> {
 
     fn g_operand(&self, id: u32, depth: u32) -> Expr {
         let (line, end) = (self.line(id), self.end_line(id));
+        let node_kind = self.kind(id);
+        match node_kind {
+            "identifier" => return Expr::new(name(bare(self.text(id))), line, end),
+            "key" | "declared_name" => return Expr::declared(bare(self.text(id)), line),
+            "constant" | "string" | "package_declaration" => return Expr::new(Node::Constant, line, end),
+            "import_declaration" => return Expr::new(import(self.text(id)), line, end),
+            _ => {}
+        }
         let parts = self.children(id);
         let items = || self.g_items(&parts, depth);
         let body = || self.g_body(&parts, depth);
         let inside = |kind: &str| self.g_inside(&parts, kind, depth);
         let first = parts.first().map_or(&b""[..], |first| self.text(*first));
-        let node = match self.kind(id) {
-            "identifier" => name(bare(self.text(id))),
-            "key" | "declared_name" => return Expr::declared(bare(self.text(id)), line),
-            "unary" => return items().pop().map_or_else(|| Expr::nothing(line, end), |inner| inner.marked(first, line, end)),
+        let node = match node_kind {
+            "unary" => return items().pop().map_or_else(|| Expr::nothing(line, end), |inner| marked(inner, first, line, end)),
             "declaration" => {
                 let name = parts.last().map_or(id, |name| *name);
                 return Expr::typed(kind(first, line), self.text(name), self.line(name));
@@ -194,7 +219,6 @@ impl Walker<'_> {
             "expression_statement" => return Expr::list(items(), true, line, end),
             "list" => Node::Merge(items()),
             "annotation" => return annotation(first, inside("given_arguments"), line, end),
-            "import_declaration" => import(self.text(id)),
             "class_declaration" => {
                 let name = self.g_find(&parts, "declared_name").map(|name| text_of(self.text(name)));
                 let bases = parts.iter().filter(|part| self.kind(**part) == "bases").flat_map(|bases| self.children(*bases));
@@ -257,7 +281,7 @@ impl Walker<'_> {
     fn g_pieces(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
         let piece = |part: &u32| match self.kind(*part) {
             "reference" => Some(reference(self.text(*part), self.line(*part))),
-            "interpolation" => Some(interpolated(self.g_items(&self.children(*part), depth), self.line(*part), self.end_line(*part))),
+            "interpolation" => Some(interpolated(self.g_children_items(*part, depth), self.line(*part), self.end_line(*part))),
             _ => None,
         };
         parts.iter().filter_map(piece).collect()

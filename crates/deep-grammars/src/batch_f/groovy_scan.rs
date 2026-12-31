@@ -55,12 +55,59 @@ pub struct Raw {
     pub end: usize,
 }
 
-/// `>>` is two tokens, as in `Map<A, List<B>>`.
-const OPERATORS: &[&[u8]] = &[
-    b"<..<", b"<<=", b"**=", b"===", b"!==", b"==~", b"<=>", b"...", b"..<", b"<..", b"??.", b"*?.", b"?.@", b"->", b"==", b"=~", b"!=",
-    b"<=", b">=", b"&&", b"||", b"++", b"--", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=", b"?=", b"?:", b"?.", b"*.",
-    b"*:", b".&", b".@", b"::", b"**", b"<<", b"..",
-];
+/// Length of the longest Groovy operator at `start`, with `>>` kept as two
+/// tokens as in `Map<A, List<B>>`.
+#[inline]
+fn operator_len(src: &[u8], start: usize) -> usize {
+    let rest = &src[start..];
+    let len = match rest[0] {
+        b'<' => {
+            if rest.starts_with(b"<..<") { 4 }
+            else if rest.starts_with(b"<<=") || rest.starts_with(b"<=>") || rest.starts_with(b"<..") { 3 }
+            else if rest.starts_with(b"<=") || rest.starts_with(b"<<") { 2 }
+            else { 1 }
+        }
+        b'*' => {
+            if rest.starts_with(b"**=") || rest.starts_with(b"*?.") { 3 }
+            else if rest.starts_with(b"*=") || rest.starts_with(b"*.") || rest.starts_with(b"*:") || rest.starts_with(b"**") { 2 }
+            else { 1 }
+        }
+        b'=' => {
+            if rest.starts_with(b"===") || rest.starts_with(b"==~") { 3 }
+            else if rest.starts_with(b"==") || rest.starts_with(b"=~") { 2 }
+            else { 1 }
+        }
+        b'!' => {
+            if rest.starts_with(b"!==") { 3 }
+            else if rest.starts_with(b"!=") { 2 }
+            else { 1 }
+        }
+        b'.' => {
+            if rest.starts_with(b"...") || rest.starts_with(b"..<") { 3 }
+            else if rest.starts_with(b".&") || rest.starts_with(b".@") || rest.starts_with(b"..") { 2 }
+            else { 1 }
+        }
+        b'?' => {
+            if rest.starts_with(b"??.") || rest.starts_with(b"?.@") { 3 }
+            else if rest.starts_with(b"?=") || rest.starts_with(b"?:") || rest.starts_with(b"?.") { 2 }
+            else { 1 }
+        }
+        b'-' => if matches!(rest.get(1), Some(b'>' | b'-' | b'=')) { 2 } else { 1 },
+        b'>' => if rest.get(1) == Some(&b'=') { 2 } else { 1 },
+        b'&' => if matches!(rest.get(1), Some(b'&' | b'=')) { 2 } else { 1 },
+        b'|' => if matches!(rest.get(1), Some(b'|' | b'=')) { 2 } else { 1 },
+        b'+' => if matches!(rest.get(1), Some(b'+' | b'=')) { 2 } else { 1 },
+        b'/' | b'%' | b'^' => if rest.get(1) == Some(&b'=') { 2 } else { 1 },
+        b':' => if rest.get(1) == Some(&b':') { 2 } else { 1 },
+        _ => 1,
+    };
+    // `a ? .5 : b`, `a *.5`
+    if len > 1 && rest[len - 1] == b'.' && at(src, start + len).is_ascii_digit() && !(len == 2 && rest[0] == b'.') {
+        1
+    } else {
+        len
+    }
+}
 
 /// The level of an operator, or of a word that stands between two values.
 pub fn level(op: &[u8]) -> Option<Level> {
@@ -242,14 +289,7 @@ fn token(src: &[u8], start: usize) -> Raw {
         }
         (byte, _) if starts_name(byte) || byte == b'$' => cut(Sort::Word, past(src, start, in_word)),
         (byte, _) if byte.is_ascii_punctuation() && byte != b'\\' => {
-            let known = OPERATORS.iter().find(|op| src[start..].starts_with(op));
-            // `a ? .5 : b`, `a *.5`
-            let length = match known {
-                Some(op) if op.len() > 1 && op.ends_with(b".") && at(src, start + op.len()).is_ascii_digit() && **op != b".."[..] => 1,
-                Some(op) => op.len(),
-                None => 1,
-            };
-            cut(Sort::Operator, start + length)
+            cut(Sort::Operator, start + operator_len(src, start))
         }
         _ => cut(Sort::Other, start + 1),
     }
@@ -257,7 +297,7 @@ fn token(src: &[u8], start: usize) -> Raw {
 
 /// All tokens of `src`, one after the other and without gaps.
 pub fn scan(src: &[u8]) -> Vec<Raw> {
-    let (mut found, mut states, mut start) = (Vec::new(), vec![State::Code(0)], 0);
+    let (mut found, mut states, mut start) = (Vec::with_capacity(src.len() / 4 + 8), vec![State::Code(0)], 0);
     // The last token ends a value.
     let mut operand = false;
     // A `/` that nothing closes divides, and so does every one after it.
@@ -333,7 +373,7 @@ pub fn scan(src: &[u8]) -> Vec<Raw> {
 /// that has none is its own.
 pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
     let mut mates: Vec<usize> = (0..code.len()).collect();
-    let mut open: Vec<(usize, u8)> = Vec::new();
+    let mut open: Vec<(usize, u8)> = Vec::with_capacity(32);
     for (index, token) in code.iter().enumerate() {
         let kind = match token.sort {
             Sort::Quote | Sort::Unquote => b'"',
