@@ -12,7 +12,7 @@ impl Walker<'_> {
     pub(crate) fn run_solidity(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let items = self.sol_items(&self.children(self.stack[0].node), 0);
+            let items = self.sol_child_items(self.stack[0].node, 0);
             Writer::write(self, &Expr::body(items, 1, line));
         }
         self.facts.lines = line;
@@ -28,42 +28,63 @@ impl Walker<'_> {
             self.kind(at),
             "pair" | "assignment" | "conditional" | "binary" | "update" | "member" | "call_with_options" | "call" | "element_reference"
         ) {
-            let children = self.children(at);
-            let Some(first) = children.first().copied() else { break };
-            chain.push((at, children));
+            let first = self.node(at).first_child;
+            if first == NONE {
+                break;
+            }
+            chain.push((at, self.node(first).next_sibling));
             at = first;
         }
         let mut left = self.sol_operand(at, depth);
-        for (at, children) in chain.into_iter().rev() {
-            left = self.sol_step(left, at, &children[1..], depth);
+        for (at, second) in chain.into_iter().rev() {
+            left = self.sol_step(left, at, second, depth);
         }
         left
     }
 
     /// `left` and what an operator or a bracket after it adds.
-    fn sol_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
-        let (line, end) = (left.line, self.end_line(id));
-        let Some(last) = rest.last().copied() else { return left };
-        let inner = || self.sol_items(&self.children(last), depth);
+    fn sol_step(&self, left: Expr, id: u32, second: u32, depth: u32) -> Expr {
+        if second == NONE {
+            return left;
+        }
+        let line = left.line;
+        let mut last = second;
+        let mut rest_len = 1usize;
+        let mut cur = self.node(second).next_sibling;
+        while cur != NONE {
+            last = cur;
+            rest_len += 1;
+            cur = self.node(cur).next_sibling;
+        }
+        let end = self.end_line(id);
         match self.kind(id) {
-            "pair" if rest.len() > 1 => Expr::pair(left, self.sol_nested(last, depth)),
-            "assignment" if rest.len() > 1 => {
-                let op = self.text(rest[0]);
+            "pair" if rest_len > 1 => Expr::pair(left, self.sol_nested(last, depth)),
+            "assignment" if rest_len > 1 => {
+                let op = self.text(second);
                 Expr::assign(if op == b":=" { b"=" } else { op }, left, self.sol_nested(last, depth))
             }
-            "conditional" => match self.sol_items(rest, depth) {
-                mut sides if sides.len() == 2 => {
+            "conditional" => {
+                let mut sides = Vec::new();
+                let mut child = second;
+                while child != NONE {
+                    if self.sol_is_value(child) {
+                        sides.push(self.sol_nested(child, depth));
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                if sides.len() == 2 {
                     let other = sides.remove(1);
                     Expr::choice(left, sides.remove(0), other)
+                } else {
+                    left
                 }
-                _ => left,
-            },
-            "binary" if rest.len() > 1 => Expr::infix(left, self.sol_nested(last, depth)),
+            }
+            "binary" if rest_len > 1 => Expr::infix(left, self.sol_nested(last, depth)),
             "update" => left.marked(self.text(last), line, end),
-            "member" if rest.len() > 1 => Expr::member(left, self.text(last), self.line(last)),
-            "call_with_options" => Expr::new(Node::Instance(Box::new(left), inner()), line, end),
-            "call" => call(left, inner(), end),
-            "element_reference" => Expr::new(Node::Index(Box::new(left), inner()), line, end),
+            "member" if rest_len > 1 => Expr::member(left, self.text(last), self.line(last)),
+            "call_with_options" => Expr::new(Node::Instance(Box::new(left), self.sol_child_items(last, depth)), line, end),
+            "call" => call(left, self.sol_child_items(last, depth), end),
+            "element_reference" => Expr::new(Node::Index(Box::new(left), self.sol_child_items(last, depth)), line, end),
             _ => left,
         }
     }
@@ -75,6 +96,20 @@ impl Walker<'_> {
         self.sol_expression(id, depth + 1)
     }
 
+    /// The values and the statements among the direct children of `parent`,
+    /// without allocating an intermediate child-id buffer.
+    fn sol_child_items(&self, parent: u32, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            if self.sol_is_value(child) {
+                out.push(self.sol_nested(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
+    }
+
     /// The values and the statements among `parts`, without what separates or
     /// encloses them.
     fn sol_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
@@ -82,8 +117,9 @@ impl Walker<'_> {
     }
 
     /// True for all but the words, the operators and the brackets of a shape.
+    #[inline]
     fn sol_is_value(&self, id: u32) -> bool {
-        matches!(self.kind(id), "identifier" | "constant" | "declared_name" | "key") || !self.children(id).is_empty()
+        self.node(id).first_child != NONE || matches!(self.kind(id), "identifier" | "constant" | "declared_name" | "key")
     }
 
     fn sol_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -96,7 +132,7 @@ impl Walker<'_> {
 
     /// The items of the bracket `kind` among `parts`.
     fn sol_inside(&self, parts: &[u32], kind: &str, depth: u32) -> Vec<Expr> {
-        self.sol_find(parts, kind).map_or_else(Vec::new, |found| self.sol_items(&self.children(found), depth))
+        self.sol_find(parts, kind).map_or_else(Vec::new, |found| self.sol_child_items(found, depth))
     }
 
     fn sol_block(&self, parts: &[u32], depth: u32) -> Option<Expr> {
@@ -105,22 +141,27 @@ impl Walker<'_> {
 
     /// The value that stands among `parts` outside of all brackets.
     fn sol_valued(&self, parts: &[u32], depth: u32) -> Option<Expr> {
-        let shapes = ["block", "head", "else_clause", "case_clause", "catch_clause", "returns"];
-        let found = parts.iter().find(|part| self.sol_is_value(**part) && !shapes.contains(&self.kind(**part)));
+        let found = parts.iter().find(|part| {
+            self.sol_is_value(**part)
+                && !matches!(self.kind(**part), "block" | "head" | "else_clause" | "case_clause" | "catch_clause" | "returns")
+        });
         found.map(|found| self.sol_nested(*found, depth))
     }
 
     /// What an `if` or its like tests. In Yul it stands without brackets.
     fn sol_test(&self, parts: &[u32], depth: u32) -> Expr {
         match self.sol_find(parts, "head") {
-            Some(head) => Expr::list(self.sol_inside(parts, "head", depth), false, self.line(head), self.end_line(head)),
+            Some(head) => Expr::list(self.sol_child_items(head, depth), false, self.line(head), self.end_line(head)),
             None => self.sol_valued(parts, depth).unwrap_or_else(|| Expr::nothing(1, 1)),
         }
     }
 
     /// The statement that a clause holds: the last of `parts`, if it is one.
     fn sol_body(&self, parts: &[u32], depth: u32) -> Expr {
-        let found = parts.iter().skip(1).rfind(|part| !matches!(self.kind(**part), "head" | "else_clause") && !self.children(**part).is_empty());
+        let found = parts
+            .iter()
+            .skip(1)
+            .rfind(|part| self.node(**part).first_child != NONE && !matches!(self.kind(**part), "head" | "else_clause"));
         let line = parts.first().map_or(1, |first| self.line(*first));
         found.map_or_else(|| Expr::nothing(line, line), |body| self.sol_nested(*body, depth))
     }
@@ -146,12 +187,36 @@ impl Walker<'_> {
     }
 
     fn sol_operand(&self, id: u32, depth: u32) -> Expr {
-        let (line, end) = (self.line(id), self.end_line(id));
-        let parts = self.children(id);
-        let items = || self.sol_items(&parts, depth);
-        let node = match self.kind(id) {
-            "identifier" => name(self.text(id)),
+        let kind = self.kind(id);
+        let line = self.line(id);
+        match kind {
+            "identifier" => return Expr::new(name(self.text(id)), line, self.end_line(id)),
             "declared_name" | "key" => return Expr::declared(self.text(id), line),
+            "constant" => return Expr::new(Node::Constant, line, self.end_line(id)),
+            "parenthesized_expression" => return Expr::list(self.sol_child_items(id, depth), false, line, self.end_line(id)),
+            "expression_statement" => return listed(self.sol_child_items(id, depth), line, self.end_line(id)),
+            "array" | "named_arguments" => return Expr::new(Node::Merge(self.sol_child_items(id, depth)), line, self.end_line(id)),
+            "block" => return Expr::new(Node::Body(self.sol_child_items(id, depth)), line, self.end_line(id)),
+            "return_statement" => {
+                let last = self.sol_child_items(id, depth).pop().map(Box::new);
+                return Expr::new(Node::Return(last), line, self.end_line(id));
+            }
+            "import_directive" => {
+                let first = self.node(id).first_child;
+                let text = if first != NONE { self.text(first) } else { b"" };
+                return Expr::new(import(text), line, self.end_line(id));
+            }
+            "using_directive" => {
+                let first = self.node(id).first_child;
+                let text = if first != NONE { self.text(first) } else { b"" };
+                return Expr::new(using(text, line), line, self.end_line(id));
+            }
+            "if_statement" => return Expr::new(self.sol_branches(id, depth), line, self.end_line(id)),
+            _ => {}
+        }
+        let end = self.end_line(id);
+        let parts = self.children(id);
+        let node = match kind {
             "declaration" => {
                 let named = self.sol_find(&parts, "declared_name");
                 let of = parts.first().map_or(&b""[..], |of| self.text(*of));
@@ -159,28 +224,27 @@ impl Walker<'_> {
             }
             "unary" => {
                 let op = parts.first().map_or(&b""[..], |op| self.text(*op));
-                let inner = items().pop().unwrap_or_else(|| Expr::nothing(end, end));
+                let inner = self.sol_items(&parts, depth).pop().unwrap_or_else(|| Expr::nothing(end, end));
                 return prefixed(op, inner, line, end);
             }
-            "parenthesized_expression" => return Expr::list(items(), false, line, end),
-            "expression_statement" => return listed(items(), line, end),
-            "array" | "named_arguments" => Node::Merge(items()),
-            "block" => Node::Body(items()),
-            "import_directive" => import(parts.first().map_or(&b""[..], |import| self.text(*import))),
-            "using_directive" => using(parts.first().map_or(&b""[..], |using| self.text(*using)), line),
             "contract_definition" => {
-                let bases = parts.iter().filter(|part| self.kind(**part) == "bases").flat_map(|bases| self.children(*bases));
-                let bases = self.sol_items(&bases.collect::<Vec<u32>>(), depth);
+                let mut bases = Vec::new();
+                for &part in &parts {
+                    if self.kind(part) == "bases" {
+                        bases.extend(self.sol_child_items(part, depth));
+                    }
+                }
                 contained(self.sol_text(&parts, "declared_name"), bases, self.sol_inside(&parts, "members", depth))
             }
             "struct_definition" | "enum_definition" | "event_definition" | "error_definition" | "type_definition" => {
                 contained(self.sol_text(&parts, "declared_name"), Vec::new(), Vec::new())
             }
             "function_definition" | "modifier_definition" => return self.sol_routine(&parts, line, end, depth),
-            "if_statement" => self.sol_branches(id, depth),
             "while_statement" => Node::While(Box::new(self.sol_test(&parts, depth)), Box::new(self.sol_body(&parts, depth))),
             "do_statement" => {
-                let test = self.sol_find(&parts, "head").map(|_| self.sol_test(&parts, depth));
+                let test = self
+                    .sol_find(&parts, "head")
+                    .map(|head| Expr::list(self.sol_child_items(head, depth), false, self.line(head), self.end_line(head)));
                 Expr::repeated(self.sol_body(&parts, depth), test, line)
             }
             "for_statement" => self.sol_counted(&parts, line, depth),
@@ -195,7 +259,6 @@ impl Walker<'_> {
                 Expr::switched(self.sol_test(&parts, depth), Expr::body(cases, line, end), line, end)
             }
             "try_statement" => self.sol_attempt(&parts, line, end, depth),
-            "return_statement" => Node::Return(items().pop().map(Box::new)),
             _ => Node::Constant,
         };
         Expr::new(node, line, end)
@@ -235,10 +298,10 @@ impl Walker<'_> {
         let mut found = Signature::default();
         for part in parts.iter().copied() {
             match self.kind(part) {
-                "parameters" => found.params = self.sol_items(&self.children(part), depth),
+                "parameters" => found.params = self.sol_child_items(part, depth),
                 "attribute" => found.attribute(self.text(part)),
                 "returns" => found.results = self.sol_inside(&self.children(part), "parameters", depth),
-                "results" => found.results.extend(self.sol_items(&self.children(part), depth)),
+                "results" => found.results.extend(self.sol_child_items(part, depth)),
                 "block" => {}
                 _ if self.sol_is_value(part) => found.around.push(self.sol_nested(part, depth)),
                 _ => {}
