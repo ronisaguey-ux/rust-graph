@@ -130,6 +130,62 @@ pub fn number_end(src: &[u8], start: usize) -> usize {
     }
 }
 
+/// Behind the `/' ... '/` block comment that opens at `start`. Block comments
+/// may nest.
+pub fn block_comment_end(src: &[u8], start: usize) -> usize {
+    let mut depth = 1u32;
+    let mut end = start + 2;
+    while end < src.len() {
+        match (at(src, end), at(src, end + 1)) {
+            (b'/', b'\'') => {
+                depth += 1;
+                end += 2;
+            }
+            (b'\'', b'/') => {
+                depth -= 1;
+                end += 2;
+                if depth == 0 {
+                    return end;
+                }
+            }
+            _ => end += 1,
+        }
+    }
+    src.len()
+}
+
+/// Behind the `!"..."` escaped string that opens at `start`. `\"` and `""`
+/// both escape a quote inside it.
+pub fn escaped_string_end(src: &[u8], start: usize) -> Result<usize, usize> {
+    let mut end = start + 2;
+    while end < src.len() {
+        match src[end] {
+            b'\\' if end + 1 < src.len() => end += 2,
+            b'"' if at(src, end + 1) == b'"' => end += 2,
+            b'"' => return Ok(end + 1),
+            _ => end += 1,
+        }
+    }
+    Err(line_end(src, start))
+}
+
+/// Behind a `#` directive at `start`, including any lines joined by trailing
+/// `_` line continuations.
+pub fn directive_end(src: &[u8], start: usize) -> usize {
+    let mut end = line_end(src, start);
+    loop {
+        let mut back = end;
+        while back > start && matches!(at(src, back - 1), b' ' | b'\t') {
+            back -= 1;
+        }
+        if back > start && at(src, back - 1) == b'_' && (back == start + 1 || !is_word(at(src, back - 2))) && end < src.len() {
+            end = line_end(src, break_end(src, end));
+        } else {
+            return end;
+        }
+    }
+}
+
 /// Behind the string that opens at `start`, which may span lines; the end of
 /// the line as the error when it never closes. `"a"c` is a character.
 pub fn string_end(src: &[u8], start: usize) -> Result<usize, usize> {
@@ -297,13 +353,15 @@ pub fn code(src: &[u8], start: usize) -> (usize, bool) {
         end = blanks_end(src, end);
         if is_break(at(src, end)) {
             end += 1;
+        } else if at(src, end) == b'/' && at(src, end + 1) == b'\'' {
+            end = block_comment_end(src, end);
         } else if at(src, end) == b'\'' || is(src, end, b"rem") {
             end = line_end(src, end);
         } else if let Some(next) = continuation(src, end) {
             end = next;
         } else if let Some(word) = directive(src, end) {
             branch |= starts_branch(src, word);
-            end = line_end(src, end);
+            end = directive_end(src, end);
         } else {
             return (end, branch);
         }
