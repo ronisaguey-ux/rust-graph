@@ -293,7 +293,7 @@ pub(crate) fn switched(of: Expr, arms: Vec<Arm>, line: u32, end: u32) -> Expr {
     let arms = arms.into_iter().map(|arm| {
         let test: Vec<Expr> = of.take().into_iter().chain(arm.values).collect();
         let test = (!test.is_empty()).then(|| Expr::new(Node::Merge(test), arm.line, arm.line));
-        let binds = arm.names.first().map(|name| captured(&[*name], vec![again(&from)], arm.line));
+        let binds = (!arm.names.is_empty()).then(|| captured(&arm.names, vec![again(&from)], arm.line));
         (test, within(binds, arm.body))
     });
     let arms: Vec<(Option<Expr>, Expr)> = arms.collect();

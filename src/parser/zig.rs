@@ -22,6 +22,7 @@ struct Token {
     start: usize,
     end: usize,
     line: u32,
+    end_line: u32,
 }
 
 struct Reader<'a> {
@@ -35,13 +36,16 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_zig(&mut self) {
-        let (mut toks, mut line, mut start) = (Vec::new(), 1, 0);
+        let (mut toks, mut line, mut start) = (Vec::with_capacity(self.src.len() / 5), 1, 0);
         while start < self.src.len() {
             let (sort, end) = next(self.src, start);
-            if !matches!(sort, Sort::Blank | Sort::Comment) {
-                toks.push(Token { sort, start, end, line });
+            let start_line = line;
+            if matches!(sort, Sort::Blank | Sort::Comment | Sort::Text | Sort::Broken) {
+                line += self.src[start..end].iter().filter(|&&byte| byte == b'\n').count() as u32;
             }
-            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            if !matches!(sort, Sort::Blank | Sort::Comment) {
+                toks.push(Token { sort, start, end, line: start_line, end_line: line });
+            }
             start = end;
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
@@ -57,12 +61,13 @@ impl Parser<'_> {
 }
 
 /// True for an operator that has a value on each side.
+#[inline]
 fn is_infix(op: &[u8]) -> bool {
-    const INFIX: &[&[u8]] = &[
-        b"!=", b"%", b"&", b"*", b"*%", b"**", b"*|", b"+", b"+%", b"++", b"+|", b"-", b"-%", b"-|", b"/", b"<", b"<<", b"<<|", b"<=",
-        b"==", b">", b">=", b">>", b"^", b"and", b"or", b"|", b"||",
-    ];
-    INFIX.binary_search(&op).is_ok()
+    matches!(
+        op,
+        b"!=" | b"%" | b"&" | b"*" | b"*%" | b"**" | b"*|" | b"+" | b"+%" | b"++" | b"+|" | b"-" | b"-%" | b"-|" | b"/" | b"<" | b"<<"
+            | b"<<|" | b"<=" | b"==" | b">" | b">=" | b">>" | b"^" | b"and" | b"or" | b"|" | b"||"
+    )
 }
 
 /// `=`, `+=`, `<<|=`
@@ -88,10 +93,11 @@ impl<'a> Reader<'a> {
         self.toks.get(self.at).map_or(self.line, |token| token.line)
     }
 
+    #[inline]
     fn bump(&mut self) -> &'a [u8] {
         let Some(token) = self.toks.get(self.at) else { return b"" };
         let text = &self.src[token.start..token.end];
-        self.line = token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        self.line = token.end_line;
         self.at += 1;
         text
     }
