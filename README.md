@@ -1,5 +1,7 @@
 # rust-graph
 
+<img src="assets/logo.svg" alt="rust-graph logo" width="160">
+
 A code knowledge graph for **43 languages** in one static binary — Rust standard
 library only, no parser libraries and no crates.
 
