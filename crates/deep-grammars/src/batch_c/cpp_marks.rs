@@ -34,6 +34,13 @@ impl<'a> Shaper<'a> {
             }
             at = match self.kind(at) {
                 KW_CLASS | KW_STRUCT | KW_UNION | KW_ENUM => self.class(at),
+                IDENT if types.built_in && self.code.is_enum_macro(at) => {
+                    self.mark(at, ENUM_MACRO);
+                    self.arguments(at + 1);
+                    let open = self.code.macro_end(at);
+                    self.enum_body_marks(open);
+                    self.code.past(open)
+                }
                 IDENT if types.built_in && self.code.is_interface(at) => {
                     self.mark(at, INTERFACE);
                     if self.kind(at + 1) == LPAREN {
@@ -121,26 +128,32 @@ impl<'a> Shaper<'a> {
         let Some(open) = class.body else { return class.end };
         let close = self.code.mate(open);
         if enumerates {
-            let mut at = open + 1;
-            while at < close {
-                let next = self.code.comma(at, close);
-                if self.kind(at + 1) == LPAREN {
-                    self.arguments(at + 1);
-                }
-                let equals = self.code.find(at, next, |kind| kind == ASSIGN);
-                // `OLD DEPRECATED = 3,`
-                let mut word = self.code.macro_end(at);
-                while word < equals {
-                    word = if self.kind(word) == IDENT { self.macro_use(word) } else { self.code.past(word) };
-                }
-                self.expression((equals + 1).min(next), next);
-                at = next + 1;
-            }
+            self.enum_body_marks(open);
         } else {
             let name = if end > start { self.code.text(self.code.last_word(end)) } else { b"" };
             self.items(open + 1, close, Place::Class(name));
         }
         close + 1
+    }
+
+    /// Marks the enumerator initializers inside `enum_body` opening at `open`.
+    fn enum_body_marks(&mut self, open: usize) {
+        let close = self.code.mate(open);
+        let mut at = open + 1;
+        while at < close {
+            let next = self.code.comma(at, close);
+            if self.kind(at + 1) == LPAREN {
+                self.arguments(at + 1);
+            }
+            let equals = self.code.find(at, next, |kind| kind == ASSIGN);
+            // `OLD DEPRECATED = 3,`
+            let mut word = self.code.macro_end(at);
+            while word < equals {
+                word = if self.kind(word) == IDENT { self.macro_use(word) } else { self.code.past(word) };
+            }
+            self.expression((equals + 1).min(next), next);
+            at = next + 1;
+        }
     }
 
     /// Marks a type and what follows it without a name.
@@ -219,7 +232,13 @@ impl<'a> Shaper<'a> {
             if self.kind(name) == LBRACKET {
                 self.mark(at, BINDING);
                 at = self.code.past(name);
-            } else if end > name && self.constructed(end, place) && self.kind(name) != LPAREN {
+            } else if end > name
+                && self.kind(name) != LPAREN
+                && (self.constructed(end, place)
+                    || self.kind(end) == LPAREN
+                        && self.kind(self.code.past(end)) == ASSIGN
+                        && !matches!(self.kind(self.code.past(end) + 1), KW_DEFAULT | KW_DELETE | NUMBER))
+            {
                 self.declarator(at, end, true);
                 self.mark(end, CONSTRUCTED);
                 self.arguments(end);

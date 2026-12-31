@@ -214,8 +214,21 @@ impl Brackets<'_> {
                     types.built_in = true;
                     self.macro_end(at)
                 }
-                // `inline DEPRECATED("...") int f();`
-                IDENT if types.specified && !types.typed() && self.is_called_macro(at) => self.macro_end(at),
+                // `inline DEPRECATED("...") int f();` or `SWIFT_CC(swift) void(...)`
+                IDENT
+                    if !types.typed()
+                        && (types.specified || self.level(at) == 2 && self.same_line(self.macro_end(at) - 1, self.macro_end(at)))
+                        && self.is_called_macro(at) =>
+                {
+                    self.macro_end(at)
+                }
+                // `void SWIFT_CC(swiftasync) fn(...)`
+                IDENT if types.typed() && self.is_post_type_called_macro(at) => self.macro_end(at),
+                // `PE_ENUM(uint16_t, Name) { ... };` or `typedef EH_FRAME_OPTIONS(u8, Name) { ... };`
+                IDENT if !types.typed() && self.is_enum_macro(at) => {
+                    types.built_in = true;
+                    self.past(self.macro_end(at))
+                }
                 // `interface Shape : public Base {`
                 IDENT if !types.typed() && self.is_interface(at) => {
                     types.built_in = true;
@@ -274,12 +287,22 @@ impl Brackets<'_> {
                     || matches!(self.kind(next + 1), KW_TYPENAME | KW_CLASS | KW_STRUCT | KW_UNION | KW_ENUM | KW_AUTO | KW_DECLTYPE)
                     || end > next + 1 && matches!(self.kind(end), IDENT | STAR | AMP | ANDAND)
             }
-            // `Size constexpr limit = 3;`: the word is the type itself.
+            // `Size constexpr limit = 3;`, `JobPriority static fn(...)`: the word is the type itself.
             KW_CONSTEXPR | KW_STATIC | KW_INLINE => {
                 let name = next + 1;
-                !(self.kind(name) == IDENT && matches!(self.kind(name + 1), ASSIGN | SEMI | COMMA | LBRACKET))
+                !(self.kind(name) == IDENT
+                    && (matches!(self.kind(name + 1), ASSIGN | SEMI | COMMA | LBRACKET)
+                        || self.kind(name + 1) == LPAREN && self.level(index) < 2))
             }
             kind => is_specifier(kind) && kind != KW_ATTRIBUTE && kind != KW_ALIGNAS,
+        }
+    }
+
+    /// Whether the tokens at `left` and `right` sit on the same source line.
+    fn same_line(&self, left: usize, right: usize) -> bool {
+        match (self.code.get(left), self.code.get(right)) {
+            (Some(a), Some(b)) if a.end <= b.start => !self.src[a.end..b.start].contains(&b'\n'),
+            _ => false,
         }
     }
 
@@ -287,9 +310,62 @@ impl Brackets<'_> {
     fn is_called_macro(&self, index: usize) -> bool {
         let end = self.macro_end(index);
         let name = self.name(end);
-        end > index + 1
+        end > index + 2
             && (is_specifier(self.kind(end)) && !matches!(self.kind(end), KW_ATTRIBUTE | KW_ALIGNAS)
-                || name > end && matches!(self.kind(name), IDENT | STAR | AMP | ANDAND | GLOBAL | KW_OPERATOR))
+                || name > end
+                    && (matches!(self.kind(name), IDENT | STAR | AMP | ANDAND | GLOBAL | KW_OPERATOR)
+                        || self.kind(name) == LPAREN && self.level(index) == 2 && self.parameters(name, true)))
+    }
+
+    /// Whether a calling-convention macro `MACRO(arg)` stands between a return
+    /// type and the declarator it qualifies: `void SWIFT_CC(swift) fn(...)`.
+    fn is_post_type_called_macro(&self, index: usize) -> bool {
+        let end = self.macro_end(index);
+        if end <= index + 2 || self.level(index) < 2 || self.parameters(index + 1, false) {
+            return false;
+        }
+        let ptr = self.pointers(end);
+        if !matches!(self.kind(ptr), IDENT | GLOBAL | KW_OPERATOR | TILDE) {
+            return false;
+        }
+        let decl = self.declared(ptr);
+        decl > ptr && matches!(self.kind(decl), LPAREN | SEMI | ASSIGN | COMMA | LBRACE | LBRACKET)
+    }
+
+    /// Whether the macro at `index` heads an enum body: `PE_ENUM(u16, Name) { A = 1, }`.
+    pub fn is_enum_macro(&self, index: usize) -> bool {
+        let brace = self.macro_end(index);
+        brace > index + 1
+            && self.kind(brace) == LBRACE
+            && self.opens(brace)
+            && self.holds_enumerators(brace)
+    }
+
+    /// Whether the braces at `open` hold comma-separated enumerators and no `;`.
+    pub fn holds_enumerators(&self, open: usize) -> bool {
+        let close = self.mate(open);
+        if self.is_block(open) || open + 1 >= close {
+            return false;
+        }
+        let mut at = open + 1;
+        while at < close {
+            if self.kind(at) != IDENT {
+                return false;
+            }
+            let next = self.comma(at, close);
+            let mut cur = self.macro_end(at);
+            while cur < next && !matches!(self.kind(cur), ASSIGN) {
+                cur = if self.kind(cur) == IDENT { self.macro_end(cur) } else { self.attribute(cur).max(cur + 1) };
+                if cur > next {
+                    return false;
+                }
+            }
+            if cur < next && self.kind(cur) != ASSIGN {
+                return false;
+            }
+            at = next + 1;
+        }
+        true
     }
 
     /// Whether the macro at `index` stands for `struct`:
@@ -356,7 +432,9 @@ impl Brackets<'_> {
     pub fn points(&self, open: usize) -> bool {
         self.wraps(open)
             && self.kind(self.past(open)) == LPAREN
-            && (self.kind(open + 1) == STAR || self.kind(open + 1) == IDENT && self.kind(open + 2) == STAR)
+            && (self.kind(open + 1) == STAR
+                || self.kind(open + 1) == IDENT && self.kind(open + 2) == STAR
+                || self.member_pointer(open + 1).is_some())
     }
 
     /// Whether the word at `index`, after a type, is a macro before a name.
