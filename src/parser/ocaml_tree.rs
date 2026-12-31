@@ -297,13 +297,26 @@ fn is_concatenation(operator: &str) -> bool {
 pub(crate) fn chain(parts: Vec<Part>, line: u32) -> Expr {
     let end = parts.last().map_or(line, |part| part.end);
     let line = parts.first().map_or(line, |part| part.line);
-    let assigns = |part: &Part| matches!(&part.piece, Piece::Operator(name) if name == ":=" || name == "<-");
-    if let Some(at) = parts.iter().position(assigns) {
+    let mut has_op = false;
+    let mut assign_at = None;
+    for (i, part) in parts.iter().enumerate() {
+        if let Piece::Operator(name) = &part.piece {
+            has_op = true;
+            if assign_at.is_none() && (name == ":=" || name == "<-") {
+                assign_at = Some(i);
+                break;
+            }
+        }
+    }
+    if let Some(at) = assign_at {
         let mut left = parts;
         let right = left.split_off(at + 1);
         left.pop();
         let (left, right) = (side(left, line), chain(right, line));
         return Expr::new(Node::Assign(Box::new(left), Box::new(right)), line, end);
+    }
+    if !has_op {
+        return applied(parts, line);
     }
     side(parts, line)
 }
@@ -316,28 +329,49 @@ pub(crate) fn field(mut parts: Vec<Part>, line: u32) -> Expr {
     chain(parts, line)
 }
 
+fn has_matching_op(parts: &[Part], pred: impl Fn(&str) -> bool) -> bool {
+    parts.iter().any(|part| matches!(&part.piece, Piece::Operator(name) if pred(name)))
+}
+
 /// A chain that assigns nothing.
 fn side(parts: Vec<Part>, line: u32) -> Expr {
+    if !has_matching_op(&parts, |name| name == ",") {
+        return tested(parts, line);
+    }
     let (items, _) = split(parts, |name| name == ",");
-    group(items.into_iter().map(|item| split(item, is_test).0).map(|tests| group(tests.into_iter().map(|test| compared(test, line)).collect(), line)).collect(), line)
+    group(items.into_iter().map(|item| tested(item, line)).collect(), line)
+}
+
+fn tested(parts: Vec<Part>, line: u32) -> Expr {
+    if !has_matching_op(&parts, is_test) {
+        return compared(parts, line);
+    }
+    let (tests, _) = split(parts, is_test);
+    group(tests.into_iter().map(|test| compared(test, line)).collect(), line)
 }
 
 /// Values side by side. One alone is that value.
 pub(crate) fn group(mut items: Vec<Expr>, line: u32) -> Expr {
     if items.len() == 1 {
-        return items.remove(0);
+        return items.pop().unwrap();
     }
     let (first, end) = (items.first().map_or(line, |item| item.line), items.last().map_or(line, |item| item.end));
     Expr::new(Node::Group(items), first, end)
 }
 
 fn compared(parts: Vec<Part>, line: u32) -> Expr {
+    if !has_matching_op(&parts, is_comparison) {
+        return concatenated(parts, line);
+    }
     let (items, operators) = split(parts, is_comparison);
     combine(items.into_iter().map(|item| concatenated(item, line)).collect(), operators, line)
 }
 
 /// `f @@ g @@ x` starts at its end.
 fn concatenated(parts: Vec<Part>, line: u32) -> Expr {
+    if !has_matching_op(&parts, is_concatenation) {
+        return calculated(parts, line);
+    }
     let (items, operators) = split(parts, is_concatenation);
     let mut items: Vec<Expr> = items.into_iter().map(|item| calculated(item, line)).collect();
     if operators.iter().all(|by| way(&by.0) == Way::Plain) {
@@ -351,6 +385,9 @@ fn concatenated(parts: Vec<Part>, line: u32) -> Expr {
 }
 
 fn calculated(parts: Vec<Part>, line: u32) -> Expr {
+    if !has_matching_op(&parts, |_| true) {
+        return applied(parts, line);
+    }
     let (items, operators) = split(parts, |_| true);
     combine(items.into_iter().map(|item| applied(item, line)).collect(), operators, line)
 }
@@ -422,6 +459,7 @@ fn split(parts: Vec<Part>, splits: impl Fn(&str) -> bool) -> (Vec<Vec<Part>>, Ve
 /// `f x ~y:z`
 fn applied(parts: Vec<Part>, line: u32) -> Expr {
     let mut parts = parts.into_iter().peekable();
+    let mut head: Option<Expr> = None;
     let mut args: Vec<Arg> = Vec::new();
     while let Some(part) = parts.next() {
         let (piece, name) = match part.piece {
@@ -431,7 +469,12 @@ fn applied(parts: Vec<Part>, line: u32) -> Expr {
             },
             Piece::Mark => match parts.next() {
                 Some(Part { piece: Piece::Word(name), line, end }) => {
-                    args.push(Arg { name: Some(name.clone()), value: Expr::new(Node::Name(name), line, end) });
+                    let value = Expr::new(Node::Name(name.clone()), line, end);
+                    if head.is_none() {
+                        head = Some(value);
+                    } else {
+                        args.push(Arg { name: Some(name), value });
+                    }
                     continue;
                 }
                 Some(next) => (next, None),
@@ -441,14 +484,18 @@ fn applied(parts: Vec<Part>, line: u32) -> Expr {
             _ => (part, None),
         };
         if let Some(value) = simple(piece, &mut parts) {
-            args.push(Arg { name, value });
+            if head.is_none() {
+                head = Some(value);
+            } else {
+                args.push(Arg { name, value });
+            }
         }
     }
-    if args.is_empty() {
-        return Expr::nothing(line, line);
+    match head {
+        None => Expr::nothing(line, line),
+        Some(head) if args.is_empty() => head,
+        Some(head) => given(head, args),
     }
-    let head = args.remove(0).value;
-    given(head, args)
 }
 
 /// A value with the fields, the methods and the brackets after it.
@@ -696,7 +743,7 @@ pub(crate) fn block(mut items: Vec<Expr>, line: u32) -> Expr {
         return Expr::nothing(line, line);
     }
     if items.len() == 1 && !matches!(items[0].node, Node::Let(_) | Node::Module(_) | Node::Open(..)) {
-        return items.remove(0);
+        return items.pop().unwrap();
     }
     let (first, end) = (items.first().map_or(line, |item| item.line), items.last().map_or(line, |item| item.end));
     Expr::new(Node::Block(items), first, end)
