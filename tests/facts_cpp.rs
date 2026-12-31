@@ -269,3 +269,111 @@ int clamped(int a, int b) {
         ],
     );
 }
+
+/// General C/C++ constructs found in stdlib/runtime headers: attributes in type
+/// qualifiers and before `extern "C"`, macro-headed enum blocks, defer-style
+/// macro blocks, pointer-to-member function arrays, qualified macro declarators,
+/// global placement `::new`, `decltype(...)` template args, `sizeof` on
+/// constant-parameter templates, enum initializers, lambda call arguments,
+/// string-macro concatenation, and calling-convention macro prefixes.
+#[test]
+fn stdlib_header_attributes_macros_placement_new_and_lambdas_agree() {
+    let cpp_body = r##"__attribute__((weak, visibility("hidden")))
+extern "C"
+char force_load_sym = 0;
+
+using FnAlias = CALL_CC(fast) ResultType(size_t flags, Context *ctx);
+void CALL_CC(fast) exported_entry(Context *ctx);
+
+ENUM_MACRO(uint16_t, Kind) {
+    KIND_NONE = 0,
+    KIND_ONE = 1,
+};
+
+typedef ENUM_MACRO(uint8_t, Encoding) {
+    ENC_OMIT = 0xff,
+    ENC_A = 'A',
+} Encoding;
+
+static constexpr int Bits = Traits<decltype(Union<Ts...>::Val)>::Bits;
+static constexpr size_t InlineBytes = MaxBytes - sizeof(SmallVec<T, 0>);
+static constexpr size_t SlabCap = 1024 - Alloc<0, nullptr, Cfg>::headerSize();
+const char path_buf[] = L"" FIXED_PATH_MACRO;
+
+struct Runner {
+    enum : uint32_t {
+        MASK_A = 0x7,
+        MASK_B = 0x8,
+        MASK_ALL = MASK_A | MASK_B,
+        MASK_INV = ~MASK_ALL,
+    };
+
+    template <size_t... Ns>
+    int &get() const {
+        int *(Runner::*Fns[])() const = { &Runner::helper<Ns>... };
+        for (auto &fn : Fns)
+            if (int *p = (this->*fn)())
+                return *p;
+        unreachable_call("end");
+    }
+
+    void push(int x) {
+        lock_mutex(&mtx);
+        DEFER_BLOCK { unlock_mutex(&mtx); };
+        uint64_t leeway;
+        auto rec = ::new (alloc_buf) Record(x);
+        ::new ((void*) this->end()) T(::std::move(this->back()));
+        bool ok = waiter.wait([&] {
+            val = Value.load(std::memory_order_relaxed);
+            return check_ready(val);
+        });
+    }
+};
+
+ssize_t __attribute__((noinline))
+read_safe(void *to, const void *from, size_t len) {
+    memcpy(to, from, len);
+    return len;
+}
+
+CALL_CC(fast)
+int
+static escalate_impl(void *task) {
+    log_msg("escalate", task);
+    return 0;
+}
+
+const Meta ns::META_SYM(EMPTY_TAG) = {
+    { &WITNESS_SYM(EMPTY_TAG) },
+    { Kind::Tuple, 0, nullptr }
+};
+"##;
+    both(
+        "stdlib_constructs.hpp",
+        cpp_body,
+        &[
+            r#"["a",18,["Bits"]"#,
+            r#"["a",19,["InlineBytes"]"#,
+            r#"["a",20,["SlabCap"]"#,
+            r#"["a",21,["path_buf"]"#,
+            r#"["n","FIXED_PATH_MACRO"]"#,
+            r#"["n","nullptr"]"#,
+            r#"["n","MASK_ALL"]"#,
+            r#"["n","MASK_INV"]"#,
+            "unreachable_call",
+            "unlock_mutex",
+            "Record",
+            "memcpy",
+            "log_msg",
+            "WITNESS_SYM",
+        ],
+    );
+
+    let c_body = r##"#ifdef __cplusplus
+extern "C" [[noreturn]]
+#endif
+void exit_now(int);
+CALL_CC(fast) void enqueue_job(Job *job);
+"##;
+    both("stdlib_c_constructs.h", c_body, &[]);
+}

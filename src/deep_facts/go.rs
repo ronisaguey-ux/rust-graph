@@ -7435,7 +7435,11 @@ fn dotted_piece(text: &str) -> bool {
                 for (at, &child) in children.iter().enumerate() {
                     let child_kind = self.kind(child);
                     if matches!(child_kind, "cast_type" | "sizeof_operand" | "user_cast_head") {
-                        for word in self.c_words_of(child) {
+                        let words = self.c_words_of(child);
+                        if words.is_empty() && child_kind == "cast_type" {
+                            parts.push("0".to_string());
+                        }
+                        for word in words {
                             let mut form = String::from("[\"n\",");
                             push_string(&mut form, &word);
                             form.push(']');
@@ -9105,7 +9109,20 @@ fn dotted_piece(text: &str) -> bool {
             }
         }
         let out = format!("[\"c\",{index},{receiver},{arg_list}]");
-        let _ = is_new;
+        if is_new && self.language.name == "cpp" {
+            if let Some(placement) = children.iter().copied().find(|&child| self.kind(child) == "new_placement") {
+                let mut placed = Vec::new();
+                for child in self.children(placement) {
+                    if !self.is_layout(child) && !matches!(self.kind(child), "(" | ")" | ",") {
+                        placed.push(self.form(child));
+                    }
+                }
+                if !placed.is_empty() {
+                    placed.push(out);
+                    return (format!("[\"m\",[{}]]", placed.join(",")), Some((index as u32, receiver)));
+                }
+            }
+        }
         let link = (index as u32, receiver);
         (out, Some(link))
     }
