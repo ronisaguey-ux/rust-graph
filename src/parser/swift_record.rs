@@ -10,13 +10,14 @@ use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, VIS_PUBLIC};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
     /// The type of each name that is declared with one: none if it is not the
     /// same in all of the file.
-    types: BTreeMap<String, Option<String>>,
+    types: HashMap<String, Option<String>>,
     /// The types around what is read, the innermost last.
     owners: Vec<String>,
     /// What the `return`s of the closure being read have handed on. None in a
@@ -115,7 +116,7 @@ fn origin(callee: &Expr) -> String {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new(), owners: Vec::new(), handed: None };
+        let mut writer = Writer { sink, types: HashMap::new(), owners: Vec::new(), handed: None };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
         writer.sink.facts().vars.extend(known);
@@ -124,9 +125,23 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn typed(&mut self, name: &str, class: Option<String>) {
         let Some(class) = class else { return };
         let class = class.rsplit('.').next().unwrap_or_default();
-        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.to_string()));
-        if known.as_deref() != Some(class) {
-            *known = None;
+        let class = if class == "Self" {
+            match self.owners.last().filter(|owner| !owner.is_empty()) {
+                Some(owner) => owner.as_str(),
+                None => return,
+            }
+        } else {
+            class
+        };
+        if class.is_empty() {
+            return;
+        }
+        if let Some(known) = self.types.get_mut(name) {
+            if known.as_deref() != Some(class) {
+                *known = None;
+            }
+        } else {
+            self.types.insert(name.to_string(), Some(class.to_string()));
         }
     }
 
@@ -208,8 +223,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        let mut buf = String::with_capacity(24 + value.len() + names.len() * 12);
+        let _ = write!(buf, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&quoted(name));
+        }
+        let _ = write!(buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -336,15 +359,13 @@ impl<'s, S: Sink> Writer<'s, S> {
             _ => (item, None),
         };
         if let Node::Declared(of, name) = &field.node {
-            let class = of.as_deref().map_or(value, Expr::path);
+            let Some(class) = of.as_deref().map_or(value, Expr::path) else { return };
             let owner = self.owners.last().filter(|owner| !owner.is_empty()).cloned();
-            let class = match (class.as_deref(), owner.as_deref()) {
-                (Some("Self"), Some(owner)) => Some(owner.to_string()),
-                _ => class,
-            };
-            self.typed(&format!("self.{name}"), class.clone());
             if let Some(owner) = owner {
-                self.typed(&format!("{owner}.{name}"), class);
+                self.typed(&format!("self.{name}"), Some(class.clone()));
+                self.typed(&format!("{owner}.{name}"), Some(class));
+            } else {
+                self.typed(&format!("self.{name}"), Some(class));
             }
         }
     }
@@ -433,8 +454,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         }
         let index = self.sink.call(path, line);
         let mut from: Option<String> = None;
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg, callee, &mut from)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        let mut buf = String::with_capacity(20 + receiver.len() + args.len() * 12);
+        let _ = write!(buf, "[\"c\",{index},{receiver},[");
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&self.argument(arg, callee, &mut from));
+        }
+        buf.push_str("]]");
+        atoms.push(buf);
     }
 
     /// `value`, `name: value`, `{ ... }`
@@ -467,14 +496,18 @@ impl<'s, S: Sink> Writer<'s, S> {
                 return;
             }
         }
-        let made = made(value);
+        let rhs_type = made(value).or_else(|| {
+            let path = value.path()?;
+            let key = own(&path);
+            self.types.get(key.as_ref()).and_then(|known| known.clone())
+        });
         let value = self.merge(value);
         let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
         self.targets(target, &mut names, &mut calls, &mut weak);
         self.effect(&merged(calls), expr.line);
         self.bind(&names, &value, expr.line, weak);
         if let Node::Declared(None, name) = &target.node {
-            self.typed(name, made);
+            self.typed(name, rhs_type);
         }
     }
 

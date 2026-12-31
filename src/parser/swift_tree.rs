@@ -29,21 +29,81 @@ pub(crate) fn name(word: &[u8]) -> Node {
     }
 }
 
-/// The path of the type that `: any A.B<C>?` names. A list, a tuple and a
-/// function name none.
-fn path_of(of: &[u8]) -> Option<String> {
-    let of = text(of);
-    let mut of = of.trim_start_matches([':', '-', '>']).trim_start();
-    while let Some((word, rest)) = of.split_once(char::is_whitespace) {
-        let word = word.trim_end_matches(')');
-        let qualifies = matches!(word, "any" | "some" | "inout" | "borrowing" | "consuming" | "sending" | "each" | "isolated");
-        if !qualifies && !word.starts_with('@') && !word.starts_with("nonisolated") {
-            break;
+/// True when `s` has a `->` outside `<...>` and `[...]` (a function type, not
+/// a generic argument such as `Protected<(() -> Void)?>`).
+fn has_top_level_arrow(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let (mut angle, mut bracket) = (0u32, 0u32);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'-' if angle == 0 && bracket == 0 && bytes.get(i + 1) == Some(&b'>') => return true,
+            _ => {}
         }
-        of = rest.trim_start();
+        i += 1;
+    }
+    false
+}
+
+/// If `s` starts with `(` and encloses a single type (no top-level `,`),
+/// returns the trimmed slice inside the matching `)`.
+fn unwrap_single_paren(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('(')?;
+    let (mut paren, mut angle, mut bracket) = (1u32, 0u32, 0u32);
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => {
+                paren -= 1;
+                if paren == 0 {
+                    let inner = rest[..idx].trim();
+                    return (!inner.is_empty()).then_some(inner);
+                }
+            }
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 1 && angle == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The path of the type that `: any A.B<C>?` or `: (any A.B<C>)?` names. A
+/// list, a tuple and a function name none.
+fn path_of(of: &[u8]) -> Option<String> {
+    let owned;
+    let raw = match std::str::from_utf8(of) {
+        Ok(s) => s,
+        Err(_) => {
+            owned = String::from_utf8_lossy(of).into_owned();
+            &owned
+        }
+    };
+    let mut of = raw.trim_start_matches([':', '-', '>']).trim_start();
+    if has_top_level_arrow(of) {
+        return None;
+    }
+    loop {
+        while let Some((word, rest)) = of.split_once(char::is_whitespace) {
+            let word = word.trim_end_matches(')');
+            let qualifies = matches!(word, "any" | "some" | "inout" | "borrowing" | "consuming" | "sending" | "each" | "isolated");
+            if !qualifies && !word.starts_with('@') && !word.starts_with("nonisolated") {
+                break;
+            }
+            of = rest.trim_start();
+        }
+        let Some(inner) = unwrap_single_paren(of) else { break };
+        of = inner;
     }
     let path = of.split(|byte: char| !byte.is_alphanumeric() && !matches!(byte, '_' | '.')).next().unwrap_or_default();
-    let named = path.starts_with(|first: char| first.is_uppercase() || first == '_') && !of.contains("->");
+    let named = path.starts_with(|first: char| first.is_uppercase() || first == '_');
     named.then(|| path.trim_end_matches('.').to_string())
 }
 
