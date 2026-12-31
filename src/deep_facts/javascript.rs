@@ -1604,7 +1604,7 @@ impl<'a> Walker<'a> {
                 ) => (vec![*last], name),
                 (
                     "parenthesized_expression" | "spread_element" | "await_expression" | "as_expression" | "satisfies_expression"
-                    | "non_null_expression" | "export_specifier",
+                    | "non_null_expression" | "instantiation_expression" | "export_specifier",
                     [first, ..],
                 ) => (vec![*first], name),
                 ("ternary_expression", [_, branches @ ..]) => (branches.to_vec(), name),

@@ -4272,7 +4272,7 @@ impl<'a> Walker<'a> {
             | "ternary_expression" => self.children(id).first().and_then(|&left| self.value_root_call(left)),
             // `new Foo() as any`, `new Foo() satisfies T`, `new Foo()!`: a type
             // assertion or non-null postfix does not change the constructed class.
-            "as_expression" | "satisfies_expression" | "non_null_expression" => {
+            "as_expression" | "satisfies_expression" | "non_null_expression" | "instantiation_expression" => {
                 self.expression_child(id).and_then(|expr| self.value_root_call(expr))
             }
             _ => None,
@@ -8480,7 +8480,7 @@ fn dotted_piece(text: &str) -> bool {
             }
             // `UnsafeCell<State>`, `Vec<Entry>`: a generic type holds the base
             // and the type arguments, and both are names the lexer reads.
-            "generic_type" | "type_arguments" | "type_parameter_list" => {
+            "generic_type" | "instantiation_expression" | "type_arguments" | "type_parameter_list" => {
                 let mut parts = Vec::new();
                 for child in self.children(id) {
                     if matches!(self.kind(child), "<" | ">" | ">>" | "," | "::")
@@ -9755,7 +9755,7 @@ fn dotted_piece(text: &str) -> bool {
             // includes the target type in its value, so collapsing `as_expression`
             // to its operand path drops the target type from the receiver.
             "as_expression" if self.is_kotlin() => String::new(),
-            "as_expression" | "satisfies_expression" | "type_assertion" | "non_null_expression" | "not_null_expression" => {
+            "as_expression" | "satisfies_expression" | "type_assertion" | "non_null_expression" | "not_null_expression" | "instantiation_expression" => {
                 self.expression_child(id).map(|child| self.path_of(child)).unwrap_or_default()
             }
             // A call has no name of its own: `f().x` names `.x`.
