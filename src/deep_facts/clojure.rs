@@ -956,126 +956,125 @@ fn skip_clj_meta(mut s: &str) -> &str {
         if !s.starts_with('^') {
             return s;
         }
-
-        // A16: clojure.spec forms
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(s/def ", "(s/fdef ", "(s/valid? ", "(s/conform "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    let leaf = kw.trim_start_matches('(').trim().rsplit('/').next().unwrap_or("");
-                    add_call(&mut self.facts.symbols, owner, leaf, lno);
+        s = &s[1..];
+        if s.starts_with('{') {
+            let bytes = s.as_bytes();
+            let mut depth = 0i32;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < bytes.len() {
+                if in_dq {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_dq = false;
+                    }
+                } else {
+                    match bytes[i] {
+                        b'"' => in_dq = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                i += 1;
             }
-        }
-
-        // A17: reader conditionals
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            if clean.contains("#?(") || clean.contains("#?@(") {
-                let owner = find_owner(&self.facts.symbols, lno);
-                let ids = extract_clj_idents(&clean);
-                emit_ev(&mut self.facts.symbols, owner, "x", lno, &[], &ids);
-            }
-        }
-
-        // A18: apply / partial / comp / juxt
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(apply ", "(partial ", "(comp ", "(juxt "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A19: ex-info / ex-data / ex-message
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(ex-info ", "(ex-data ", "(ex-message "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A20: future / promise / deliver / delay
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(future ", "(promise)", "(deliver ", "(delay "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    let name = kw.trim_matches(|c| c == '(' || c == ')' || c == ' ');
-                    add_call(&mut self.facts.symbols, owner, name, lno);
-                }
-            }
-        }
-
-        // A21: dosync / alter / ref-set / commute
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(dosync ", "(alter ", "(ref-set ", "(commute "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A22: doto / proxy / gen-class
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(doto ", "(proxy ", "(gen-class "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A23: lazy-seq / lazy-cat / doall / dorun
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(lazy-seq ", "(lazy-cat ", "(doall ", "(dorun "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A24: with-meta / vary-meta / meta
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(with-meta ", "(vary-meta ", "(meta "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
-            }
-        }
-
-        // A25: require / refer / in-ns / alias
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean = strip_clj_comment(raw_line);
-            for kw in ["(require ", "(refer ", "(in-ns ", "(alias "] {
-                if clean.contains(kw) {
-                    let owner = find_owner(&self.facts.symbols, lno);
-                    add_call(&mut self.facts.symbols, owner, kw.trim_start_matches('(').trim(), lno);
-                }
+            s = &s[i.min(bytes.len())..];
+        } else {
+            match s.find(char::is_whitespace) {
+                Some(pos) => s = &s[pos..],
+                None => return "",
             }
         }
     }
+}
+
+/// Zero-copy comment stripper for a Clojure line, preserving string quote state across lines.
+fn strip_clj_comment_slice<'s>(s: &'s str, in_dq: &mut bool) -> &'s str {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && *in_dq {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'"' {
+            *in_dq = !*in_dq;
+            i += 1;
+            continue;
+        }
+        if !*in_dq && b[i] == b';' {
+            return &s[..i];
+        }
+        i += 1;
+    }
+    s
+}
+
+/// Precompute the innermost enclosing symbol index for every 1-based line in O((n_syms + n_lines) log n_syms).
+fn build_clj_owner_table(syms: &[Symbol], n_lines: usize) -> Vec<usize> {
+    let mut owners = vec![0usize; n_lines + 1];
+    if syms.len() <= 1 || n_lines == 0 {
+        return owners;
+    }
+    let mut spans: Vec<(u32, usize, u32)> = syms
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, s)| (s.line, i, s.end_line.max(s.line)))
+        .collect();
+    spans.sort_unstable_by_key(|&(start, idx, _)| (start, idx));
+    let mut active: std::collections::BinaryHeap<(u32, usize, u32)> = std::collections::BinaryHeap::new();
+    let mut pos = 0usize;
+    for lno in 1..=(n_lines as u32) {
+        while pos < spans.len() && spans[pos].0 <= lno {
+            let (st, idx, end) = spans[pos];
+            if end >= lno {
+                active.push((st, idx, end));
+            }
+            pos += 1;
+        }
+        while active.peek().is_some_and(|&(_, _, end)| end < lno) {
+            active.pop();
+        }
+        owners[lno as usize] = active.peek().map(|&(_, idx, _)| idx).unwrap_or(0);
+    }
+    owners
+}
+
+fn extract_clj_syms(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_dq = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && in_dq { i += 2; continue; }
+        if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+        if !in_dq && b[i] == b';' { break; }
+        if !in_dq && (b[i].is_ascii_alphabetic() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<')) {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<' | b'.' | b'/')) {
+                i += 1;
+            }
+            let tok = &s[st..i];
+            if !tok.is_empty() && !tok.starts_with(':') {
+                out.push(tok);
+                if let Some((ns, nm)) = tok.split_once('/') {
+                    if !ns.is_empty() { out.push(ns); }
+                    if !nm.is_empty() { out.push(nm); }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
