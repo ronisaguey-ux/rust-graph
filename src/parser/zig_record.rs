@@ -6,11 +6,12 @@
 //! one that is of that type is the object it is called on.
 
 use super::d_tree::{Expr, Node, Routine, Type};
-use super::fortran::merged;
-use super::r_record::{atom, quoted, Sink};
+use super::r_record::{atom, Sink};
 use super::zig_tree::is_plain;
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
-use std::collections::BTreeMap;
+use crate::json::push_string;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 /// The type that a file is.
 pub(crate) const THIS_FILE: &str = "@This";
@@ -24,6 +25,64 @@ pub(crate) struct Writer<'s, S: Sink> {
     owners: Vec<String>,
     /// What the block being read has handed on, if its value is used.
     handed: Option<Vec<String>>,
+    /// Scratch buffer reused for event JSON strings.
+    buf: String,
+}
+
+fn merged(mut atoms: Vec<String>) -> String {
+    match atoms.len() {
+        0 => "0".to_string(),
+        1 => atoms.pop().unwrap(),
+        n if n <= 8 => {
+            let mut kept: Vec<&str> = Vec::with_capacity(n);
+            let mut bytes = 7usize;
+            for atom in &atoms {
+                let text = atom.as_str();
+                if !kept.contains(&text) {
+                    bytes += text.len() + 1;
+                    kept.push(text);
+                }
+            }
+            if kept.len() == 1 {
+                return atoms.swap_remove(0);
+            }
+            let mut out = String::with_capacity(bytes);
+            out.push_str("[\"m\",[");
+            for (i, text) in kept.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(text);
+            }
+            out.push_str("]]");
+            out
+        }
+        n => {
+            let mut seen = HashSet::with_capacity(n);
+            let mut kept: Vec<&str> = Vec::with_capacity(n);
+            let mut bytes = 7usize;
+            for atom in &atoms {
+                let text = atom.as_str();
+                if seen.insert(text) {
+                    bytes += text.len() + 1;
+                    kept.push(text);
+                }
+            }
+            if kept.len() == 1 {
+                return atoms.swap_remove(0);
+            }
+            let mut out = String::with_capacity(bytes);
+            out.push_str("[\"m\",[");
+            for (i, text) in kept.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(text);
+            }
+            out.push_str("]]");
+            out
+        }
+    }
 }
 
 fn last(path: &str) -> &str {
@@ -56,7 +115,7 @@ fn made(value: &Expr) -> Option<String> {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new(), owners: Vec::new(), handed: None };
+        let mut writer = Writer { sink, types: BTreeMap::new(), owners: Vec::new(), handed: None, buf: String::with_capacity(128) };
         writer.statement(program);
         if let Node::Body(items) = &program.node {
             items.iter().for_each(|item| writer.field(item));
@@ -72,9 +131,12 @@ impl<'s, S: Sink> Writer<'s, S> {
             class => class,
         };
         let Some(class) = class.filter(|_| !name.is_empty()) else { return };
-        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.clone()));
-        if known.as_ref() != Some(&class) {
-            *known = None;
+        if let Some(known) = self.types.get_mut(name) {
+            if known.as_deref() != Some(class.as_str()) {
+                *known = None;
+            }
+        } else {
+            self.types.insert(name.to_string(), Some(class));
         }
     }
 
@@ -108,8 +170,10 @@ impl<'s, S: Sink> Writer<'s, S> {
                 self.sink.event("[\"j\"]");
             }
             Node::Return(value) => {
-                let value = value.as_deref().map_or_else(|| "0".to_string(), |value| self.merge(value));
-                self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
+                let value = value.as_deref().map(|value| self.merge(value));
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{},{}]", expr.line, value.as_deref().unwrap_or("0"));
+                self.sink.event(&self.buf);
             }
             Node::Case(items) => {
                 let mut atoms = Vec::new();
@@ -163,7 +227,9 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(&self.buf);
         }
     }
 
@@ -171,8 +237,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(',');
+            }
+            push_string(&mut self.buf, name);
+        }
+        let _ = write!(self.buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&self.buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -344,28 +418,47 @@ impl<'s, S: Sink> Writer<'s, S> {
             return;
         }
         let index = self.sink.call(path, line);
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        let mut out = String::with_capacity(16 + receiver.len() + args.len() * 12);
+        let _ = write!(out, "[\"c\",{index},{receiver},[");
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            self.push_argument(arg, &mut out);
+        }
+        out.push_str("]]");
+        atoms.push(out);
     }
 
     /// `value`, `.name = value`
-    fn argument(&mut self, arg: &Expr) -> String {
-        match &arg.node {
-            Node::Pair(key, value) => match &key.node {
-                Node::Declared(_, name) => format!("[\"k\",{},{}]", quoted(name), self.merge(value)),
-                _ => self.merge(arg),
-            },
-            _ => self.merge(arg),
+    fn push_argument(&mut self, arg: &Expr, out: &mut String) {
+        if let Node::Pair(key, value) = &arg.node {
+            if let Node::Declared(_, name) = &key.node {
+                out.push_str("[\"k\",");
+                push_string(out, name);
+                out.push(',');
+                out.push_str(&self.merge(value));
+                out.push(']');
+                return;
+            }
         }
+        out.push_str(&self.merge(arg));
     }
 
     fn assign(&mut self, expr: &Expr, target: &Expr, value: &Expr, reads: bool) {
         // `const Node = Ast.Node;`
-        let made = made(value).or_else(|| value.path().filter(|path| is_type(path)));
+        let made = if matches!(&target.node, Node::Declared(None, _)) {
+            made(value).or_else(|| value.path().filter(|path| is_type(path)))
+        } else {
+            None
+        };
         let value = self.merge(value);
         let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
         self.targets(target, &mut names, &mut calls, &mut weak);
-        self.effect(&merged(calls), expr.line);
+        if !calls.is_empty() {
+            let calls = merged(calls);
+            self.effect(&calls, expr.line);
+        }
         self.bind(&names, &value, expr.line, weak);
         if let Node::Declared(None, name) = &target.node {
             self.typed(name, made);

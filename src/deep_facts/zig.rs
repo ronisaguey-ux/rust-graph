@@ -62,6 +62,22 @@ impl Walker<'_> {
         self.zig_children(id).last()
     }
 
+    /// `(start_line, end_line)` using one binary search when the node stays on one line.
+    #[inline]
+    fn zig_lines(&self, id: u32) -> (u32, u32) {
+        let node = self.node(id);
+        let line = self.line_of(node.start);
+        let end_off = node.end.saturating_sub(1);
+        let end = if end_off >= node.start
+            && self.line_starts.get(line as usize).is_none_or(|&next| end_off < next)
+        {
+            line
+        } else {
+            self.line_of(end_off)
+        };
+        (line, end)
+    }
+
     /// What a type or a block holds. The words before a declaration stand
     /// beside it.
     fn zig_items_of(&self, id: u32, depth: u32) -> Vec<Expr> {
@@ -81,7 +97,8 @@ impl Walker<'_> {
 
     fn zig_nested(&self, id: u32, depth: u32, shown: bool) -> Expr {
         if depth >= MAX_DEPTH {
-            return Expr::nothing(self.line(id), self.end_line(id));
+            let (line, end) = self.zig_lines(id);
+            return Expr::nothing(line, end);
         }
         self.zig_expression(id, depth + 1, shown)
     }
@@ -116,18 +133,29 @@ impl Walker<'_> {
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a sum may have any length.
     fn zig_expression(&self, id: u32, depth: u32, shown: bool) -> Expr {
-        let (mut chain, mut at) = (Vec::new(), id);
+        let mut inline = [0u32; 8];
+        let mut len = 0usize;
+        let mut overflow = Vec::new();
+        let mut at = id;
         while matches!(
             self.kind(at),
             "assignment" | "logical_expression" | "comparison" | "catch_expression" | "error_merge" | "bitwise" | "shift" | "arithmetic"
                 | "error_union" | "range_expression" | "call" | "index" | "struct_init" | "deref" | "unwrap" | "member"
         ) {
             let Some(first) = self.zig_first_child(at) else { break };
-            chain.push(at);
+            if len < inline.len() {
+                inline[len] = at;
+                len += 1;
+            } else {
+                overflow.push(at);
+            }
             at = first;
         }
         let mut left = self.zig_operand(at, depth, shown);
-        for at in chain.into_iter().rev() {
+        for &at in overflow.iter().rev() {
+            left = self.zig_step(left, at, depth);
+        }
+        for &at in inline[..len].iter().rev() {
             left = self.zig_step(left, at, depth);
         }
         left
@@ -150,19 +178,19 @@ impl Walker<'_> {
             last = next;
             next = self.node(next).next_sibling;
         }
-        let (line, end) = (left.line, self.end_line(id));
+        let line = left.line;
         match self.kind(id) {
-            "call" => call(left, self.zig_inside(last, depth), None, end),
-            "index" => Expr::new(Node::Index(Box::new(left), self.zig_inside(last, depth)), line, end),
-            "struct_init" => made(left, self.zig_inside(last, depth), end),
+            "call" => call(left, self.zig_inside(last, depth), None, self.end_line(id)),
+            "index" => Expr::new(Node::Index(Box::new(left), self.zig_inside(last, depth)), line, self.end_line(id)),
+            "struct_init" => made(left, self.zig_inside(last, depth), self.end_line(id)),
             "member" => Expr::member(left, name_of(self.text(last)), self.line(last)),
-            "range_expression" => match self.zig_inside(last, depth).pop() {
-                Some(right) => Expr::infix(left, right),
+            "range_expression" => match self.zig_children(last).filter(|&part| self.zig_is_value(part)).last() {
+                Some(right) => Expr::infix(left, self.zig_value(right, depth)),
                 None => left,
             },
             "deref" | "unwrap" => left,
             _ if !has_two => left,
-            "assignment" if self.text(op) == b"=" => stored(left, self.zig_value(last, depth), line, end),
+            "assignment" if self.text(op) == b"=" => stored(left, self.zig_value(last, depth), line, self.end_line(id)),
             "assignment" => Expr::assign(self.text(op), left, self.zig_value(last, depth)),
             "catch_expression" => fallback(left, self.zig_value(last, depth)),
             "logical_expression" if self.kind(op) == "orelse" => fallback(left, self.zig_value(last, depth)),
@@ -223,12 +251,13 @@ impl Walker<'_> {
                 }
             }
         }
-        choice(arms, self.line(id), self.end_line(id))
+        let (line, end) = self.zig_lines(id);
+        choice(arms, line, end)
     }
 
     /// `while (a) |b| : (c) d else |e| f`, `for (a, b) |c, d| e else f`
     fn zig_turns(&self, id: u32, depth: u32) -> Expr {
-        let (line, end) = (self.line(id), self.end_line(id));
+        let (line, end) = self.zig_lines(id);
         let all = self.children(id);
         let (own, other) = match all.iter().position(|&part| self.kind(part) == "else") {
             Some(split) => (&all[..split], &all[split + 1..]),
@@ -254,7 +283,7 @@ impl Walker<'_> {
     }
 
     fn zig_operand(&self, id: u32, depth: u32, shown: bool) -> Expr {
-        let (line, end) = (self.line(id), self.end_line(id));
+        let (line, end) = self.zig_lines(id);
         let node = match self.kind(id) {
             "identifier" => name(self.text(id)),
             // `a[b: c]`
@@ -321,7 +350,9 @@ impl Walker<'_> {
                 callee_name.push_str(&String::from_utf8_lossy(of));
                 let callee = Expr::new(Node::Name(callee_name), line, line);
                 let args = ch.next();
-                let path = args.and_then(|args| self.zig_children(args).nth(1)).and_then(|path| quoted(self.text(path)));
+                let path = (of == b"import")
+                    .then(|| args.and_then(|args| self.zig_children(args).nth(1)).and_then(|path| quoted(self.text(path))))
+                    .flatten();
                 return call(callee, args.map_or_else(Vec::new, |args| self.zig_inside(args, depth)), path, end);
             }
             "container_declaration" => {
