@@ -2957,7 +2957,7 @@ impl<'a> Parser<'a> {
         }
         let assign = self.top_level_assign(&self.stmt);
         // `T a = (T){ 0, YES };`: a value of the type in the brackets.
-        if self.lang.tag == "OBJC" && self.is_op(&last, b")") {
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC") && self.is_op(&last, b")") {
             let group = assign.filter(|&at| self.stmt.get(at + 1).is_some_and(|next| self.is_op(next, b"(")));
             if group.and_then(|at| self.group_at(&self.stmt, at + 1)).is_some_and(|(_, close)| close + 1 == self.stmt.len()) {
                 return false;
@@ -5115,8 +5115,27 @@ impl<'a> Parser<'a> {
         // `int x = f();` is a declaration whose value the CST writes, and its
         // call is real: only a declaration with nothing to initialise is one
         // the reader should keep nothing from. A body means a definition.
-        if stmt.iter().any(|token| self.is_op(token, b"=") || self.is_op(token, b"{")) {
-            return false;
+        // An inline aggregate parameter type (`void (*f)(union { int a; })`)
+        // carries braces inside `(...)` and stays a declaration.
+        let mut parens = 0i32;
+        for (i, token) in stmt.iter().enumerate() {
+            if self.is_op(token, b"=") {
+                return false;
+            }
+            if self.is_op(token, b"(") {
+                parens += 1;
+            } else if self.is_op(token, b")") {
+                parens -= 1;
+            } else if self.is_op(token, b"{") {
+                let inline_agg = parens > 0
+                    && (i > 0 && matches!(self.raw(&stmt[i - 1]), b"struct" | b"union" | b"enum")
+                        || i > 1
+                            && stmt[i - 1].kind == Kind::Ident
+                            && matches!(self.raw(&stmt[i - 2]), b"struct" | b"union" | b"enum"));
+                if !inline_agg {
+                    return false;
+                }
+            }
         }
         if !stmt.iter().any(|token| self.is_op(token, b"(")) {
             if stmt.len() == 2
