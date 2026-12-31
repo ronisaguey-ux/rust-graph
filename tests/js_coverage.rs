@@ -252,6 +252,14 @@ const COVERAGE: &[(&str, &str)] = &[
         "arrow returning a class expression",
         "const r = x => class { m() {} };\n",
     ),
+    (
+        "if / else with line break before prefix update expression",
+        "function f(ok, n) {\n  if (ok)\n    ++n;\n  else {\n    n = 0;\n  }\n  return n;\n}\n",
+    ),
+    (
+        "binary expression chains, numeric elision and unary unwrapping",
+        "async function f(a, b, c, s, obj) {\n  const flat = a && !b && c;\n  const num = a === 0 || (b | 0);\n  const mixed = s.length === 6 && s.toLowerCase() === 'cookie';\n  const neg = -1;\n  const awaited = await a(b);\n  const kind = typeof a === 'function';\n  const gone = delete obj.prop;\n  return flat && num && mixed && neg && awaited && kind && gone;\n}\n",
+    ),
 ];
 
 /// Constructs the reader does not cover yet, with the exact disagreement.
@@ -366,4 +374,66 @@ fn the_known_gaps_are_still_gaps() {
         }
     }
     assert!(closed.is_empty(), "these rows now read cleanly, move them to COVERAGE: {closed:?}");
+}
+
+#[test]
+fn js_line_end_before_control_body_parses_without_cst_errors() {
+    let cases = [
+        "function f(ok, n) {\n  if (ok)\n    ++n;\n  else {\n    n = 0;\n  }\n  return n;\n}\n",
+        "function g(n) {\n  while (n > 0)\n    --n;\n  for (let i = 0; i < 3; i++)\n    ++n;\n  return n;\n}\n",
+        "function h(xs, i) {\n  if (xs)\n    [xs[0]] = [i];\n  else\n    --i;\n  return i;\n}\n",
+    ];
+    for source in cases {
+        let cst = deep_integration::parse_file(source.as_bytes(), Lang::JavaScript)
+            .expect("a deep parse");
+        assert_eq!(
+            cst.errors, 0,
+            "unexpected CST error(s) for control statement with line break before body:\n{source}"
+        );
+    }
+    let if_else = deep_integration::parse_file(cases[0].as_bytes(), Lang::JavaScript)
+        .expect("a deep parse");
+    let language = Lang::JavaScript.language();
+    assert!(
+        if_else.nodes.iter().any(|n| language.name(n.kind) == "else_clause"),
+        "expected an else_clause node when if-body has a leading line break"
+    );
+}
+
+#[test]
+fn js_binary_and_unary_value_forms_match_lexer() {
+    let source = concat!(
+        "async function f(a, b, c, s, obj) {\n",
+        "  const flat = a && !b && c;\n",
+        "  const num = a === 0;\n",
+        "  const bit = b | 0;\n",
+        "  const mixed = s.length === 6 && s.toLowerCase() === 'cookie';\n",
+        "  const paren_num = (0) + a;\n",
+        "  const neg = -1;\n",
+        "  const awaited = await a(b);\n",
+        "  const kind = typeof a === 'function';\n",
+        "  const gone = delete obj.prop;\n",
+        "  return flat && num && bit && mixed && paren_num && neg && awaited && kind && gone;\n",
+        "}\n",
+    );
+    let lexer = lexer_facts(source);
+    let deep = deep_facts(source);
+    let verdict = pipeline::loses(&lexer, &deep);
+    assert!(!verdict.lost(), "deep JS facts diverged from lexer: {verdict:?}");
+    let d_sym = deep.symbols.iter().find(|s| s.name == "f").expect("deep symbol f");
+    for expected in [
+        r#"["a",2,["flat"],["m",[["n","a"],["n","b"],["n","c"]]],0]"#,
+        r#"["a",3,["num"],["n","a"],0]"#,
+        r#"["a",4,["bit"],["n","b"],0]"#,
+        r#"["a",6,["paren_num"],["m",[0,["n","a"]]],0]"#,
+        r#"["a",7,["neg"],0,0]"#,
+        r#"["a",9,["kind"],["m",[["n","a"],0]],0]"#,
+        r#"["a",10,["gone"],["n","obj.prop"],0]"#,
+    ] {
+        assert!(
+            d_sym.events.contains(expected),
+            "expected deep JS event {expected} in {}",
+            d_sym.events
+        );
+    }
 }

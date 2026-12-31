@@ -35,6 +35,28 @@ fn js_copies(callee: &[u8]) -> bool {
     assigns || ["__", "copy", "xtend", "freeze", "interop", "merge", "mixin", "spread"].iter().any(|word| name.contains(word))
 }
 
+#[inline]
+fn js_target_syms(owner: (usize, usize, Option<usize>)) -> ([usize; 5], usize) {
+    let (inner_sym, orig_inner_sym, last_open) = owner;
+    let mut buf = [0usize; 5];
+    let mut len = 1usize;
+    if orig_inner_sym != 0 {
+        buf[len] = orig_inner_sym;
+        len += 1;
+    }
+    if inner_sym != 0 && !buf[..len].contains(&inner_sym) {
+        buf[len] = inner_sym;
+        len += 1;
+    }
+    if let Some(last_si) = last_open {
+        if !buf[..len].contains(&last_si) {
+            buf[len] = last_si;
+            len += 1;
+        }
+    }
+    (buf, len)
+}
+
 impl<'a> Walker<'a> {
     pub(crate) fn augment_js(&mut self) {
         let src_str = std::str::from_utf8(self.src).unwrap_or("");
@@ -95,16 +117,12 @@ impl<'a> Walker<'a> {
         }
 
         let mut in_bc = false;
+        let mut code_buf = String::with_capacity(256);
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             let bytes = raw_line.as_bytes();
-            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
-            let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(last_si) = last_open {
-                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-            }
+            let (target_buf, target_len) = js_target_syms(owners[ln32 as usize]);
+            let target_syms = &target_buf[..target_len];
 
             // `obj?.["foo"]`: the optional subscript names its literal key
             // exactly like `obj["foo"]`, which the tree reads on its own.
@@ -120,7 +138,7 @@ impl<'a> Walker<'a> {
                 if name.is_empty() {
                     continue;
                 }
-                for &si in &target_syms {
+                for &si in target_syms {
                     if existing_calls[si].insert((name.clone(), ln32)) {
                         self.facts.symbols[si].calls.push(Call { path: name.clone(), line: ln32 });
                     }
@@ -130,7 +148,7 @@ impl<'a> Walker<'a> {
             // Scan line for block comments, calls, require(), and var bindings
             let mut i = 0usize;
             let mut q: u8 = 0;
-            let mut code_buf = String::with_capacity(raw_line.len());
+            code_buf.clear();
             while i < bytes.len() {
                 if in_bc {
                     if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' { in_bc = false; i += 2; }
@@ -174,7 +192,6 @@ impl<'a> Walker<'a> {
                     if let Some(endq) = after[1..].find(qch as char) {
                         let mod_name = &after[1..1 + endq];
                         if !mod_name.is_empty() {
-                            let mut emitted = false;
                             let before = code[..p_req].trim_end();
                             if let Some(eq_p) = before.rfind('=') {
                                 let lhs = before[..eq_p].trim().trim_end_matches(';').trim_end();
@@ -201,7 +218,6 @@ impl<'a> Walker<'a> {
                                                         kind: 0, line: ln32,
                                                     });
                                                 }
-                                                emitted = true;
                                             }
                                         }
                                     }
@@ -225,7 +241,6 @@ impl<'a> Walker<'a> {
                                                 kind: 0, line: ln32,
                                             });
                                         }
-                                        emitted = true;
                                     }
                                 }
                             }
@@ -404,10 +419,11 @@ impl<'a> Walker<'a> {
         let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
         let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
         let mut in_bc2 = false;
+        let mut stripped_code = String::with_capacity(256);
         for (idx, raw_line) in lines.iter().enumerate() {
             let ln = idx + 1;
             let bytes = raw_line.as_bytes();
-            let mut stripped_code = String::with_capacity(raw_line.len());
+            stripped_code.clear();
             let mut i = 0usize;
             let mut q: u8 = 0;
             let mut pdelta = 0i32;
@@ -562,20 +578,18 @@ impl<'a> Walker<'a> {
             }
         };
 
+        let mut vals: Vec<&str> = Vec::with_capacity(32);
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(32);
         for ln in 1..=n_lines {
             let code = per_line_code[ln].as_str();
             if code.is_empty() { continue; }
             let ln32 = ln as u32;
-            let (inner_sym, orig_inner_sym, last_open) = owners[ln32 as usize];
-            let mut target_syms: Vec<usize> = vec![0];
-            if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) { target_syms.push(orig_inner_sym); }
-            if inner_sym != 0 && !target_syms.contains(&inner_sym) { target_syms.push(inner_sym); }
-            if let Some(last_si) = last_open {
-                if !target_syms.contains(&last_si) { target_syms.push(last_si); }
-            }
+            let inner_sym = owners[ln32 as usize].0;
+            let (mut target_buf, mut target_len) = js_target_syms(owners[ln32 as usize]);
 
-            let mut vals: Vec<&str> = vec!["0"];
-            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            vals.clear();
+            vals.push("0");
+            seen.clear();
             let mut zc = 1usize;
             let mut cc = 0usize;
             let mut pdepth = per_line_pdelta[ln];
@@ -668,8 +682,12 @@ impl<'a> Walker<'a> {
                 // the same statement boundary.
                 if self.facts.symbols[inner_sym].line == ln32 {
                     let outer = parent[inner_sym];
-                    if outer != 0 && !target_syms.contains(&outer) { target_syms.push(outer); }
+                    if outer != 0 && !target_buf[..target_len].contains(&outer) {
+                        target_buf[target_len] = outer;
+                        target_len += 1;
+                    }
                 }
+                let target_syms = &target_buf[..target_len];
                 if !generic_arrow {
                     for tlist in cand_targets {
                         let mut ev = format!(r#"["a",{ln32},["#);
@@ -680,14 +698,14 @@ impl<'a> Walker<'a> {
                         ev.push_str("],");
                         ev.push_str(&val_json);
                         ev.push_str(",0]");
-                        file_event(&mut extra_events, &target_syms, &ev);
+                        file_event(&mut extra_events, target_syms, &ev);
                     }
                 }
             }
             if code.starts_with("return ") || code.starts_with("return;") || code.contains(" return ") || code.contains("=>") {
-                file_event(&mut extra_events, &target_syms, &format!(r#"["r",{ln32},{val_json}]"#));
+                file_event(&mut extra_events, &target_buf[..target_len], &format!(r#"["r",{ln32},{val_json}]"#));
             }
-            file_event(&mut extra_events, &target_syms, &format!(r#"["x",{ln32},{val_json},0]"#));
+            file_event(&mut extra_events, &target_buf[..target_len], &format!(r#"["x",{ln32},{val_json},0]"#));
         }
 
         // A multi-line `var`/`let`/`const` list is one statement to the one-pass
@@ -800,20 +818,8 @@ impl<'a> Walker<'a> {
                 }
                 value.push_str("]]");
                 let ev = format!("[\"x\",{line},{value}]");
-                let (inner_sym, orig_inner_sym, last_open) = owners[line as usize];
-                let mut target_syms: Vec<usize> = vec![0];
-                if orig_inner_sym != 0 && !target_syms.contains(&orig_inner_sym) {
-                    target_syms.push(orig_inner_sym);
-                }
-                if inner_sym != 0 && !target_syms.contains(&inner_sym) {
-                    target_syms.push(inner_sym);
-                }
-                if let Some(last_si) = last_open {
-                    if !target_syms.contains(&last_si) {
-                        target_syms.push(last_si);
-                    }
-                }
-                file_event(&mut extra_events, &target_syms, &ev);
+                let (target_buf, target_len) = js_target_syms(owners[line as usize]);
+                file_event(&mut extra_events, &target_buf[..target_len], &ev);
             }
             ln = row.max(ln + 1);
         }
