@@ -40,15 +40,7 @@ impl<'a> Walker<'a> {
             if tr.is_empty() || tr.starts_with(';') { continue; }
             for kw in ["(defn ", "(defn- ", "(defmacro ", "(defmethod ", "(defonce "] {
                 if let Some(pos) = tr.find(kw) {
-                    let rest = tr[pos + kw.len()..].trim_start();
-                    // Skip optional metadata ^:private or ^{...}
-                    let rest = if rest.starts_with("^{") {
-                        rest.split_once('}').map(|(_, r)| r.trim_start()).unwrap_or(rest)
-                    } else if rest.starts_with('^') {
-                        rest.split_once(char::is_whitespace).map(|(_, r)| r.trim_start()).unwrap_or(rest)
-                    } else {
-                        rest
-                    };
+                    let rest = skip_clj_meta(&tr[pos + kw.len()..]);
                     let nm: String = rest.chars().take_while(|c| c.is_ascii() && is_clj_sym(*c as u8)).collect();
                     if !nm.is_empty() && nm.as_bytes()[0].is_ascii_alphabetic() && existing_syms.insert((nm.clone(), ln32)) {
                         let key = if existing_keys.insert(nm.clone()) {
@@ -396,8 +388,9 @@ impl<'a> Walker<'a> {
                 if !target_syms.contains(&last_si) { target_syms.push(last_si); }
             }
 
-            let mut vals: Vec<String> = vec!["0".to_string()];
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut vals: Vec<&str> = Vec::with_capacity(32);
+            vals.push("0");
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut zc = 1usize;
             let mut cc = 0usize;
             let mut pdepth = per_line_pdelta[ln];
@@ -413,18 +406,20 @@ impl<'a> Walker<'a> {
             let max_zc = if long { 1024 } else { 128 };
             let max_cc = if long { 1024 } else { 64 };
             for t in &per_line_tokens[ln] {
-                if t == "0" { if zc < max_zc { vals.push("0".to_string()); zc += 1; } }
-                else if t.starts_with(r#"["c","#) { if cc < max_cc { vals.push(t.clone()); cc += 1; } }
-                else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                let ts = t.as_str();
+                if ts == "0" { if zc < max_zc { vals.push("0"); zc += 1; } }
+                else if ts.starts_with(r#"["c","#) { if cc < max_cc { vals.push(ts); cc += 1; } }
+                else if seen.insert(ts) { vals.push(ts); }
             }
             let mut cur = ln + 1;
             let max_cur = (ln + if long { 1000 } else { 35 }).min(n_lines);
             while cur <= max_cur {
                 if pdepth <= 0 && cur > ln + 2 { break; }
                 for t in &per_line_tokens[cur] {
-                    if t == "0" { if zc < max_zc { vals.push("0".to_string()); zc += 1; } }
-                    else if t.starts_with(r#"["c","#) { if cc < max_cc { vals.push(t.clone()); cc += 1; } }
-                    else if seen.insert(t.clone()) { vals.push(t.clone()); }
+                    let ts = t.as_str();
+                    if ts == "0" { if zc < max_zc { vals.push("0"); zc += 1; } }
+                    else if ts.starts_with(r#"["c","#) { if cc < max_cc { vals.push(ts); cc += 1; } }
+                    else if seen.insert(ts) { vals.push(ts); }
                 }
                 pdepth += per_line_pdelta[cur];
                 cur += 1;
@@ -479,6 +474,10 @@ impl<'a> Walker<'a> {
     pub(crate) fn augment_clojure_r34(&mut self) {
         let text = String::from_utf8_lossy(self.src);
         let lines_v: Vec<&str> = text.lines().collect();
+        let n_lines = lines_v.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() {
+            return;
+        }
         let push_ev = |events: &mut String, ev: &str| {
             if !events.is_empty() {
                 events.push(',');
@@ -492,62 +491,20 @@ impl<'a> Walker<'a> {
         // read the rest of the prose as symbol names - which is why
         // `cljs/test.cljs`'s `(ns ...)` value held the whole docstring
         // (`n:Stuart`, `n:Sierra`, ...) instead of `m:[:author 0 :doc 0 ...]`.
-        let strip_clj_comment = |s: &str, in_dq: &mut bool| -> String {
-            let b = s.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && *in_dq { i += 2; continue; }
-                if b[i] == b'"' { *in_dq = !*in_dq; i += 1; continue; }
-                if !*in_dq && b[i] == b';' { return s[..i].to_string(); }
-                i += 1;
-            }
-            s.to_string()
-        };
         let mut scan_dq = false;
-        let cleaned: Vec<String> = lines_v.iter().map(|l| strip_clj_comment(l, &mut scan_dq)).collect();
-        let extract_clj_syms = |s: &str| -> Vec<String> {
-            let b = s.as_bytes();
-            let mut out: Vec<String> = Vec::new();
-            let mut in_dq = false;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && in_dq { i += 2; continue; }
-                if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
-                if !in_dq && b[i] == b';' { break; }
-                if !in_dq && (b[i].is_ascii_alphabetic() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<')) {
-                    let st = i;
-                    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<' | b'.' | b'/')) {
-                        i += 1;
-                    }
-                    let tok = &s[st..i];
-                    if !tok.is_empty() && !tok.starts_with(':') {
-                        out.push(tok.to_string());
-                        if let Some((ns, nm)) = tok.split_once('/') {
-                            if !ns.is_empty() { out.push(ns.to_string()); }
-                            if !nm.is_empty() { out.push(nm.to_string()); }
-                        }
-                    }
-                    continue;
-                }
-                i += 1;
-            }
-            out
-        };
-        let find_owner = |syms: &[Symbol], lno: u32| -> usize {
-            syms.iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(_, s)| s.line <= lno && lno <= s.end_line)
-                .max_by_key(|(_, s)| s.line)
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        };
+        let cleaned: Vec<&str> = lines_v
+            .iter()
+            .map(|l| strip_clj_comment_slice(l, &mut scan_dq))
+            .collect();
+
+
+
         let collect_form = |start_idx: usize, max_lines: usize| -> String {
             let mut depth = 0i32;
             let mut in_dq = false;
             let mut block = String::new();
-            for j in start_idx..lines_v.len().min(start_idx + max_lines) {
-                let c: &str = &cleaned[j];
+            for j in start_idx..n_lines.min(start_idx + max_lines) {
+                let c = cleaned[j];
                 let mut esc = false;
                 for ch in c.chars() {
                     if esc { esc = false; continue; }
@@ -557,123 +514,136 @@ impl<'a> Walker<'a> {
                         if ch == '(' { depth += 1; } else if ch == ')' { depth -= 1; }
                     }
                 }
-                block.push_str(&c);
+                block.push_str(c);
                 block.push(' ');
                 if depth <= 0 && j >= start_idx { break; }
             }
             block
         };
 
-        // A1: `(defn ^Type name ...)` type-hinted defn
-        for (idx, raw_line) in lines_v.iter().enumerate() {
+        let emit_call_ev = |syms_vec: &[&str], sym0: &mut Symbol, call_name: &str, lno: u32| {
+            let mut parts: Vec<String> = Vec::with_capacity(syms_vec.len() + 1);
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for &s in syms_vec {
+                if seen.insert(s) {
+                    let mut p = String::from("[\"n\",");
+                    push_string(&mut p, s);
+                    p.push(']');
+                    parts.push(p);
+                }
+            }
+            parts.push("0".to_string());
+            let ci = sym0.calls.len();
+            sym0.calls.push(Call { path: call_name.to_string(), line: lno });
+            let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
+            push_ev(&mut sym0.events, &ev);
+        };
+
+        let emit_merge_ev = |syms_vec: &[&str], limit: usize, events: &mut String, lno: u32| {
+            if syms_vec.is_empty() {
+                return;
+            }
+            let mut parts: Vec<String> = Vec::with_capacity(syms_vec.len().min(limit));
+            for &s in syms_vec.iter().take(limit) {
+                let mut p = String::from("[\"n\",");
+                push_string(&mut p, s);
+                p.push(']');
+                parts.push(p);
+            }
+            push_ev(events, &format!("[\"x\",{lno},[\"m\",[{}]]]", parts.join(",")));
+        };
+
+        // Pre-pass A9: `(defmacro ...)` symbols (skipping leading `^...` metadata
+        // so `(defmacro ^:no-doc foo ...)` records `foo`, not `:no-doc`).
+        let mut sym_lines: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
+        for s in &self.facts.symbols {
+            sym_lines.entry(s.name.clone()).or_default().push(s.line);
+        }
+        for (idx, &clean) in cleaned.iter().enumerate() {
             let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
             let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("(defmacro ") {
+                let after_meta = skip_clj_meta(rest);
+                let name = after_meta
+                    .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"'))
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && !name.starts_with(['{', ':', '^', '"', '~']) {
+                    let exists = sym_lines
+                        .get(name)
+                        .is_some_and(|ls| ls.iter().any(|&sl| sl.abs_diff(lno) <= 1));
+                    if !exists {
+                        sym_lines.entry(name.to_string()).or_default().push(lno);
+                        self.facts.symbols.push(Symbol {
+                            key: format!("{name}@{lno}"),
+                            name: name.to_string(),
+                            owner: String::new(),
+                            kind: 1,
+                            line: lno,
+                            end_line: lno,
+                            ..Symbol::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        let owner_by_line = build_clj_owner_table(&self.facts.symbols, n_lines);
+        let mut existing_imports: std::collections::HashSet<String> = self
+            .facts
+            .imports
+            .iter()
+            .map(|im| im.module.clone())
+            .collect();
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect())
+            .collect();
+
+        // Single consolidated pass over all lines for A1..A8 and A10..A25.
+        for (idx, &raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = cleaned[idx];
+            let tr = clean.trim();
+            let owner_idx = owner_by_line[idx + 1];
+
+            // A1: `(defn ^Type name ...)` type-hinted defn
             if tr.starts_with("(defn ^") || tr.starts_with("(defn- ^") {
                 let block = collect_form(idx, 60);
                 let syms = extract_clj_syms(&block);
-                let mut parts: Vec<String> = Vec::new();
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                for s in &syms {
-                    if seen.insert(s.clone()) {
-                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-                        parts.push(format!("[\"n\",\"{esc}\"]"));
-                    }
-                }
-                parts.push("0".to_string());
-                let ci = self.facts.symbols[0].calls.len();
-                self.facts.symbols[0].calls.push(Call { path: "defn".to_string(), line: lno });
-                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
-                push_ev(&mut self.facts.symbols[0].events, &ev);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "defn", lno);
+                existing_calls[0].insert(("defn".to_string(), lno));
             }
-        }
-
-        // A2: `(ns ^{...}` or `(ns\n ^{...}`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
+            // A2: `(ns ^{...}` or `(ns\n ^{...}`
             if tr == "(ns" || tr.starts_with("(ns ") {
                 let block = collect_form(idx, 80);
                 let syms = extract_clj_syms(&block);
-                let mut parts: Vec<String> = Vec::new();
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                for s in &syms {
-                    if seen.insert(s.clone()) {
-                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-                        parts.push(format!("[\"n\",\"{esc}\"]"));
-                    }
-                }
-                parts.push("0".to_string());
-                let ci = self.facts.symbols[0].calls.len();
-                self.facts.symbols[0].calls.push(Call { path: "ns".to_string(), line: lno });
-                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
-                push_ev(&mut self.facts.symbols[0].events, &ev);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "ns", lno);
+                existing_calls[0].insert(("ns".to_string(), lno));
             }
-        }
-
-        // A3: `(deftype ...)` / `(defrecord ...)`
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
+            // A3: `(deftype ...)` / `(defrecord ...)`
             if tr.starts_with("(deftype ") || tr.starts_with("(defrecord ") {
                 let block = collect_form(idx, 120);
                 let syms = extract_clj_syms(&block);
-                let mut parts: Vec<String> = Vec::new();
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                for s in &syms {
-                    if seen.insert(s.clone()) {
-                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-                        parts.push(format!("[\"n\",\"{esc}\"]"));
-                    }
-                }
-                parts.push("0".to_string());
-                let ci = self.facts.symbols[0].calls.len();
-                self.facts.symbols[0].calls.push(Call { path: "deftype".to_string(), line: lno });
-                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
-                push_ev(&mut self.facts.symbols[0].events, &ev);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "deftype", lno);
+                existing_calls[0].insert(("deftype".to_string(), lno));
             }
-        }
-
-        // A4: `(deftest ...)` with full nested symbol/call coverage
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
-            let tr = clean.trim();
+            // A4: `(deftest ...)` with full nested symbol/call coverage
             if tr.starts_with("(deftest ") {
                 let block = collect_form(idx, 200);
                 let syms = extract_clj_syms(&block);
-                let mut parts: Vec<String> = Vec::new();
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                for s in &syms {
-                    if seen.insert(s.clone()) {
-                        let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-                        parts.push(format!("[\"n\",\"{esc}\"]"));
-                    }
-                }
-                parts.push("0".to_string());
-                let ci = self.facts.symbols[0].calls.len();
-                self.facts.symbols[0].calls.push(Call { path: "deftest".to_string(), line: lno });
-                let ev = format!("[\"x\",{lno},[\"c\",{ci},0,[{}]]]", parts.join(","));
-                push_ev(&mut self.facts.symbols[0].events, &ev);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "deftest", lno);
+                existing_calls[0].insert(("deftest".to_string(), lno));
             }
-        }
-
-        // A5: multiline `(with-meta ...)` call attributed to closing/meta line
-        for (idx, raw_line) in lines_v.iter().enumerate() {
-            let lno = (idx + 1) as u32;
-            let clean: &str = &cleaned[idx];
+            // A5: multiline `(with-meta ...)` call attributed to closing/meta line
             if clean.contains("(meta ") {
-                // scan back up to 10 lines for `(with-meta`
                 let back = idx.saturating_sub(10);
-                let has_wm = (back..=idx).any(|j| lines_v[j].contains("(with-meta"));
-                if has_wm {
-                    let owner_idx = find_owner(&self.facts.symbols, lno);
-                    let exists = self.facts.symbols[owner_idx].calls.iter().any(|c| c.line == lno && c.path == "with-meta");
-                    if !exists {
-                        self.facts.symbols[owner_idx].calls.push(Call { path: "with-meta".to_string(), line: lno });
-                    }
+                if (back..=idx).any(|j| lines_v[j].contains("(with-meta"))
+                    && existing_calls[owner_idx].insert(("with-meta".to_string(), lno))
+                {
+                    self.facts.symbols[owner_idx].calls.push(Call { path: "with-meta".to_string(), line: lno });
                 }
             }
         }
