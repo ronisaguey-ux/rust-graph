@@ -313,6 +313,8 @@ pub struct Scope {
 pub trait ImportSource {
     fn imports_of(&mut self, file: u32) -> Rc<Vec<Import>>;
     fn bases_of(&mut self, file: u32, class: &str) -> Vec<String>;
+    /// The typed variables and fields a file declares: `(name, class)`.
+    fn vars_of(&mut self, file: u32) -> Rc<Vec<(String, String)>>;
     /// What the resolvers of this source have found out about the tree. One that
     /// serves a resolver after another hands each what the ones before it know.
     fn links(&self) -> Rc<Links> {
@@ -1827,9 +1829,50 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         found
     }
 
-    fn typed_method(&mut self, file: u32, facts: &Facts, var: &str, name: &str) -> Option<(Row, &'static str)> {
-        let class = self.type_of(file, facts, var)?;
-        self.method_of_class(file, facts, &class, name)
+    fn typed_method(&mut self, file: u32, facts: &Facts, class: &str, var: &str, name: &str) -> Option<(Row, &'static str)> {
+        let of = self.type_of(file, facts, var).or_else(|| {
+            if facts.tag == "VB" && !class.is_empty() {
+                self.vb_partial_var(file, class, var)
+            } else {
+                None
+            }
+        })?;
+        self.method_of_class(file, facts, &of, name)
+    }
+
+    /// The type of a field a `Partial` class declares in another file, as the
+    /// Designer file of a Form declares its controls.
+    fn vb_partial_var(&mut self, file: u32, class: &str, var: &str) -> Option<String> {
+        let files = self.vb_type_files(hash(class))?;
+        let dir = parent(&self.index.paths[file as usize]);
+        let mut near: Option<String> = None;
+        let mut near_count = 0u32;
+        let mut any: Option<String> = None;
+        let mut any_count = 0u32;
+        for &owner_file in files.iter() {
+            if owner_file == file {
+                continue;
+            }
+            let vars = self.source.vars_of(owner_file);
+            let Some((_, of)) = vars.iter().find(|(name, _)| name == var) else { continue };
+            any_count += 1;
+            if any_count == 1 {
+                any = Some(of.clone());
+            }
+            if parent(&self.index.paths[owner_file as usize]) == dir {
+                near_count += 1;
+                if near_count == 1 {
+                    near = Some(of.clone());
+                }
+            }
+        }
+        if near_count == 1 {
+            return near;
+        }
+        if near_count == 0 && any_count == 1 {
+            return any;
+        }
+        None
     }
 
     /// The class that the facts of `file` give the variable `var`.
@@ -2853,7 +2896,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             if parts.len() == 3 {
                 let var = format!("self.{}", parts[1]);
-                if let Some((row, strategy)) = self.typed_method(file, facts, &var, parts[2]) {
+                if let Some((row, strategy)) = self.typed_method(file, facts, class, &var, parts[2]) {
                     return bound(row, Tag::Inferred, strategy, false);
                 }
             }
@@ -2953,7 +2996,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return Outcome::External(canonical);
         }
         if parts.len() == 2 {
-            if let Some((row, strategy)) = self.typed_method(file, facts, parts[0], parts[1]) {
+            if let Some((row, strategy)) = self.typed_method(file, facts, class, parts[0], parts[1]) {
                 return self.accessor(file, row, Tag::Inferred, strategy, false);
             }
             if self.index.class_in(file, hash(parts[0])) {
@@ -2992,7 +3035,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         // `Box.shared.open()` follows the declared or constructed type of `Box.shared`.
         if facts.tag == "SWIFT" && parts.len() == 3 {
             let var = format!("{}.{}", parts[0], parts[1]);
-            if let Some((row, strategy)) = self.typed_method(file, facts, &var, parts[2]) {
+            if let Some((row, strategy)) = self.typed_method(file, facts, class, &var, parts[2]) {
                 return self.accessor(file, row, Tag::Inferred, strategy, false);
             }
         }
@@ -3155,6 +3198,10 @@ mod tests {
 
         fn bases_of(&mut self, _: u32, _: &str) -> Vec<String> {
             Vec::new()
+        }
+
+        fn vars_of(&mut self, file: u32) -> Rc<Vec<(String, String)>> {
+            Rc::new(self.tree[file as usize].vars.clone())
         }
 
         fn links(&self) -> Rc<Links> {
