@@ -109,6 +109,10 @@ impl<'a> Reader<'a> {
         self.toks.get(self.at + ahead).is_some_and(|token| token.sort == Sort::Word) && !is_keyword(self.peek(ahead))
     }
 
+    fn is_field_name(&self, ahead: usize) -> bool {
+        self.is_name(ahead) || matches!(self.peek(ahead), b"null" | b"true" | b"false" | b"undefined")
+    }
+
     /// True when a value may start with the next token.
     fn starts(&self) -> bool {
         match self.sort() {
@@ -220,7 +224,7 @@ impl<'a> Reader<'a> {
         }
         self.accept(b"comptime");
         let line = self.here();
-        let found = if self.is_name(0) && self.peek(1) == b":" {
+        let found = if self.is_field_name(0) && self.peek(1) == b":" {
             let name = self.bump();
             self.bump();
             let of = self.typed();
@@ -352,7 +356,7 @@ impl<'a> Reader<'a> {
         }
         while self.sort().is_some() && self.peek(0) != b")" {
             let line = self.here();
-            if self.is_name(0) && self.peek(1) == b":" {
+            if self.is_field_name(0) && self.peek(1) == b":" {
                 let name = self.bump();
                 self.bump();
                 params.push(param(name, self.expression(), line));
