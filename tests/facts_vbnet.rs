@@ -436,3 +436,43 @@ End Class
     ];
     both_many("ambiguous_vb", &files, &[r#"["dup.run",3,null,null,0]"#], &[]);
 }
+
+#[test]
+fn basic_dialect_routines_pointers_subscripts_and_print_agree() {
+    let body = r####"Namespace fb.demo
+    Type Ctx field=1
+        As Ctx Ptr prev, next
+    End Type
+    Private Sub Init() Constructor
+        Dim As Ctx Ptr cur = New Ctx()
+        cur->next[0] = Fetch(@cur)
+        flags or= 1
+        flags or = 2
+    End Sub
+    Function Ctx.NextItem(ByVal it As Any Ptr Ptr) As Ctx Ptr Static
+        /' ignored comment
+        If old Then
+        '/
+        Select Case As Const cur->id
+        Case 1
+            Print "ok";
+            Print #h,
+            Print Using "###"; x, Format(it)
+            ?Helper(x)
+        End Select
+        If Open(path, For Input, As #h) = 0 Then
+            Return cur->GetNext(*it)
+        End If
+    End Function
+End Namespace
+"####;
+    let facts = [
+        r#""a.vb:init""#,
+        r#""a.vb:ctx.nextitem""#,
+        r#"["fetch",7,null,null,0]"#,
+        r#"["format",19,null,null,0]"#,
+        r#"["helper",20,null,null,0]"#,
+        r#"["cur.getnext",23,null,null,0]"#,
+    ];
+    both("basic_dialect", body, &facts, &[r#"["ptr""#, r#"["or""#, r#"["next""#]);
+}
