@@ -4,9 +4,10 @@
 //! from the CST. R has no statements, only expressions, so an `Expr` is read
 //! in one of two ways: for its events, or for the value it hands on.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use super::fortran::{merged, MAX_DEPTH};
+use super::fortran::MAX_DEPTH;
 use crate::facts::{Facts, Import, IMPORT_STAR};
 use crate::json::push_string;
 
@@ -273,32 +274,38 @@ fn signature_owner(expr: &Expr) -> String {
     }
 }
 
-pub(crate) struct Writer<'s, S: Sink>(pub &'s mut S);
+pub(crate) struct Writer<'s, 'b, S: Sink> {
+    sink: &'s mut S,
+    buf: &'b mut String,
+}
 
-impl<S: Sink> Writer<'_, S> {
+impl<'s, 'b, S: Sink> Writer<'s, 'b, S> {
+    pub(crate) fn new(sink: &'s mut S, buf: &'b mut String) -> Self {
+        Self { sink, buf }
+    }
     /// Reads an expression for its events.
     pub(crate) fn statement(&mut self, expr: &Expr) {
         match &expr.node {
             Node::Block(items) => items.iter().for_each(|item| self.statement(item)),
             Node::If(test, then, other) => self.branch(test, then, other.as_deref(), None),
             Node::For(name, over, body) => {
-                self.0.event("[\"b\"]");
+                self.sink.event("[\"b\"]");
                 let over = self.merge(over);
-                let mut buf = String::with_capacity(name.len() + over.len() + 24);
-                let _ = write!(buf, "[\"a\",{},[", expr.line);
-                push_string(&mut buf, name);
-                let _ = write!(buf, "],{over},0]");
-                self.0.event(&buf);
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"a\",{},[", expr.line);
+                push_string(self.buf, name);
+                let _ = write!(self.buf, "],{over},0]");
+                self.sink.event(self.buf);
                 self.statement(body);
-                self.0.event("[\"j\"]");
+                self.sink.event("[\"j\"]");
             }
             Node::While(test, body) => {
                 if let Some(test) = test {
                     self.plain(test);
                 }
-                self.0.event("[\"b\"]");
+                self.sink.event("[\"b\"]");
                 self.statement(body);
-                self.0.event("[\"j\"]");
+                self.sink.event("[\"j\"]");
             }
             Node::Assign(target, value) => self.assign(target, value, expr.line),
             _ => self.plain(expr),
@@ -312,16 +319,36 @@ impl<S: Sink> Writer<'_, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            let mut buf = String::with_capacity(value.len() + 16);
-            let _ = write!(buf, "[\"x\",{line},{value}]");
-            self.0.event(&buf);
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(self.buf);
         }
     }
 
-    fn merge(&mut self, expr: &Expr) -> String {
+    fn merge_atoms(mut atoms: Vec<String>) -> Cow<'static, str> {
+        match atoms.len() {
+            0 => Cow::Borrowed("0"),
+            1 => Cow::Owned(atoms.swap_remove(0)),
+            _ => {
+                let cap = 7 + atoms.iter().map(|a| a.len() + 1).sum::<usize>();
+                let mut out = String::with_capacity(cap);
+                out.push_str("[\"m\",[");
+                for (i, a) in atoms.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(a);
+                }
+                out.push_str("]]");
+                Cow::Owned(out)
+            }
+        }
+    }
+
+    fn merge(&mut self, expr: &Expr) -> Cow<'static, str> {
         let mut atoms = Vec::new();
         self.value(expr, &mut atoms);
-        merged(atoms)
+        Self::merge_atoms(atoms)
     }
 
     /// Reads an expression for its value: what it names, in order. What it does
@@ -331,10 +358,14 @@ impl<S: Sink> Writer<'_, S> {
             Node::Constant | Node::Text(_) => {}
             Node::Name(name) => atoms.push(atom(name)),
             Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
-            Node::Member(base, ..) => match expr.path() {
-                Some(path) => atoms.push(atom(&path)),
-                None => self.value(base, atoms),
-            },
+            Node::Member(base, ..) => {
+                self.buf.clear();
+                if expr.write_path(self.buf) {
+                    atoms.push(atom(self.buf));
+                } else {
+                    self.value(base, atoms);
+                }
+            }
             // A subscript picks an element and is not the value read; the calls
             // in it still run.
             Node::Index(base, args) => {
@@ -348,7 +379,9 @@ impl<S: Sink> Writer<'_, S> {
                     Node::Call(callee, args) => self.called(callee, Some(input), args, atoms),
                     _ if right.path().is_some() => self.called(right, Some(input), &[], atoms),
                     _ => {
-                        atoms.extend((input != "0").then_some(input));
+                        if input != "0" {
+                            atoms.push(input.into_owned());
+                        }
                         self.value(right, atoms);
                     }
                 }
@@ -380,11 +413,11 @@ impl<S: Sink> Writer<'_, S> {
     /// `if`: the values of the arms go to `atoms`, or are events of their arm.
     fn branch(&mut self, test: &Expr, then: &Expr, other: Option<&Expr>, mut atoms: Option<&mut Vec<String>>) {
         self.plain(test);
-        self.0.event("[\"b\"]");
+        self.sink.event("[\"b\"]");
         self.arm(then, atoms.as_deref_mut());
         let mut rest = other;
         while let Some(arm) = rest {
-            self.0.event("[\"e\"]");
+            self.sink.event("[\"e\"]");
             rest = match &arm.node {
                 Node::If(test, then, other) => {
                     self.plain(test);
@@ -392,13 +425,13 @@ impl<S: Sink> Writer<'_, S> {
                     other.as_deref()
                 }
                 _ => {
-                    self.0.event("[\"f\"]");
+                    self.sink.event("[\"f\"]");
                     self.arm(arm, atoms.as_deref_mut());
                     None
                 }
             };
         }
-        self.0.event("[\"j\"]");
+        self.sink.event("[\"j\"]");
     }
 
     fn arm(&mut self, arm: &Expr, atoms: Option<&mut Vec<String>>) {
@@ -427,25 +460,25 @@ impl<S: Sink> Writer<'_, S> {
     fn function_in(&mut self, name: String, owner: String, function: &Function, line: u32) {
         let params = function.params.iter().filter_map(|param| param.name.clone()).collect();
         if owner.is_empty() {
-            self.0.open(name, params, line);
+            self.sink.open(name, params, line);
         } else {
-            self.0.open_in(name, owner, params, line);
+            self.sink.open_in(name, owner, params, line);
         }
         for param in &function.params {
             // A default is what the parameter holds when nothing is passed.
             if let (Some(name), Some(default)) = (&param.name, &param.value) {
                 let value = self.merge(default);
                 if value != "0" {
-                    let mut buf = String::with_capacity(name.len() + value.len() + 24);
-                    let _ = write!(buf, "[\"a\",{},[", default.line);
-                    push_string(&mut buf, name);
-                    let _ = write!(buf, "],{value},1]");
-                    self.0.event(&buf);
+                    self.buf.clear();
+                    let _ = write!(self.buf, "[\"a\",{},[", default.line);
+                    push_string(self.buf, name);
+                    let _ = write!(self.buf, "],{value},1]");
+                    self.sink.event(self.buf);
                 }
             }
         }
         self.statement(&function.body);
-        self.0.close(function.end);
+        self.sink.close(function.end);
     }
 
     /// Emits named methods from a `list(m = function(...) ...)` argument inside
@@ -496,7 +529,7 @@ impl<S: Sink> Writer<'_, S> {
                         }
                     }
                 }
-                self.0.contain(class_name.clone(), bases, callee.line);
+                self.sink.contain(class_name.clone(), bases, callee.line);
                 let mut end = callee.line;
                 let mut skip = 0u64;
                 for (kw, pos) in [("public", 1), ("private", 2), ("active", 3)] {
@@ -509,15 +542,15 @@ impl<S: Sink> Writer<'_, S> {
                         }
                     }
                 }
-                self.0.close(end);
+                self.sink.close(end);
                 skip
             }
             "setClass" | "methods.setClass" => {
                 if let Some((_, Expr { node: Node::Text(class_name), .. })) = find_arg(args, "Class", 0) {
                     if !class_name.is_empty() {
                         let bases = find_arg(args, "contains", 4).map_or_else(Vec::new, |(_, e)| string_list(e));
-                        self.0.contain(class_name.clone(), bases, callee.line);
-                        self.0.close(callee.line);
+                        self.sink.contain(class_name.clone(), bases, callee.line);
+                        self.sink.close(callee.line);
                     }
                 }
                 0
@@ -526,8 +559,8 @@ impl<S: Sink> Writer<'_, S> {
                 if let Some((_, Expr { node: Node::Text(class_name), .. })) = find_arg(args, "name", 0) {
                     if !class_name.is_empty() {
                         let bases = find_arg(args, "members", 1).map_or_else(Vec::new, |(_, e)| string_list(e));
-                        self.0.contain(class_name.clone(), bases, callee.line);
-                        self.0.close(callee.line);
+                        self.sink.contain(class_name.clone(), bases, callee.line);
+                        self.sink.close(callee.line);
                     }
                 }
                 0
@@ -540,7 +573,7 @@ impl<S: Sink> Writer<'_, S> {
                     return 0;
                 }
                 let bases = find_arg(args, "contains", 2).map_or_else(Vec::new, |(_, e)| string_list(e));
-                self.0.contain(class_name.clone(), bases, callee.line);
+                self.sink.contain(class_name.clone(), bases, callee.line);
                 let mut end = callee.line;
                 let mut skip = 0u64;
                 if let Some((idx, expr)) = find_arg(args, "methods", 3) {
@@ -551,7 +584,7 @@ impl<S: Sink> Writer<'_, S> {
                         }
                     }
                 }
-                self.0.close(end);
+                self.sink.close(end);
                 skip
             }
             "setMethod" | "methods.setMethod" | "setReplaceMethod" | "methods.setReplaceMethod" => {
@@ -579,7 +612,17 @@ impl<S: Sink> Writer<'_, S> {
                 }
                 0
             }
-            "setGeneric" | "methods.setGeneric" => {
+            "setOldClass" | "methods.setOldClass" => {
+                if let Some((_, expr)) = find_arg(args, "Classes", 0) {
+                    let list = string_list(expr);
+                    if let Some((class_name, bases)) = list.split_first() {
+                        self.sink.contain(class_name.clone(), bases.to_vec(), callee.line);
+                        self.sink.close(callee.line);
+                    }
+                }
+                0
+            }
+            "setGeneric" | "methods.setGeneric" | "setGroupGeneric" | "methods.setGroupGeneric" => {
                 let Some((_, Expr { node: Node::Text(name), .. })) = find_arg(args, "name", 0) else {
                     return 0;
                 };
@@ -617,15 +660,15 @@ impl<S: Sink> Writer<'_, S> {
         }
     }
 
-    fn called(&mut self, callee: &Expr, input: Option<String>, args: &[Arg], atoms: &mut Vec<String>) {
+    fn called(&mut self, callee: &Expr, input: Option<Cow<'static, str>>, args: &[Arg], atoms: &mut Vec<String>) {
         let name = callee.named();
         match name.as_deref() {
             Some("return") => {
                 let value = args.first().and_then(|arg| arg.value.as_ref()).map(|value| self.merge(value));
-                let value = value.or(input).unwrap_or_else(|| "0".to_string());
-                let mut buf = String::with_capacity(value.len() + 16);
-                let _ = write!(buf, "[\"r\",{},{value}]", callee.line);
-                return self.0.event(&buf);
+                let value = value.or(input).unwrap_or(Cow::Borrowed("0"));
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{},{value}]", callee.line);
+                return self.sink.event(self.buf);
             }
             Some(
                 word @ (
@@ -649,17 +692,27 @@ impl<S: Sink> Writer<'_, S> {
         }
         let skip = name.as_deref().map_or(0, |word| self.define_call(word, callee, args));
         let (path, receiver, line) = match (&callee.node, name) {
-            (Node::Member(base, _, line), Some(path)) => (path, base.path().map_or_else(|| "0".to_string(), |base| atom(&base)), *line),
+            (Node::Member(base, _, line), Some(path)) => {
+                self.buf.clear();
+                let receiver = if base.write_path(self.buf) {
+                    Cow::Owned(atom(self.buf))
+                } else {
+                    Cow::Borrowed("0")
+                };
+                (path, receiver, *line)
+            }
             (Node::Member(base, field, line), None) => (format!(".{field}"), self.merge(base), *line),
-            (_, Some(path)) => (path, "0".to_string(), callee.line),
+            (_, Some(path)) => (path, Cow::Borrowed("0"), callee.line),
             // `f(x)(y)`: what is called has no name.
             _ => {
-                atoms.extend(input.filter(|input| input != "0"));
+                if let Some(input) = input.filter(|input| input != "0") {
+                    atoms.push(input.into_owned());
+                }
                 self.value(callee, atoms);
                 return args.iter().filter_map(|arg| arg.value.as_ref()).for_each(|value| self.value(value, atoms));
             }
         };
-        let index = self.0.call(path, line);
+        let index = self.sink.call(path, line);
         let args = self.arguments_skip(args, input, skip);
         let mut buf = String::with_capacity(receiver.len() + args.iter().map(|a| a.len() + 1).sum::<usize>() + 24);
         let _ = write!(buf, "[\"c\",{index},{receiver},[");
@@ -675,22 +728,22 @@ impl<S: Sink> Writer<'_, S> {
 
     /// The arguments of a call. A piped value is the first one, or stands where
     /// its placeholder does: `.` for `%>%`, `_` for `|>`.
-    fn arguments(&mut self, args: &[Arg], input: Option<String>) -> Vec<String> {
+    fn arguments(&mut self, args: &[Arg], input: Option<Cow<'static, str>>) -> Vec<Cow<'static, str>> {
         self.arguments_skip(args, input, 0)
     }
 
-    fn arguments_skip(&mut self, args: &[Arg], mut input: Option<String>, skip: u64) -> Vec<String> {
+    fn arguments_skip(&mut self, args: &[Arg], mut input: Option<Cow<'static, str>>, skip: u64) -> Vec<Cow<'static, str>> {
         let mut out = Vec::with_capacity(args.len() + usize::from(input.is_some()));
         for (idx, arg) in args.iter().enumerate() {
             let skipped = idx < 64 && (skip & (1u64 << idx)) != 0;
             let placeholder = !skipped && matches!(&arg.value, Some(Expr { node: Node::Name(name), .. }) if name == "." || name == "_");
             let value = if skipped {
-                "0".to_string()
+                Cow::Borrowed("0")
             } else {
                 match (&arg.value, input.take_if(|_| placeholder)) {
                     (_, Some(input)) => input,
                     (Some(value), None) => self.merge(value),
-                    (None, None) => "0".to_string(),
+                    (None, None) => Cow::Borrowed("0"),
                 }
             };
             out.push(match &arg.name {
@@ -701,7 +754,7 @@ impl<S: Sink> Writer<'_, S> {
                     buf.push(',');
                     buf.push_str(&value);
                     buf.push(']');
-                    buf
+                    Cow::Owned(buf)
                 }
                 None => value,
             });
@@ -727,7 +780,7 @@ impl<S: Sink> Writer<'_, S> {
             _ => return false,
         };
         let alias = module.clone();
-        self.0.facts().imports.push(Import { line, module, alias, kind: IMPORT_STAR, ..Import::default() });
+        self.sink.facts().imports.push(Import { line, module, alias, kind: IMPORT_STAR, ..Import::default() });
         true
     }
 
@@ -758,26 +811,40 @@ impl<S: Sink> Writer<'_, S> {
                 Node::Call(callee, args) => {
                     let first = args.first().and_then(|arg| arg.value.as_ref());
                     let (Some(name), Some(first)) = (callee.named(), first) else { return self.effect(&value, line) };
-                    let index = self.0.call(format!("{name}<-"), callee.line);
-                    let mut passed = vec![first.path().map_or_else(|| "0".to_string(), |path| atom(&path))];
-                    passed.append(&mut self.arguments(&args[1..], None));
-                    passed.push(value);
-                    value = format!("[\"c\",{index},0,[{}]]", passed.join(","));
+                    let index = self.sink.call(format!("{name}<-"), callee.line);
+                    self.buf.clear();
+                    let first_atom = if first.write_path(self.buf) {
+                        Cow::Owned(atom(self.buf))
+                    } else {
+                        Cow::Borrowed("0")
+                    };
+                    let extra = self.arguments(&args[1..], None);
+                    let cap = first_atom.len() + extra.iter().map(|a| a.len() + 1).sum::<usize>() + value.len() + 24;
+                    let mut call_buf = String::with_capacity(cap);
+                    let _ = write!(call_buf, "[\"c\",{index},0,[{first_atom}");
+                    for a in &extra {
+                        call_buf.push(',');
+                        call_buf.push_str(a);
+                    }
+                    call_buf.push(',');
+                    call_buf.push_str(&value);
+                    call_buf.push_str("]]");
+                    value = Cow::Owned(call_buf);
                     at = first;
                 }
                 _ => return self.effect(&value, line),
             }
             weak = 1;
         };
-        let calls = merged(calls);
+        let calls = Self::merge_atoms(calls);
         self.effect(&calls, line);
-        let mut buf = String::with_capacity(path.len() + value.len() + 24);
-        let _ = write!(buf, "[\"a\",{line},[");
-        push_string(&mut buf, &path);
-        let _ = write!(buf, "],{value},{weak}]");
-        self.0.event(&buf);
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
+        push_string(self.buf, &path);
+        let _ = write!(self.buf, "],{value},{weak}]");
+        self.sink.event(self.buf);
         if let Some(class) = class.filter(|_| weak == 0) {
-            self.0.facts().vars.push((path, class));
+            self.sink.facts().vars.push((path, class));
         }
     }
 }
