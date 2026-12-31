@@ -139,6 +139,22 @@ impl Default for Cutter {
 }
 
 impl Cutter {
+    /// Reset state for a new file while retaining allocated scratch buffers.
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.state = START;
+        self.spaced = true;
+        self.defines = false;
+        self.declares = false;
+        self.targets.clear();
+        self.locals.clear();
+        self.locals_base = 0;
+        self.waiting.clear();
+        self.endless.clear();
+        self.broken = 0;
+        self.push(Scope::Block);
+    }
+
     /// The token at `start`, which is where the last one ended.
     pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
         let before = self.state;
@@ -551,7 +567,7 @@ impl Cutter {
     /// Opens a string, or takes it whole when there is no code in it.
     fn string(&mut self, src: &[u8], start: usize, mut quotes: Quotes, from: usize) -> (Class, usize) {
         let regex = at(src, start) == b'/' || src[start..].starts_with(b"%r");
-        let stop = if self.broken < PATIENCE { text_stop(src, from, &mut quotes.clone(), false) } else { Stop::End };
+        let stop = if self.broken < PATIENCE { text_stop(src, from, &mut quotes, false) } else { Stop::End };
         match stop {
             Stop::Close(_, end) if regex => (Class::Regex, flags_end(src, end)),
             Stop::Close(_, end) if self.labels(src, end) && matches!(at(src, start), b'"' | b'\'') => (Class::Label, end + 1),
@@ -591,10 +607,11 @@ impl Cutter {
     /// The body of a heredoc, from the line break before it on.
     fn heredoc(&mut self, src: &[u8], start: usize) -> (Class, usize, Option<State>) {
         let State { operand, start: begins, after, .. } = self.state;
-        let Some(quotes) = self.waiting.pop_front() else { return (Class::Other, start + 1, None) };
-        match text_stop(src, start + 1, &mut quotes.clone(), false) {
+        let Some(mut quotes) = self.waiting.pop_front() else { return (Class::Other, start + 1, None) };
+        match text_stop(src, start + 1, &mut quotes, false) {
             Stop::Close(_, end) => (Class::Comment, end, None),
             Stop::Code(_) => {
+                quotes.depth = 0;
                 self.push(Scope::Text(quotes, false));
                 let leads = !operand && (!begins || after == After::Comma);
                 (if leads { Class::LeadOpen } else { Class::HeredocOpen }, start + 1, None)
@@ -791,6 +808,27 @@ mod tests {
         assert_eq!(count("foo { a }; foo(1) { |b| b }; x = {a: 1}; foo.bar do |b| b end", Class::Open(Bracket::Block)), 2);
         assert_eq!(count("-> { 1 }; ->(x) { x }; -> x, y { x }", Class::Open(Bracket::Body)), 3);
         assert_eq!(count("foo { |a, b = 1| a | b }; foo do\n|c| end", Class::Close(Bracket::Params)), 2);
+    }
+
+    #[test]
+    fn reset_matches_default_cutter() {
+        let first = "x = <<~TXT\n  hello #{a + 1}\nTXT\ndef f(y); y / 2; end\n";
+        let second = "class A\n  def m(z); \"#{z}\"; end\nend\n";
+        let mut reused = Cutter::default();
+        let mut pos = 0;
+        while pos < first.len() {
+            let (_, end) = reused.next(first.as_bytes(), pos);
+            pos = end;
+        }
+        reused.reset();
+        let mut fresh = Cutter::default();
+        let mut pos = 0;
+        while pos < second.len() {
+            let a = reused.next(second.as_bytes(), pos);
+            let b = fresh.next(second.as_bytes(), pos);
+            assert_eq!(a, b);
+            pos = a.1;
+        }
     }
 
     #[test]

@@ -278,7 +278,7 @@ pub fn lex_ruby(c: &mut Cursor) -> Kind {
     let (class, end) = CUTTER.with(|cutter| {
         let mut cutter = cutter.borrow_mut();
         if c.pos() == 0 {
-            *cutter = Cutter::default();
+            cutter.reset();
         }
         cutter.next(c.source(), c.pos())
     });
