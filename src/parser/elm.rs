@@ -8,8 +8,14 @@ use super::elm_tree::{alternative, branches, equation, expression, group, import
 use super::fortran::MAX_DEPTH;
 use super::haskell_record::Writer;
 use super::haskell_tree::{Clause, Expr, Node};
+use std::cell::RefCell;
+
 use super::Parser;
 use crate::lexer::elm_tokens::{Bracket, Class, Cutter};
+
+thread_local! {
+    static CUTTER: RefCell<Cutter> = RefCell::new(Cutter::default());
+}
 
 struct Token {
     class: Class,
@@ -29,16 +35,22 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_elm(&mut self) {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let mut toks = Vec::with_capacity(self.src.len() / 4);
         let (mut start, mut line) = (0, 1);
-        while start < self.src.len() || cutter.owes() > 0 {
-            let (class, end) = cutter.next(self.src, start);
-            if !matches!(class, Class::Blank | Class::Comment) {
-                toks.push(Token { class, start, end, line });
+        CUTTER.with(|cutter| {
+            let mut cutter = cutter.borrow_mut();
+            cutter.reset();
+            while start < self.src.len() || cutter.owes() > 0 {
+                let (class, end) = cutter.next(self.src, start);
+                if !matches!(class, Class::Blank | Class::Comment) {
+                    toks.push(Token { class, start, end, line });
+                }
+                if matches!(class, Class::Blank | Class::Comment | Class::Constant | Class::Broken) {
+                    line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+                }
+                start = end;
             }
-            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
-            start = end;
-        }
+        });
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
         while reader.at < reader.toks.len() {
@@ -67,7 +79,12 @@ impl<'a> Reader<'a> {
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+            let extra = if matches!(token.class, Class::Constant | Class::Broken) {
+                text.iter().filter(|byte| **byte == b'\n').count() as u32
+            } else {
+                0
+            };
+            self.line = token.line + extra;
             self.at += 1;
         }
         text

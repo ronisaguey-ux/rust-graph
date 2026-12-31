@@ -708,6 +708,39 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         found
     }
 
+    /// Elm's implicit default imports (`Basics`, `List`, `Maybe`, `Result`,
+    /// `String`, `Char`, `Tuple`, `Debug`, `Platform`, `Platform.Cmd as Cmd`,
+    /// `Platform.Sub as Sub`), tried only after local bindings and explicit
+    /// imports.
+    fn elm_default_import(&mut self, file: u32, parts: &[&str]) -> Option<(Row, bool, &'static str)> {
+        let (module, rest, strategy): (&str, &[&str], &'static str) = match parts {
+            ["Platform", "Cmd", rest @ ..] if !rest.is_empty() => ("Platform.Cmd", rest, "import"),
+            ["Platform", "Sub", rest @ ..] if !rest.is_empty() => ("Platform.Sub", rest, "import"),
+            ["Cmd", rest @ ..] if !rest.is_empty() => ("Platform.Cmd", rest, "import"),
+            ["Sub", rest @ ..] if !rest.is_empty() => ("Platform.Sub", rest, "import"),
+            [
+                head @ ("Basics" | "List" | "Maybe" | "Result" | "String" | "Char" | "Tuple" | "Debug" | "Platform"),
+                rest @ ..,
+            ] if !rest.is_empty() => (*head, rest, "import"),
+            ["List" | "::"] => ("List", parts, "import"),
+            ["Maybe" | "Just" | "Nothing"] => ("Maybe", parts, "import"),
+            ["Result" | "Ok" | "Err"] => ("Result", parts, "import"),
+            ["String"] => ("String", parts, "import"),
+            ["Char"] => ("Char", parts, "import"),
+            ["Program"] => ("Platform", parts, "import"),
+            ["Cmd"] => ("Platform.Cmd", parts, "import"),
+            ["Sub"] => ("Platform.Sub", parts, "import"),
+            [_] => ("Basics", parts, "star-import"),
+            _ => return None,
+        };
+        if self.holders(rest[0]).is_none() {
+            return None;
+        }
+        let target = self.module_file(module, file).filter(|target| *target != file)?;
+        let (row, constructor) = self.in_file(target, rest, 0, Some(file))?;
+        Some((row, constructor, strategy))
+    }
+
     /// The file of the Haskell or Elm module `path`. The directories of its name start
     /// with a capital and those they stand in do not, so `Foreign` is no other
     /// name of `GHC/Foreign.hs`. Of several, the one next to `from` is meant.
@@ -3054,6 +3087,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if parts.len() > 1 && facts.tag == "SOL" && parts[0] != "abi" {
             let class = facts.vars.iter().find(|(var, _)| parts.len() == 2 && var == parts[0]).map(|(_, class)| class.as_str());
             return self.attached(file, facts, class, parts[parts.len() - 1]);
+        }
+        if facts.tag == "ELM" {
+            if let Some((row, constructor, strategy)) = self.elm_default_import(file, &parts) {
+                return bound(row, Tag::Extracted, strategy, constructor);
+            }
         }
         Outcome::Unknown
     }
