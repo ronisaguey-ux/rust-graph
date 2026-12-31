@@ -907,7 +907,57 @@ impl<'a> Walker<'a> {
     pub(crate) fn rust_module_text(&self, id: u32) -> String {
         match self.kind(id) {
             "use_wildcard" => self.children(id).first().map(|&child| self.rust_module_text(child)).unwrap_or_default(),
-            _ => self.text_string(id).replace("::", "."),
+            _ => {
+                let bytes = self.text(id);
+                let mut out = String::with_capacity(bytes.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b.is_ascii_whitespace() {
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'/' && i + 1 < bytes.len() {
+                        if bytes[i + 1] == b'/' {
+                            i += 2;
+                            while i < bytes.len() && bytes[i] != b'\n' {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[i + 1] == b'*' {
+                            i += 2;
+                            let mut depth = 1u32;
+                            while i + 1 < bytes.len() && depth > 0 {
+                                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                                    depth += 1;
+                                    i += 2;
+                                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                                    depth -= 1;
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                        out.push('.');
+                        i += 2;
+                        continue;
+                    }
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                        i += 1;
+                    }
+                    if let Ok(ch) = std::str::from_utf8(&bytes[start..i]) {
+                        out.push_str(ch);
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -1210,10 +1260,64 @@ impl<'a> Walker<'a> {
         if let Some(text) = self.call_texts.get(&id) {
             return text.clone();
         }
+        // Unwind left-recursive method-call chains (`Builder::new().a().b()...`)
+        // iteratively so long builder chains never hit `MAX_READ_DEPTH` or grow
+        // the call stack proportionally to chain length.
+        if self.kind(id) == "call_expression" {
+            let mut chain: Vec<(u32, u32, Option<u32>)> = Vec::new();
+            let mut cur = id;
+            while self.kind(cur) == "call_expression" && !self.call_texts.contains_key(&cur) {
+                let kids = self.children(cur);
+                let callee = kids
+                    .iter()
+                    .copied()
+                    .find(|&child| !matches!(self.kind(child), "arguments" | "type_arguments" | "(" | ")"))
+                    .unwrap_or(cur);
+                if callee == cur || self.kind(callee) != "field_expression" {
+                    break;
+                }
+                let Some(&object) = self.children(callee).first() else { break };
+                if self.kind(object) != "call_expression" {
+                    break;
+                }
+                let args = kids.iter().copied().find(|&child| self.kind(child) == "arguments");
+                chain.push((cur, callee, args));
+                cur = object;
+            }
+            if !chain.is_empty() {
+                let mut receiver = if let Some(text) = self.call_texts.get(&cur) {
+                    text.clone()
+                } else {
+                    self.rust_call_single(cur)
+                };
+                for (call_id, callee, args) in chain.into_iter().rev() {
+                    let name = self.member_name(callee);
+                    let line = self.rust_call_line(callee, call_id);
+                    let index = self.push_call(format!(".{name}"), line);
+                    let mut out = format!("[\"c\",{index},{receiver},");
+                    match args {
+                        Some(list) => out.push_str(&self.arguments(list)),
+                        None => out.push_str("[]"),
+                    }
+                    out.push(']');
+                    self.call_texts.insert(call_id, out.clone());
+                    receiver = out;
+                }
+                return receiver;
+            }
+        }
+        self.rust_call_single(id)
+    }
+
+    fn rust_call_single(&mut self, id: u32) -> String {
+        if let Some(text) = self.call_texts.get(&id) {
+            return text.clone();
+        }
+        let is_block_method = self.rust_block_method(id);
         let children = self.children(id);
         // The block-like form is its own callee: the receiver, the name and
         // the argument list are all children of the one node.
-        let callee = if self.rust_block_method(id) {
+        let callee = if is_block_method {
             id
         } else {
             children
@@ -1222,7 +1326,7 @@ impl<'a> Walker<'a> {
                 .find(|&child| !matches!(self.kind(child), "arguments" | "type_arguments" | "(" | ")"))
                 .unwrap_or(id)
         };
-        if !self.rust_block_method(id) && self.kind(callee) == "field_expression" {
+        if !is_block_method && self.kind(callee) == "field_expression" {
             if let Some(&object) = self.children(callee).first() {
                 if self.kind(object) == "macro_invocation" {
                     let mut macro_name = None;
@@ -1260,7 +1364,7 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        let (path, receiver) = if !self.rust_block_method(id) && callee == id {
+        let (path, receiver) = if !is_block_method && callee == id {
             (String::new(), "0".to_string())
         } else {
             self.rust_callee(callee)
@@ -1402,7 +1506,7 @@ impl<'a> Walker<'a> {
         while *at < kids.len() {
             let node = kids[*at];
             let kind = self.kind(node);
-            let text = self.text_string(node);
+            let raw = self.text(node);
             // A token tree is where nothing re-spells a contextual keyword, so
             // a path that stopped at `identifier` lost the call the macro will
             // evaluate: `matches!(self.raw(&t), …)` lexes `raw` as its own.
@@ -1424,13 +1528,15 @@ impl<'a> Walker<'a> {
                 // was the one place that kept the source's spelling and the same
                 // name reached the record under two spellings. A bare `this` is a
                 // name of its own in Rust.
-                if text == "this" && kids.get(*at + 1).is_some_and(|&next| self.text(next) == b".") {
+                if raw == b"this" && kids.get(*at + 1).is_some_and(|&next| self.text(next) == b".") {
                     path.push_str("self");
+                } else if let Ok(s) = std::str::from_utf8(raw) {
+                    path.push_str(s);
                 } else {
-                    path.push_str(&text);
+                    path.push_str(&String::from_utf8_lossy(raw));
                 }
                 *at += 1;
-            } else if text == "." || text == "::" {
+            } else if raw == b"." || raw == b"::" {
                 if path.is_empty() || path.ends_with('.') {
                     break;
                 }
@@ -1475,7 +1581,7 @@ impl<'a> Walker<'a> {
             if self.kind(kids[start]) == "use" {
                 let mut next = start + 1;
                 let module = self.rust_tt_path(&kids, &mut next);
-                if !module.is_empty() && next < kids.len() && self.text_string(kids[next]) == ";" {
+                if !module.is_empty() && next < kids.len() && self.text(kids[next]) == b";" {
                     let alias = module.rsplit('.').next().unwrap_or("").to_string();
                     self.facts.imports.push(Import {
                         line: self.line(kids[start]),
@@ -1495,17 +1601,16 @@ impl<'a> Walker<'a> {
                 // group falls through.
                 if !module.is_empty()
                     && next + 2 < kids.len()
-                    && self.text_string(kids[next]) == "::"
+                    && self.text(kids[next]) == b"::"
                     && self.kind(kids[next + 1]) == "token_tree_brace"
-                    && self.text_string(kids[next + 2]) == ";"
+                    && self.text(kids[next + 2]) == b";"
                 {
                     let inner = self.children(kids[next + 1]);
                     let mut items: Vec<(String, String)> = Vec::new();
                     let mut ok = true;
                     let mut i = 0;
                     while i < inner.len() {
-                        let text = self.text_string(inner[i]);
-                        if matches!(text.as_str(), "{" | "}" | ",") {
+                        if matches!(self.text(inner[i]), b"{" | b"}" | b",") {
                             i += 1;
                             continue;
                         }
@@ -1516,11 +1621,11 @@ impl<'a> Walker<'a> {
                         }
                         let full = if item == "self" { module.clone() } else { format!("{module}.{item}") };
                         let mut alias = full.rsplit('.').next().unwrap_or("").to_string();
-                        if i + 1 < inner.len() && self.text_string(inner[i]) == "as" {
+                        if i + 1 < inner.len() && self.text(inner[i]) == b"as" {
                             alias = self.text_string(inner[i + 1]);
                             i += 2;
                         }
-                        if i < inner.len() && !matches!(self.text_string(inner[i]).as_str(), "," | "}") {
+                        if i < inner.len() && !matches!(self.text(inner[i]), b"," | b"}") {
                             ok = false;
                             break;
                         }
@@ -1552,15 +1657,15 @@ impl<'a> Walker<'a> {
             // `new` with no receiver.
             while !path.is_empty()
                 && at + 1 < kids.len()
-                && self.text_string(kids[at]) == "::"
-                && self.text_string(kids[at + 1]) == "<"
+                && self.text(kids[at]) == b"::"
+                && self.text(kids[at + 1]) == b"<"
             {
                 let mut depth = 0i32;
                 while at < kids.len() {
-                    let text = self.text_string(kids[at]);
-                    if text == "<" {
+                    let raw = self.text(kids[at]);
+                    if raw == b"<" {
                         depth += 1;
-                    } else if text == ">" {
+                    } else if raw == b">" {
                         depth -= 1;
                         if depth == 0 {
                             at += 1;
@@ -1569,7 +1674,7 @@ impl<'a> Walker<'a> {
                     }
                     at += 1;
                 }
-                if at < kids.len() && self.text_string(kids[at]) == "::" {
+                if at < kids.len() && self.text(kids[at]) == b"::" {
                     at += 1;
                 } else {
                     break;
@@ -1578,7 +1683,8 @@ impl<'a> Walker<'a> {
                 if rest.is_empty() {
                     break;
                 }
-                path = format!("{path}.{rest}");
+                path.push('.');
+                path.push_str(&rest);
             }
             if !path.is_empty() {
                 // A bare name in a token tree is a reference, not a call: the
@@ -1586,8 +1692,8 @@ impl<'a> Walker<'a> {
                 // quote!, a fixture in #[case]). A field or a named argument
                 // (`f: i32`, `key = v`) is not read as a function.
                 if at >= kids.len() || !matches!(self.kind(kids[at]), "!" | "token_tree" | "token_tree_bracket" | "token_tree_brace") {
-                    let next = kids.get(at).map(|&node| self.text_string(node));
-                    self.rust_macro_ref(&path, self.line(kids[start]), next.as_deref());
+                    let next = kids.get(at).and_then(|&node| std::str::from_utf8(self.text(node)).ok());
+                    self.rust_macro_ref(&path, self.line(kids[start]), next);
                 }
                 if at + 1 < kids.len() && self.kind(kids[at]) == "!" && matches!(self.kind(kids[at + 1]), "token_tree" | "token_tree_bracket" | "token_tree_brace") {
                     let args = self.rust_tt_value(kids[at + 1]);
@@ -1604,6 +1710,34 @@ impl<'a> Walker<'a> {
                     }
                     at += 2;
                     continue;
+                }
+                // `handlers[i](x)` or DSL rules `name [a] [b] (c)` inside a
+                // macro token tree: one or more bracket groups between a path
+                // and a parenthesised group form an indexed call, matching the
+                // one-pass reader's call emission at the `(` line.
+                if at < kids.len() && self.kind(kids[at]) == "token_tree_bracket" {
+                    let mut j = at;
+                    while j < kids.len() && self.kind(kids[j]) == "token_tree_bracket" {
+                        j += 1;
+                    }
+                    if j < kids.len() && self.kind(kids[j]) == "token_tree" {
+                        for &bracket in &kids[at..j] {
+                            let val = self.rust_tt_value(bracket);
+                            if !val.is_empty() {
+                                parts.push(val);
+                            }
+                        }
+                        let line = self.line(kids[j]);
+                        let index = self.push_call(path.clone(), line);
+                        let receiver = match path.rsplit_once('.') {
+                            Some((head, _)) if !head.is_empty() => format!("[\"n\",\"{head}\"]"),
+                            _ => "0".to_string(),
+                        };
+                        let args = self.rust_tt_value(kids[j]);
+                        parts.push(format!("[\"c\",{index},{receiver},[{args}]]"));
+                        at = j + 1;
+                        continue;
+                    }
                 }
                 if at < kids.len() && self.kind(kids[at]) == "token_tree" {
                     let line = self.line(kids[at]);
@@ -1632,10 +1766,10 @@ impl<'a> Walker<'a> {
             // a keyword here, the CST's value held one constant fewer. `*mut T`
             // and `&'a mut T` keep `mut` as a modifier and are not touched.
             let alone = |at: usize| {
-                let before = at.checked_sub(1).map(|prev| self.text_string(kids[prev]));
-                let after = kids.get(at + 1).map(|&next| self.text_string(next));
-                before.as_deref().is_none_or(|text| matches!(text, "," | "(" | "[" | "{"))
-                    && after.as_deref().is_none_or(|text| matches!(text, "," | ")" | "]" | "}"))
+                let before = at.checked_sub(1).map(|prev| self.text(kids[prev]));
+                let after = kids.get(at + 1).map(|&next| self.text(next));
+                before.is_none_or(|text| matches!(text, b"," | b"(" | b"[" | b"{"))
+                    && after.is_none_or(|text| matches!(text, b"," | b")" | b"]" | b"}"))
             };
             if self.kind(node) == "match" {
                 parts.push("[\"n\",\"match\"]".to_string());
