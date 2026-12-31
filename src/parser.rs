@@ -5119,6 +5119,16 @@ impl<'a> Parser<'a> {
             return false;
         }
         if !stmt.iter().any(|token| self.is_op(token, b"(")) {
+            if stmt.len() == 2
+                && stmt[0].kind == Kind::Ident
+                && stmt[1].kind == Kind::Ident
+                && !matches!(
+                    self.raw(&stmt[0]),
+                    b"return" | b"goto" | b"throw" | b"delete" | b"co_return" | b"co_await" | b"co_yield" | b"case"
+                )
+            {
+                return true;
+            }
             return stmt.len() == 1
                 && stmt[0].kind == Kind::Ident
                 && matches!(self.raw(&stmt[0]), b"__packed" | b"__aligned");
@@ -5153,7 +5163,7 @@ impl<'a> Parser<'a> {
         }
         let runs = self.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Function | FrameKind::Control));
         // `SWIFT_CC(swift) SWIFT_API id describe(T *value);`
-        if !runs && self.lang.tag == "OBJC" {
+        if !runs && matches!(self.lang.tag, "C" | "CPP" | "OBJC") {
             at += self.leading_macro(&stmt[at..]);
         }
         // `return callee(y);` also opens with two words in a row, and the
@@ -7884,6 +7894,11 @@ impl<'a> Parser<'a> {
         let toks = &toks[mod_skip..];
         // `guard(x) else {`: a macro in front of a block of its own.
         if self.lang.tag == "OBJC" && toks.last().is_some_and(|last| self.raw(last) == b"else") {
+            return None;
+        }
+        // `typedef DWARF_ENUM(uint8_t, Name) { ... }`: a typedef declares a
+        // type alias, never a function definition.
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC") && self.word_at(toks, 0).as_deref() == Some("typedef") {
             return None;
         }
         if self.top_level_assign(toks).is_some_and(|equal| !toks[..equal].iter().any(|t| self.is_op(t, b"("))) {

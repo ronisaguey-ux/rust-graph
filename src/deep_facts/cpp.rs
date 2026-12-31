@@ -321,7 +321,13 @@ impl<'a> Walker<'a> {
                     cpp_end_name(path, parts);
                     for argument in self.children(child) {
                         match self.kind(argument) {
-                            "identifier" => path.push_str(&self.text_string(argument)),
+                            "identifier" | "nullptr" => path.push_str(&self.text_string(argument)),
+                            "type_specifier" | "declaration_specifiers"
+                                if self.c_has_kind(argument, "decltype_arguments")
+                                    || self.c_has_kind(argument, "template_arguments") =>
+                            {
+                                self.cpp_names(argument, path, parts);
+                            }
                             "type_specifier" | "declaration_specifiers" => path.push_str(self.text_string(argument).trim()),
                             kind if kind.ends_with("expression") => parts.push(self.form(argument)),
                             _ => self.cpp_names(argument, path, parts),
@@ -329,8 +335,14 @@ impl<'a> Walker<'a> {
                         cpp_end_name(path, parts);
                     }
                 }
-                // `decltype(make<T>(0))::value`
-                "decltype_arguments" => parts.extend(self.child_of_kind(child, "call_expression").map(|call| self.form(call))),
+                // `decltype(make<T>(0))::value`, `decltype(Box<T>::Val)::N`
+                "decltype_arguments" => {
+                    if let Some(call) = self.child_of_kind(child, "call_expression") {
+                        parts.push(self.form(call));
+                    } else {
+                        self.cpp_names(child, path, parts);
+                    }
+                }
                 _ => self.cpp_names(child, path, parts),
             }
         }
@@ -359,8 +371,11 @@ impl<'a> Walker<'a> {
                     }
                 }
                 "=" => {
-                    // A mark of the grammar has no text, and is no value.
-                    let value = parts[at + 1..].iter().find(|&&value| !self.text(value).is_empty());
+                    // A mark of the grammar has no text, and `::global` precedes
+                    // a global-qualified expression such as `::new (p) T(x)`.
+                    let value = parts[at + 1..]
+                        .iter()
+                        .find(|&&value| !self.text(value).is_empty() && self.kind(value) != "::global");
                     if let (Some(name), Some(&value)) = (declared.take(), value) {
                         self.cpp_initialiser(name, value);
                     }
@@ -377,7 +392,8 @@ impl<'a> Walker<'a> {
             }
             let list = match self.kind(part) {
                 "arguments" => Some(part),
-                _ => self.child_of_kind(part, "arguments"),
+                _ if parts.get(at + 1).is_none_or(|&next| self.kind(next) != "=") => self.child_of_kind(part, "arguments"),
+                _ => None,
             };
             if let (Some(class), Some(name), Some(list)) = (&class, declared, list) {
                 self.cpp_construction(name, class.clone(), list);
@@ -413,7 +429,11 @@ impl<'a> Walker<'a> {
         let line = self.line(declarator);
         if self.kind(value) == "initializer_list" {
             let elements = self.c_initializer_elements(value);
-            self.lexer_event(b'a', line, &[name], &format!("[\"m\",[{}]]", elements.join(",")), false);
+            let rhs = format!("[\"m\",[{}]]", elements.join(","));
+            if self.child_of_kind(declarator, "arguments").is_some() {
+                self.lexer_event(b'x', self.line(value), &[], &rhs, false);
+            }
+            self.lexer_event(b'a', line, &[name], &rhs, false);
             return;
         }
         // `auto twice = [](int n) { return 2 * n; };`
