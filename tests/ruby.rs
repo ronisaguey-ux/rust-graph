@@ -316,3 +316,58 @@ end
     ]);
     assert!(!json.contains(r#""bases""#), "self was recorded as a base: {json}");
 }
+
+/// Class/module attribute macros (`cattr_*`, `mattr_*`, `thread_*`, `class_attribute`)
+/// declare their getters and setters without turning keyword options into methods,
+/// `public_method`/`instance_method` reference declared methods, and top-level
+/// `module_function` records a bare method name.
+#[test]
+fn class_and_module_attributes_and_reflection_methods() {
+    let body = r#"def top_helper; 1; end
+module_function :top_helper
+
+module Config
+  mattr_reader :version, default: "1.0"
+  mattr_writer :env
+  mattr_accessor :debug, default: false
+  thread_mattr_accessor :request_id
+end
+
+class Service
+  cattr_reader :host
+  cattr_writer :port
+  cattr_accessor :retries, default: 3
+  thread_cattr_reader :current_user
+  class_attribute :timeout, instance_writer: false
+
+  def ping
+    self.timeout = 5
+    public_method(:host)
+    Service.instance_method(:retries)
+  end
+end
+"#;
+    let json = record("attrs_reflect.rb", body);
+    holds(&json, &[
+        r#""id":"attrs_reflect.rb:Config.version""#,
+        r#""id":"attrs_reflect.rb:Config.env=""#,
+        r#""id":"attrs_reflect.rb:Config.debug""#,
+        r#""id":"attrs_reflect.rb:Config.debug=""#,
+        r#""id":"attrs_reflect.rb:Config.request_id""#,
+        r#""id":"attrs_reflect.rb:Config.request_id=""#,
+        r#""id":"attrs_reflect.rb:Service.host""#,
+        r#""id":"attrs_reflect.rb:Service.port=""#,
+        r#""id":"attrs_reflect.rb:Service.retries""#,
+        r#""id":"attrs_reflect.rb:Service.retries=""#,
+        r#""id":"attrs_reflect.rb:Service.current_user""#,
+        r#""id":"attrs_reflect.rb:Service.timeout""#,
+        r#""id":"attrs_reflect.rb:Service.timeout=""#,
+        r#""caller":"attrs_reflect.rb:Service.ping","callee":"attrs_reflect.rb:Service.timeout=""#,
+        r#""caller":"attrs_reflect.rb:Service.ping","callee":"attrs_reflect.rb:Service.host""#,
+        r#""caller":"attrs_reflect.rb:Service.ping","callee":"attrs_reflect.rb:Service.retries""#,
+        r#""caller":"attrs_reflect.rb:<module>","callee":"attrs_reflect.rb:top_helper""#,
+    ]);
+    assert!(!json.contains(r#""id":"attrs_reflect.rb:Config.default""#), "keyword option became a method: {json}");
+    assert!(!json.contains(r#""id":"attrs_reflect.rb:Service.instance_writer""#), "keyword option became a method: {json}");
+    assert!(!json.contains(r#"".top_helper""#), "top-level module_function got a leading dot: {json}");
+}

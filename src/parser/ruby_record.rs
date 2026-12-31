@@ -4,6 +4,7 @@
 //! `crystal_record.rs`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 use super::crystal_record::Writer;
 use super::crystal_tree::{definition, head, Expr, Node};
@@ -16,6 +17,8 @@ use crate::facts::{Call, Import, IMPORT_STAR, KIND_CLASS};
 pub(super) struct Script {
     /// Methods, whatever they belong to.
     methods: HashSet<String>,
+    /// Bare stems of declared setter methods (`size` for `size=`).
+    setters: HashSet<String>,
     types: HashSet<String>,
     /// `A.f` for the methods of a type.
     members: HashSet<String>,
@@ -49,9 +52,24 @@ fn literal(expr: &Expr) -> Option<&str> {
 fn written(callee: &str, args: &[Expr]) -> Vec<String> {
     let names = |skip: usize| args.iter().skip(skip).filter_map(literal).map(str::to_string);
     match callee {
-        "attr_reader" | "attr" | "delegate" => names(0).collect(),
-        "attr_writer" => names(0).map(|name| name + "=").collect(),
-        "attr_accessor" => names(0).flat_map(|name| [format!("{name}="), name]).collect(),
+        "attr_reader"
+        | "attr"
+        | "delegate"
+        | "cattr_reader"
+        | "mattr_reader"
+        | "thread_cattr_reader"
+        | "thread_mattr_reader" => names(0).collect(),
+        "attr_writer"
+        | "cattr_writer"
+        | "mattr_writer"
+        | "thread_cattr_writer"
+        | "thread_mattr_writer" => names(0).map(|name| name + "=").collect(),
+        "attr_accessor"
+        | "cattr_accessor"
+        | "mattr_accessor"
+        | "thread_cattr_accessor"
+        | "thread_mattr_accessor"
+        | "class_attribute" => names(0).flat_map(|name| [format!("{name}="), name]).collect(),
         // The first names what the others are handed to.
         "def_delegators" | "def_instance_delegators" => names(1).collect(),
         "def_delegator" | "def_instance_delegator" => names(1).last().into_iter().collect(),
@@ -87,6 +105,9 @@ impl Script {
 
     fn declares(&mut self, owner: &str, names: impl IntoIterator<Item = String>) {
         for name in names {
+            if let Some(stem) = name.strip_suffix('=') {
+                self.setters.insert(stem.to_string());
+            }
             if !owner.is_empty() {
                 self.members.insert(format!("{owner}.{name}"));
             }
@@ -174,14 +195,14 @@ impl<S: Sink> Writer<'_, S> {
         if !symbol.events.is_empty() {
             symbol.events.push(',');
         }
-        symbol.events.push_str(&format!("[\"x\",{line},[\"c\",{},0,[]]]", symbol.calls.len()));
+        let _ = write!(symbol.events, "[\"x\",{line},[\"c\",{},0,[]]]", symbol.calls.len());
         symbol.calls.push(Call { path, line });
     }
 
     /// In the body of a type a bare name is called on the type: `register(a)` is
     /// `Type.register(a)`.
     pub(super) fn on_self(&self, name: &str) -> Option<String> {
-        let script = self.script.as_ref().filter(|script| !script.members.is_empty())?;
+        let script = self.script.as_ref().filter(|script| !script.members.is_empty() && script.methods.contains(name))?;
         let owner = self.sink.owner();
         if owner.is_empty() {
             return None;
@@ -241,7 +262,7 @@ impl<S: Sink> Writer<'_, S> {
         let (Node::Name(name) | Node::Member(_, name, _)) = &callee.node else { return };
         let first = args.first().and_then(literal);
         match (name.as_str(), first) {
-            ("send" | "public_send" | "__send__" | "method", Some(first)) => return self.refer(first, line, atoms),
+            ("send" | "public_send" | "__send__" | "method" | "public_method" | "instance_method", Some(first)) => return self.refer(first, line, atoms),
             _ if !matches!(callee.node, Node::Name(_)) => return,
             _ => {}
         }
@@ -256,7 +277,7 @@ impl<S: Sink> Writer<'_, S> {
             }
             "module_function" => {
                 for name in args.iter().filter_map(literal) {
-                    self.refers(format!("{owner}.{name}"), line, atoms);
+                    self.refers(if owner.is_empty() { name.to_string() } else { format!("{owner}.{name}") }, line, atoms);
                 }
             }
             "include" | "extend" | "prepend" => {
@@ -278,8 +299,14 @@ impl<S: Sink> Writer<'_, S> {
 
     /// A type hands out the methods the file calls on it: `M.f`.
     pub(super) fn exposes(&mut self, owner: &str, name: &str, line: u32) {
+        if self.sink.owner() != owner {
+            return;
+        }
+        let Some(script) = self.script.as_ref().filter(|script| !script.called.is_empty()) else {
+            return;
+        };
         let path = format!("{owner}.{name}");
-        if self.sink.owner() == owner && self.script.as_ref().is_some_and(|script| script.called.contains(&path)) {
+        if script.called.contains(&path) {
             self.refers(path, line, &mut Vec::new());
         }
     }
@@ -322,10 +349,9 @@ impl<S: Sink> Writer<'_, S> {
         match &target.node {
             Node::Sequence(items) => items.iter().for_each(|item| self.sets(item)),
             Node::Member(base, name, line) => {
-                let setter = format!("{name}=");
-                if self.script.as_ref().is_some_and(|script| script.methods.contains(&setter)) {
+                if self.script.as_ref().is_some_and(|script| script.setters.contains(name.as_str())) {
                     let receiver = self.merge(base);
-                    let path = target.path().map_or_else(|| format!(".{setter}"), |path| format!("{path}="));
+                    let path = target.path().map_or_else(|| format!(".{name}="), |path| format!("{path}="));
                     let index = self.sink.call(path, *line);
                     self.effect(&format!("[\"c\",{index},{receiver},[]]"), *line);
                 }
