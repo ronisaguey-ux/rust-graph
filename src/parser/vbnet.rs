@@ -209,6 +209,7 @@ impl<'a> Reader<'a> {
         while !matches!(self.class(), None | Some(Class::Close(_))) {
             match self.class() {
                 Some(Class::Open(Bracket::Attribute)) => drop(self.items(Bracket::Attribute)),
+                Some(Class::Keyword) if bracket == Bracket::Params && self.is_word(b"as") => drop(self.declared_type()),
                 _ if self.starts() => items.push(self.expression(ANY)),
                 _ => self.at += 1,
             }
@@ -259,7 +260,10 @@ impl<'a> Reader<'a> {
                 let items = match self.class() {
                     Some(Class::Routine) => vec![self.routine()],
                     Some(Class::Type) => vec![self.class_type()],
-                    _ => self.listed(),
+                    _ => {
+                        let _ = self.declared_type();
+                        self.listed()
+                    }
                 };
                 Some(Expr::declared(&modifiers, items, line, self.line))
             }
@@ -305,6 +309,16 @@ impl<'a> Reader<'a> {
             raw
         };
         let found = match word {
+            b"as" => {
+                while self.class() == Some(Class::Open(Bracket::Attribute)) {
+                    self.items(Bracket::Attribute);
+                }
+                if self.starts() {
+                    self.expression(TYPE);
+                }
+                let items = self.listed();
+                Expr::declared(&[], items, line, self.line)
+            }
             b"if" => {
                 let test = self.given();
                 self.accept_word(b"then");
@@ -401,7 +415,7 @@ impl<'a> Reader<'a> {
                 let bases = self.expr(Node::List(bases), line);
                 self.expr(Node::Clause(Clause::Bases, Some(Box::new(bases))), line)
             }
-            word if word.starts_with(b"select") => {
+            _ if raw.get(..6).is_some_and(|head| head.eq_ignore_ascii_case(b"select")) => {
                 let of = self.given();
                 let items = self.block().unwrap_or_default();
                 Expr::choice(of, items, line, self.line)
@@ -439,7 +453,14 @@ impl<'a> Reader<'a> {
         let word = self.bump();
         let mut found = Routine { name: Some(name(word)), ..Routine::default() };
         if self.class() == Some(Class::Name) {
-            found.name = Some(name(self.bump()));
+            let mut n = name(self.bump());
+            while self.accept(Class::Dot) {
+                if self.class() == Some(Class::Name) {
+                    n.push('.');
+                    n.push_str(&name(self.bump()));
+                }
+            }
+            found.name = Some(n);
         }
         let mut value = None;
         loop {
@@ -477,12 +498,36 @@ impl<'a> Reader<'a> {
         let line = self.here();
         let word = self.bump();
         let mut named = String::new();
+        let mut after_dot = false;
         loop {
             match self.class() {
-                Some(Class::Name) => named = name(self.bump()),
-                Some(Class::Dot) => drop(self.bump()),
-                Some(Class::Open(Bracket::Types)) => drop(self.items(Bracket::Types)),
-                Some(Class::Keyword) if self.is_word(b"as") => drop(self.declared_type()),
+                Some(Class::Name) => {
+                    let part = name(self.bump());
+                    if named.is_empty() || after_dot {
+                        named = part;
+                    }
+                    after_dot = false;
+                }
+                Some(Class::Dot) => {
+                    self.bump();
+                    after_dot = true;
+                }
+                Some(Class::Open(Bracket::Types)) => {
+                    drop(self.items(Bracket::Types));
+                    after_dot = false;
+                }
+                Some(Class::Open(Bracket::Params)) => {
+                    drop(self.items(Bracket::Params));
+                    after_dot = false;
+                }
+                Some(Class::Keyword) if self.is_word(b"as") => {
+                    drop(self.declared_type());
+                    after_dot = false;
+                }
+                Some(Class::Assign | Class::Constant) => {
+                    self.bump();
+                    after_dot = false;
+                }
                 _ => break,
             }
         }
@@ -544,8 +589,8 @@ impl<'a> Reader<'a> {
                     self.items(Bracket::Types);
                     left
                 }
-                Class::Open(Bracket::Bounds) => {
-                    let bounds = self.items(Bracket::Bounds);
+                Class::Open(bracket @ (Bracket::Bounds | Bracket::Index)) => {
+                    let bounds = self.items(bracket);
                     self.expr(Node::Array(Box::new(left), bounds), line)
                 }
                 Class::Argument => {

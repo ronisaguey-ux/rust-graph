@@ -212,15 +212,24 @@ impl Walker<'_> {
                 };
                 return Some(Expr::declared(&modifiers, items, line, end));
             }
+            "typed_declaration" => return Some(Expr::declared(&[], values(), line, end)),
             "routine_definition" => return Some(self.vb_routine(id, line, end, depth)),
             "type_definition" => {
                 let first = self.node(id).first_child;
                 let word = if first != NONE { self.text(first) } else { b"" };
                 let mut named_id = NONE;
+                let mut after_dot = false;
                 let mut cur = first;
                 while cur != NONE {
-                    if self.kind(cur) == "identifier" {
-                        named_id = cur;
+                    match self.kind(cur) {
+                        "identifier" => {
+                            if named_id == NONE || after_dot {
+                                named_id = cur;
+                            }
+                            after_dot = false;
+                        }
+                        "." => after_dot = true,
+                        _ => after_dot = false,
                     }
                     cur = self.node(cur).next_sibling;
                 }
@@ -330,11 +339,23 @@ impl Walker<'_> {
     fn vb_routine(&self, id: u32, line: u32, end: u32, depth: u32) -> Expr {
         let first = self.node(id).first_child;
         let word = if first != NONE { self.text(first) } else { b"" };
-        let second = if first != NONE { self.node(first).next_sibling } else { NONE };
-        let named = (second != NONE && self.kind(second) == "identifier").then_some(second);
+        let mut cur = if first != NONE { self.node(first).next_sibling } else { NONE };
+        let mut full_name = String::new();
+        if cur != NONE && self.kind(cur) == "identifier" {
+            full_name = name(self.text(cur));
+            cur = self.node(cur).next_sibling;
+            while cur != NONE && self.kind(cur) == "." {
+                cur = self.node(cur).next_sibling;
+                if cur != NONE && self.kind(cur) == "identifier" {
+                    full_name.push('.');
+                    full_name.push_str(&name(self.text(cur)));
+                    cur = self.node(cur).next_sibling;
+                }
+            }
+        }
         let value = self.child_of_kind(id, "initial_value").and_then(|v| self.vb_value_of(v, depth));
         let routine = Routine {
-            name: Some(named.map_or_else(|| name(word), |named| name(self.text(named)))),
+            name: Some(if full_name.is_empty() { name(word) } else { full_name }),
             params: self.child_of_kind(id, "parameters").map(|p| self.vb_values_of(p, depth)).unwrap_or_default(),
             result: self.child_of_kind(id, "as_clause").map(|of| self.vb_given_of(of, depth)),
             body: self.vb_block_of(id, depth).map(|items| Expr::body(items, line, end)),
