@@ -121,9 +121,11 @@ impl Parser<'_> {
             toks.push(token);
         }
         let mut reader = Reader { src: self.src, toks: &toks, at: 0, group: false, blocks: 0, depth: 0, line: 1 };
+        let mut buf = String::new();
+        let mut writer = Writer::new(self, &mut buf);
         // One statement at a time, so a file is never held as a tree.
         while let Some(statement) = reader.statement() {
-            Writer(self).statement(&statement);
+            writer.statement(&statement);
         }
     }
 }
@@ -334,6 +336,9 @@ impl<'a> Reader<'_, 'a> {
     /// The list a bracket opens. `x[, 1]` has two arguments and `f()` none.
     fn arguments(&mut self, closers: usize) -> Vec<Arg> {
         self.bracket(closers, |reader| {
+            if matches!(reader.peek(), b")" | b"]" | b"") {
+                return Vec::new();
+            }
             let mut args = Vec::new();
             loop {
                 args.push(reader.argument());

@@ -299,3 +299,37 @@ requireNamespace(dynamic_pkg)
     ]);
     assert!(!rec.contains(r#""module":"dynamic_pkg""#), "{rec}");
 }
+
+#[test]
+fn s4_group_generics_and_old_classes_are_named() {
+    let body = "\
+setGroupGeneric(where = env, \"Math\", function(x) NULL)
+methods::setGroupGeneric(\"Ops\", def = function(e1, e2) standardGeneric(\"Ops\"))
+setOldClass(\"ts\", S4Class = \"ts\", where = env)
+methods::setOldClass(c(\"ordered\", \"factor\"))
+";
+    let rec = record("s4_extra.R", body);
+    holds(&rec, &[
+        r#""name":"Math","owner":"","file":"s4_extra.R","line":1,"end_line":1,"kind":"function","lang":"R","params":["x"]"#,
+        r#""name":"Ops","owner":"","file":"s4_extra.R","line":2,"end_line":2,"kind":"function","lang":"R","params":["e1","e2"]"#,
+        r#""name":"ts","owner":"","file":"s4_extra.R","line":3,"end_line":3,"kind":"class","lang":"R","params":[]"#,
+        r#""name":"ordered","owner":"","file":"s4_extra.R","line":4,"end_line":4,"kind":"class","lang":"R","params":[],"bases":["factor"]"#,
+    ]);
+    assert!(!rec.contains("<anonymous>@"), "unexpected anonymous symbol in:\n{rec}");
+}
+
+#[test]
+fn empty_and_sparse_argument_lists_match_across_readers() {
+    let body = "\
+f()
+x[, 1]
+x[1, ]
+x[,,]
+g(a = , b = y)
+";
+    let rec = record("sparse_args.R", body);
+    holds(&rec, &[
+        r#"["c",0,0,[]]"#,
+        r#"["c",1,0,[["k","a",0],["k","b",["n","y"]]]]"#,
+    ]);
+}
