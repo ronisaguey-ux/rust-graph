@@ -40,7 +40,7 @@ fn power(level: Level) -> u8 {
 
 struct Reader<'a> {
     src: &'a [u8],
-    toks: Vec<(Token, u32)>,
+    toks: Vec<(Token, u32, u32)>,
     at: usize,
     depth: u32,
     /// The last line read.
@@ -51,10 +51,11 @@ impl Parser<'_> {
     pub(super) fn run_swift(&mut self) {
         let (mut toks, mut line) = (Vec::with_capacity(self.src.len() / 6), 1);
         for token in cut(self.src) {
-            if !matches!(token.class, Class::Blank | Class::Comment) {
-                toks.push((token, line));
-            }
+            let start_line = line;
             line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            if !matches!(token.class, Class::Blank | Class::Comment) {
+                toks.push((token, start_line, line));
+            }
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
@@ -70,24 +71,26 @@ impl Parser<'_> {
 
 impl<'a> Reader<'a> {
     fn class(&self) -> Option<Class> {
-        self.toks.get(self.at).map(|(token, _)| token.class)
+        self.toks.get(self.at).map(|(token, _, _)| token.class)
     }
 
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |(token, _)| &self.src[token.start..token.end])
+        self.toks.get(self.at).map_or(b"", |(token, _, _)| &self.src[token.start..token.end])
     }
 
     fn here(&self) -> u32 {
-        self.toks.get(self.at).map_or(self.line, |(_, line)| *line)
+        self.toks.get(self.at).map_or(self.line, |(_, line, _)| *line)
     }
 
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some((token, _, end_line)) = self.toks.get(self.at) {
+            let text = &self.src[token.start..token.end];
+            self.line = *end_line;
             self.at += 1;
+            text
+        } else {
+            b""
         }
-        text
     }
 
     fn accept(&mut self, class: Class) -> bool {

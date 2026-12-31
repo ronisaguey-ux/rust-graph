@@ -103,8 +103,9 @@ impl Walker<'_> {
                     hidden |= hides(word);
                 }
                 "attribute" => {
-                    let inner = self.children(part);
-                    items.extend(self.s_find(&inner, "given_arguments").map(|_| self.s_nested(part, depth)));
+                    if self.child_of_kind(part, "given_arguments").is_some() {
+                        items.push(self.s_nested(part, depth));
+                    }
                 }
                 "case_label" | "default_label" => items.push(self.s_nested(part, depth)),
                 _ if self.s_is_value(part) => {
@@ -126,8 +127,11 @@ impl Walker<'_> {
 
     /// True for all but the words, the operators and the brackets of a shape.
     fn s_is_value(&self, id: u32) -> bool {
-        let names = matches!(self.kind(id), "identifier" | "constant" | "string" | "bad_string" | "declared_name" | "type");
-        names || matches!(self.kind(id), "implicit_member" | "key_path" | "selector") || !self.children(id).is_empty()
+        self.node(id).first_child != NONE
+            || matches!(
+                self.kind(id),
+                "identifier" | "constant" | "string" | "bad_string" | "declared_name" | "type" | "implicit_member" | "key_path" | "selector"
+            )
     }
 
     fn s_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -204,15 +208,24 @@ impl Walker<'_> {
     }
 
     fn s_operand(&self, id: u32, depth: u32) -> Expr {
-        let (line, end) = (self.line(id), self.end_line(id));
+        let kind_name = self.kind(id);
+        let line = self.line(id);
+        match kind_name {
+            "identifier" | "implicit_member" => return Expr::new(name(self.text(id)), line, self.end_line(id)),
+            "declared_name" => return Expr::declared(bare(self.text(id)), line),
+            "selector" => return selector(self.text(id), line),
+            "import_declaration" => return Expr::new(import(self.text(id)), line, self.end_line(id)),
+            "constant" | "string" | "bad_string" | "type" | "key_path" | "alias_declaration" => {
+                return Expr::new(Node::Constant, line, self.end_line(id));
+            }
+            _ => {}
+        }
+        let end = self.end_line(id);
         let parts = self.children(id);
         let items = || self.s_items(&parts, depth);
         let body = || self.s_body(&parts, depth);
         let first = parts.first().map_or(&b""[..], |first| self.text(*first));
-        let node = match self.kind(id) {
-            "identifier" | "implicit_member" => name(self.text(id)),
-            "declared_name" => return Expr::declared(bare(self.text(id)), line),
-            "selector" => return selector(self.text(id), line),
+        let node = match kind_name {
             "unary" => return items().pop().map_or_else(|| Expr::nothing(line, end), |inner| inner.marked(b"", line, end)),
             "argument" | "labelled_closure" => return argument(first, items().pop(), line),
             "closure" | "closure_with_parameters" => return self.s_closure(&parts, line, end, depth),
@@ -223,7 +236,6 @@ impl Walker<'_> {
             "tuple" => return Expr::list(items(), false, line, end),
             "collection_literal" => Node::Merge(items()),
             "attribute" => Node::Merge(self.s_inside(&parts, "given_arguments", depth).unwrap_or_default()),
-            "import_declaration" => import(self.text(id)),
             "class_declaration" | "struct_declaration" | "enum_declaration" | "protocol_declaration" | "extension_declaration"
             | "actor_declaration" => {
                 let name = self.s_find(&parts, "declared_name").map(|name| self.text(name));
