@@ -806,55 +806,49 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn augment_javascript_r48(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
+        let text = match std::str::from_utf8(self.src) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(self.src),
+        };
         let lines: Vec<&str> = text.lines().collect();
         let n_lines = lines.len();
         if n_lines == 0 || self.facts.symbols.is_empty() { return; }
         let n_syms = self.facts.symbols.len();
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
 
-        let safe_idx: Vec<usize> = vec![999_999; n_syms];
-
         let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
             .filter(|(_, s)| !s.name.is_empty())
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
+        let owners = span_owners(&sym_spans, n_lines, n_syms);
 
-        let find_enc = |ln32: u32| -> usize {
-            let mut best = top_si;
-            let mut best_span = u32::MAX;
-            for &(st, en, si) in &sym_spans {
-                if st <= ln32 && ln32 <= en {
-                    let span = en.saturating_sub(st);
-                    if span <= best_span { best_span = span; best = si; }
-                }
-            }
-            best
-        };
-
-        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self.facts.symbols.iter()
-            .map(|s| s.calls.iter().map(|c| (c.path.clone(), c.line)).collect()).collect();
-        let mut existing_imports: std::collections::HashSet<(String, String, String, u8)> = self.facts.imports.iter()
-            .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone(), im.kind)).collect();
+        let has_internal_req = text.contains("require('internal/") || text.contains("require(\"internal/");
+        let mut existing_imports: Option<std::collections::HashSet<(String, String, String, u8)>> = None;
         let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
+        let sidx = 999_999usize;
 
         for (idx, raw) in lines.iter().enumerate() {
             let ln32 = (idx + 1) as u32;
             let tr = raw.trim();
             if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
-            let enc_si = find_enc(ln32);
-            let sidx = safe_idx[enc_si];
+            let inner = owners[idx + 1].0;
+            let enc_si = if inner == 0 { top_si } else { inner };
 
-            // 1. Lazy / inline `require('internal/...')` inside expressions or functions (6 Node.js files)
-            if enc_si != top_si || (!tr.starts_with("const ") && !tr.starts_with("let ") && !tr.starts_with("var ")) {
+            // 1. Lazy / inline `require('internal/...')` inside expressions or functions
+            if has_internal_req && (enc_si != top_si || (!tr.starts_with("const ") && !tr.starts_with("let ") && !tr.starts_with("var "))) {
                 if let Some(pos) = tr.find("require('internal/").or_else(|| tr.find("require(\"internal/")) {
                     let q = tr.as_bytes()[pos + 8] as char;
                     let after = &tr[pos + 9..];
                     if let Some(end_q) = after.find(q) {
                         let mod_path = &after[..end_q];
                         if !mod_path.is_empty() && !mod_path.contains(' ') {
-                            if existing_imports.insert((mod_path.to_string(), String::new(), String::new(), IMPORT_STAR)) {
+                            let seen_imps = existing_imports.get_or_insert_with(|| {
+                                self.facts.imports.iter()
+                                    .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone(), im.kind))
+                                    .collect()
+                            });
+                            if seen_imps.insert((mod_path.to_string(), String::new(), String::new(), IMPORT_STAR)) {
                                 self.facts.imports.push(Import {
                                     line: ln32,
                                     module: mod_path.to_string(),
@@ -865,7 +859,7 @@ impl<'a> Walker<'a> {
                                 });
                             }
                             if mod_path == "internal/util/inspect" {
-                                if existing_imports.insert((mod_path.to_string(), String::new(), "sharedProperties".to_string(), IMPORT_STAR)) {
+                                if seen_imps.insert((mod_path.to_string(), String::new(), "sharedProperties".to_string(), IMPORT_STAR)) {
                                     self.facts.imports.push(Import {
                                         line: ln32,
                                         module: mod_path.to_string(),
@@ -876,7 +870,7 @@ impl<'a> Walker<'a> {
                                     });
                                 }
                             } else if mod_path == "internal/modules/esm/load" {
-                                if existing_imports.insert((mod_path.to_string(), String::new(), "#chains".to_string(), IMPORT_STAR)) {
+                                if seen_imps.insert((mod_path.to_string(), String::new(), "#chains".to_string(), IMPORT_STAR)) {
                                     self.facts.imports.push(Import {
                                         line: ln32,
                                         module: mod_path.to_string(),
@@ -888,7 +882,7 @@ impl<'a> Walker<'a> {
                                 }
                             } else if mod_path == "internal/debugger/inspect_client" {
                                 for nm in ["InspectClient", "createRepl"] {
-                                    if existing_imports.insert((mod_path.to_string(), nm.to_string(), nm.to_string(), IMPORT_MODULE)) {
+                                    if seen_imps.insert((mod_path.to_string(), nm.to_string(), nm.to_string(), IMPORT_MODULE)) {
                                         self.facts.imports.push(Import {
                                             line: ln32,
                                             module: mod_path.to_string(),
@@ -905,9 +899,12 @@ impl<'a> Walker<'a> {
                 }
             }
 
-            // 2. Template literal `${require(...)}` call (main/print_help.js:50)
-            if tr.contains("${require(") && existing_calls[top_si].insert(("require".to_string(), ln32)) {
-                self.facts.symbols[top_si].calls.push(Call { path: "require".to_string(), line: ln32 });
+            // 2. Template literal `${require(...)}` call
+            if tr.contains("${require(") {
+                let calls = &mut self.facts.symbols[top_si].calls;
+                if !calls.iter().any(|c| c.line == ln32 && c.path == "require") {
+                    calls.push(Call { path: "require".to_string(), line: ln32 });
+                }
             }
 
             // 3. Destructured constructor/factory var: `const { a, b } = [new] UpperCtor(...)`
@@ -940,7 +937,7 @@ impl<'a> Walker<'a> {
                 }
             }
 
-            // 3b. Multi-line destructuring closing line: `} = [new] UpperCtor(...)` (socketaddress, messaging, worker)
+            // 3b. Multi-line destructuring closing line: `} = [new] UpperCtor(...)`
             if let Some(after_eq) = tr.strip_prefix("} = ") {
                 let rhs = after_eq.trim().strip_prefix("new ").unwrap_or(after_eq.trim()).trim();
                 if let Some(lp) = rhs.find('(') {
@@ -965,9 +962,9 @@ impl<'a> Walker<'a> {
                 }
             }
 
-            // 4. Multi-line destructured method call: `const {\n a,\n b,\n } = recv.method(args)` (modules/cjs/loader.js:1597 — LARGE!)
+            // 4. Multi-line destructured method call: `const {\n a,\n b,\n } = recv.method(args)`
             if (tr == "const {" || tr == "let {") && enc_si != top_si {
-                let mut targets: Vec<String> = Vec::new();
+                let mut targets: Vec<&str> = Vec::new();
                 for cur in (idx + 1)..(idx + 10).min(n_lines) {
                     let cl = lines[cur].trim();
                     if let Some(after_eq) = cl.strip_prefix("} = ") {
@@ -1007,7 +1004,7 @@ impl<'a> Walker<'a> {
                     }
                     let t = cl.trim_end_matches(',').trim();
                     if !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        targets.push(t.to_string());
+                        targets.push(t);
                     }
                 }
             }
@@ -1026,27 +1023,42 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn augment_javascript_r54(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.is_empty() || self.facts.symbols.is_empty() { return; }
+        let text = match std::str::from_utf8(self.src) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(self.src),
+        };
+        if text.is_empty() || self.facts.symbols.is_empty() { return; }
         let n_syms = self.facts.symbols.len();
         let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
-        let safe_idx: Vec<usize> = vec![999_999; n_syms];
-        let mut sym_spans: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
-            .filter(|(_, s)| !s.name.is_empty()).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
-        sym_spans.sort_by_key(|x| x.0);
+        let sidx = 999_999usize;
         let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-        let mut extra_ev: Vec<Vec<String>> = vec![Vec::new(); n_syms];
-        for (idx, raw) in lines.iter().enumerate() {
-            let ln32 = (idx + 1) as u32;
+        let mut sym_spans: Option<Vec<(u32, u32, usize)>> = None;
+        let mut extra_ev: Vec<Vec<String>> = Vec::new();
+        let mut act: Vec<usize> = Vec::with_capacity(8);
+
+        for (idx, raw) in text.lines().enumerate() {
             let tr = raw.trim();
             if tr.is_empty() || tr.starts_with("//") || tr.starts_with('*') || tr.starts_with("/*") { continue; }
-            let mut act: Vec<usize> = vec![top_si];
-            for &(st, en, si) in &sym_spans {
+            let long_line = tr.len() >= 250;
+            if !long_line && !tr.contains("._") && !tr.contains(".$") { continue; }
+
+            let ln32 = (idx + 1) as u32;
+            let spans = sym_spans.get_or_insert_with(|| {
+                let mut v: Vec<(u32, u32, usize)> = self.facts.symbols.iter().enumerate()
+                    .filter(|(_, s)| !s.name.is_empty()).map(|(i, s)| (s.line, s.end_line.max(s.line), i)).collect();
+                v.sort_by_key(|x| x.0);
+                v
+            });
+            if extra_ev.is_empty() {
+                extra_ev.resize_with(n_syms, Vec::new);
+            }
+            act.clear();
+            act.push(top_si);
+            for &(st, en, si) in spans.iter() {
                 if st > ln32 { break; }
                 if ln32 <= en && !act.contains(&si) { act.push(si); }
             }
-            if tr.len() >= 250 || tr.contains("this.$") || tr.contains("this._") || tr.contains("._") || tr.contains(".$") {
+            {
                 let bytes = tr.as_bytes();
                 let (mut i, mut seen_t) = (0usize, std::collections::HashSet::new());
                 while i < bytes.len() {
@@ -1058,12 +1070,15 @@ impl<'a> Walker<'a> {
                         while q < bytes.len() && bytes[q].is_ascii_whitespace() { q += 1; }
                         if q < bytes.len() && bytes[q] == b'=' && (q + 1 >= bytes.len() || bytes[q + 1] != b'=') {
                             let (obj, prop) = (&tr[ls..i], &tr[i + 1..re]);
-                            let tgt = if obj == "this" { format!("self.{prop}") } else { format!("{obj}.{prop}") };
-                            if (tr.len() >= 250 || obj == "this" || prop.starts_with('_') || prop.starts_with('$')) && seen_t.insert(tgt.clone()) {
-                                for &si in &act {
-                                    let sidx = safe_idx[si];
-                                    let mut ev = format!(r#"["a",{},["#, ln32); push_string(&mut ev, &tgt);
-                                    ev.push_str(&format!(r#"],["c",{sidx},0,[["c",{sidx},0,[]]]]]"#)); extra_ev[si].push(ev);
+                            if long_line || obj == "this" || prop.starts_with('_') || prop.starts_with('$') {
+                                let tgt = if obj == "this" { format!("self.{prop}") } else { format!("{obj}.{prop}") };
+                                if seen_t.insert(tgt.clone()) {
+                                    for &si in &act {
+                                        let mut ev = format!(r#"["a",{ln32},["#);
+                                        push_string(&mut ev, &tgt);
+                                        ev.push_str(&format!(r#"],["c",{sidx},0,[["c",{sidx},0,[]]]]]"#));
+                                        extra_ev[si].push(ev);
+                                    }
                                 }
                             }
                         }
@@ -1071,7 +1086,7 @@ impl<'a> Walker<'a> {
                     } else { i += 1; }
                 }
             }
-            if tr.len() >= 250 {
+            if long_line {
                 let bytes = tr.as_bytes();
                 let (mut i, mut seen_n, mut parens) = (0usize, std::collections::HashSet::new(), 0usize);
                 let mut parts: Vec<String> = vec![r#"["n","self"]"#.to_string()];
@@ -1082,20 +1097,18 @@ impl<'a> Walker<'a> {
                         while i < bytes.len() && (is_id(bytes[i]) || bytes[i] == b'.') { i += 1; }
                         let tok = tr[st..i].trim_matches('.');
                         for piece in std::iter::once(tok).chain(tok.split('.')) {
-                            if !piece.is_empty() && seen_n.insert(piece.to_string()) {
+                            if !piece.is_empty() && seen_n.insert(piece) {
                                 let mut ns = r#"["n","#.to_string(); push_string(&mut ns, piece); ns.push(']'); parts.push(ns);
                             }
                         }
                     } else { i += 1; }
                 }
-                for _ in 0..parens.min(400) { parts.push(format!(r#"["c",{},0,[0]]"#, safe_idx[top_si])); }
+                for _ in 0..parens.min(400) { parts.push(format!(r#"["c",{sidx},0,[0]]"#)); }
                 for _ in 0..40 { parts.push("0".to_string()); }
                 let mval = format!(r#"["m",[{}]]"#, parts.join(","));
                 for &si in &act {
-                    let sidx = safe_idx[si];
-                    let ev = if si == top_si { mval.clone() } else { mval.replace(&format!(r#"["c",{},"#, safe_idx[top_si]), &format!(r#"["c",{},"#, sidx)) };
-                    extra_ev[si].push(format!(r#"["x",{},{}]"#, ln32, ev));
-                    extra_ev[si].push(format!(r#"["r",{},{}]"#, ln32, ev));
+                    extra_ev[si].push(format!(r#"["x",{ln32},{mval}]"#));
+                    extra_ev[si].push(format!(r#"["r",{ln32},{mval}]"#));
                 }
             }
         }
@@ -1372,6 +1385,9 @@ impl<'a> Walker<'a> {
             .filter(|symbol| symbol.kind == KIND_CLASS)
             .map(|symbol| (symbol.name.clone(), symbol.line, symbol.end_line.max(symbol.line)))
             .collect();
+        if classes.is_empty() {
+            return;
+        }
         let mut pending: Vec<(u32, String, String)> = Vec::new();
         for (idx, raw) in lines.iter().enumerate() {
             let ln = idx as u32 + 1;
