@@ -300,7 +300,7 @@ rust_graph_deep::grammar! { CSHARP {
     type_alternative: [modifiers] ["class" | "struct" | "interface" | "enum" | "record"] _name [type_parameters] [base_list],
     member_alternative:
         &([attributes] [modifiers] _type _name ("=" | "," | ";" | dimensions)) field_declaration member_alternative
-        | [modifiers] _member_head formal_parameters,
+        | [attributes] [modifiers] _member_head formal_parameters,
     property_alternative: [modifiers] _type _member_name,
     _member_head: &(_type _name) _type _name | _name,
     namespace_tail: ";" _top* | namespace_block,
@@ -463,14 +463,15 @@ rust_graph_deep::grammar! { CSHARP {
         // alternative for it the whole line was one ERROR (newtonsoft
         // CustomerDataSet.cs, Helpers.cs: a call atom the CST never wrote).
         // A member declaration is tried first, so nothing valid moves.
+        | branch_tail
         | &(_expression ";") expression_statement
         | ";",
 
-    method_declaration: [attributes] [modifiers] _type _member_name [type_parameters] formal_parameters (BRANCH member_alternative)* [type_parameter_constraints] (block | "=>" _ref_expression ";" | ";"),
-    expression_bodied_member: [attributes] [modifiers] _type _member_name "=>" _ref_expression ";",
-    constructor_declaration: [attributes] [modifiers] _name formal_parameters (BRANCH member_alternative)* [constructor_initializer] (block | "=>" _expression ";" | ";"),
+    method_declaration: [attributes] [modifiers] _type _member_name [type_parameters] formal_parameters (BRANCH member_alternative)* [type_parameter_constraints] (block | "=>" _ref_expression ";" (BRANCH "=>" _ref_expression ";")* | ";"),
+    expression_bodied_member: [attributes] [modifiers] _type _member_name "=>" _ref_expression ";" (BRANCH "=>" _ref_expression ";")*,
+    constructor_declaration: [attributes] [modifiers] _name formal_parameters (BRANCH member_alternative)* [constructor_initializer (BRANCH constructor_initializer)*] (block | "=>" _expression ";" (BRANCH "=>" _expression ";")* | ";"),
     constructor_initializer: ":" ("base" | "this") arguments,
-    destructor_declaration: [attributes] [modifiers] "~" _name empty_arguments (block | "=>" _expression ";" | ";"),
+    destructor_declaration: [attributes] [modifiers] "~" _name empty_arguments (block | "=>" _expression ";" (BRANCH "=>" _expression ";")* | ";"),
     property_declaration: [attributes] [modifiers] _type _member_name (BRANCH property_alternative)* property_body [property_tail],
     property_tail: "=" (_declared_value | array_initializer) ";" | ";",
     property_body: "{" accessor_declaration* "}",
@@ -508,6 +509,7 @@ rust_graph_deep::grammar! { CSHARP {
     conversion_operator_declaration: [attributes] [modifiers] ["implicit" | "explicit"] [_explicit_interface] "operator" ["checked"] _type formal_parameters (block | "=>" _expression ";" | ";"),
     _operator_token: PLUS | MINUS | STAR | SLASH | PERCENT | AMP | PIPE | CARET | BANG | TILDE | EQ | NE | LT | GT | LE | GE | INCREMENT | DECREMENT | "true" | "false"
         | "<<" | GT_JOINED [GT_JOINED] (">" | ">=") | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=",
+    branch_tail: BRANCH (":" _else_value ";" | "=>" _ref_expression ";" | "=" (_declared_value | array_initializer) ";"),
     field_declaration: [attributes] [modifiers] _type _variable_declarator ("," _variable_declarator)* ";",
     // `bool[] values = { true, false };`: a declaration may initialise from a bare
     // array initialiser, which is not an expression, so the declarator held no
@@ -625,6 +627,7 @@ rust_graph_deep::grammar! { CSHARP {
         | _plain_statement,
     _plain_statement:
         block
+        | branch_tail
         | BRANCH _statement
         | ";"
         | if_statement
@@ -693,7 +696,7 @@ rust_graph_deep::grammar! { CSHARP {
         | pattern_object [_designator_name]
         | relational_pattern
         | _expression@shift,
-    _pattern_cast_operand: &(cast_type) cast_type | _literal | IDENT | "-" | "~" | "unchecked" | _predefined_type,
+    _pattern_cast_operand: &(cast_type) cast_type | parenthesized_expression | _literal | IDENT | "-" | "~" | "unchecked" | _predefined_type,
     // `case A | B:`: a label may be a constant expression no pattern can hold.
     _case_pattern: &(_literal ("|" | "&" | "^")) _expression@bor | _pattern_chain,
     relational_pattern: ("<" | "<=" | ">" | ">=") _expression@shift,
@@ -725,7 +728,7 @@ rust_graph_deep::grammar! { CSHARP {
         | "remove" | "value" | "required" | "global" | "dynamic" | "scoped"
         | "yield" | "alias" | "file" | KW_VAR | KW_UNMANAGED | KW_NOTNULL,
     try_statement: "try" block catch_clause* [finally_clause],
-    catch_clause: "catch" [catch_declaration] ["when" parenthesized_expression] block,
+    catch_clause: "catch" [catch_declaration] ["when" parenthesized_expression] (BRANCH "catch" [catch_declaration] ["when" parenthesized_expression])* block,
     // `catch (ArgumentException) { }` and `catch (FormatException) when (p)`: the
     // type alone catches every instance of it, and the required name turned the
     // whole try block into an ERROR on the clause.
@@ -1039,6 +1042,25 @@ pub fn lex(c: &mut Cursor) -> Kind {
             WHITESPACE
         }
         0xef if c.starts_with(b"\xef\xbb\xbf") => {
+            c.bump_n(3);
+            WHITESPACE
+        }
+        // Unicode Space_Separator (Zs) characters are valid C# whitespace (ECMA-334 §6.3.4).
+        0xc2 if c.peek_at(1) == 0xa0 => {
+            c.bump_n(2);
+            WHITESPACE
+        }
+        0xe1 if c.starts_with(b"\xe1\x9a\x80") => {
+            c.bump_n(3);
+            WHITESPACE
+        }
+        0xe2 if (c.peek_at(1) == 0x80 && matches!(c.peek_at(2), 0x80..=0x8a | 0xaf))
+            || (c.peek_at(1) == 0x81 && c.peek_at(2) == 0x9f) =>
+        {
+            c.bump_n(3);
+            WHITESPACE
+        }
+        0xe3 if c.starts_with(b"\xe3\x80\x80") => {
             c.bump_n(3);
             WHITESPACE
         }
@@ -1457,7 +1479,7 @@ fn splits_fragment(c: &Cursor, line: &[u8]) -> bool {
             || matches!(
                 previous,
                 IDENT | INTEGER | FLOAT | CHAR | STRING | VERBATIM_STRING | INTERPOLATED_STRING | RAW_STRING | RPAREN | GT | GT_END
-                    | KW_THIS | KW_NULL | KW_TRUE | KW_FALSE | KW_VALUE | COLON | ASSIGN
+                    | KW_THIS | KW_NULL | KW_TRUE | KW_FALSE | KW_VALUE | COLON | ASSIGN | SEMI
             ))
     {
         return false;
@@ -1466,7 +1488,15 @@ fn splits_fragment(c: &Cursor, line: &[u8]) -> bool {
     let Some(next) = next.filter(|line| !line.is_empty()).find(|line| !line.starts_with(b"#") && !line.starts_with(b"//")) else {
         return false;
     };
+    if previous == SEMI {
+        return next.starts_with(b"=>")
+            || (next.starts_with(b":") && !next.starts_with(b"::"))
+            || (next.starts_with(b"=") && !next.starts_with(b"=="));
+    }
     if !is_word_start(next[0]) {
+        if previous == RPAREN && (next[0] == b'[' || (next[0] == b':' && !next.starts_with(b"::"))) {
+            return true;
+        }
         return !matches!(previous, ASSIGN) && (next[0].is_ascii_digit() || matches!(next[0], b'"' | b'$' | b'@'));
     }
     let end = next.iter().position(|&byte| !is_word_byte(byte)).unwrap_or(next.len());
@@ -1475,6 +1505,7 @@ fn splits_fragment(c: &Cursor, line: &[u8]) -> bool {
         IDENT => !op_split && query_word(&next[..end]).is_none(),
         KW_RETURN => previous == ASSIGN,
         KW_NAMESPACE => previous == IDENT,
+        KW_CATCH => previous == RPAREN,
         KW_PUBLIC | KW_PRIVATE | KW_PROTECTED | KW_INTERNAL => matches!(previous, IDENT | GT | RPAREN),
         KW_VALUE | KW_NEW | KW_NULL | KW_TRUE | KW_FALSE | KW_THIS | KW_BASE | KW_TYPEOF | KW_NAMEOF | KW_AWAIT => !typed && !op_split,
         kind => typed && !op_split && predefined_type(kind),
@@ -1652,16 +1683,28 @@ fn extension_block_start(c: &Cursor) -> bool {
 /// and then `in`.
 fn query_starts(rest: &[u8]) -> bool {
     let mut words = 0;
+    let mut paren_depth = 0u32;
     let mut at = 0;
     while let Some(&byte) = rest.get(at) {
         if is_word_start(byte) || byte == b'@' {
             let end = rest[at + 1..].iter().position(|&next| !is_word_byte(next)).map_or(rest.len(), |len| at + 1 + len);
-            if &rest[at..end] == b"in" {
+            if paren_depth == 0 && &rest[at..end] == b"in" {
                 return words > 0;
             }
             words += 1;
             at = end;
-        } else if byte.is_ascii_whitespace() || (words > 0 && matches!(byte, b'.' | b',' | b'<' | b'>' | b'?' | b'[' | b']' | b':')) {
+        } else if byte == b'(' {
+            paren_depth += 1;
+            at += 1;
+        } else if byte == b')' {
+            if paren_depth == 0 {
+                return false;
+            }
+            paren_depth -= 1;
+            at += 1;
+        } else if byte.is_ascii_whitespace()
+            || ((words > 0 || paren_depth > 0) && matches!(byte, b'.' | b',' | b'<' | b'>' | b'?' | b'[' | b']' | b':'))
+        {
             at += 1;
         } else {
             return false;
@@ -2417,6 +2460,26 @@ mod tests {
             "class C {\n    void M(bool ok) {\n        if (ok) {\n#if DEBUG\n            Work();\n        }\n        else {\n            Fail();\n        }\n#else\n            goto Done;\n        }\n#endif\n        if (ok) {\n            After();\n        }\n    Done:;\n    }\n    void Work() {} void Fail() {} void After() {}\n}",
             // `#if false` skipped by never_compiled must keep `#else`'s closing `}`
             "class C {\n    void M(bool ok) {\n        if (ok) {\n#if false\n            Work();\n        }\n#else\n            After();\n        }\n#endif\n    }\n    void Work() {} void After() {}\n}",
+        ] {
+            assert!(fixtures::clean(&CSHARP, source), "{source}");
+        }
+    }
+
+    #[test]
+    fn csharp_unicode_zs_whitespace_and_pattern_query_constructs_parse() {
+        for source in [
+            // ECMA-334 §6.3.4 Unicode Zs whitespace (NBSP U+00A0, thin space U+2009, ideographic U+3000)
+            "class C {\u{00A0}int\u{2009}x\u{3000}=\u{00A0}1; }",
+            // LINQ from with parenthesized tuple range type
+            "class C { object M() => from (int min, int max) pair in Load() select pair.min; object Load() => null; }",
+            // Parenthesized expression cast inside switch pattern
+            "class C { bool M(short s) => s switch { (short)(Kind.A + 1) => true, _ => false }; }",
+            // Preprocessor-split arrow body on method and property
+            "class C {\n    int M()\n#if A\n        => One();\n#else\n        => Two();\n#endif\n    int P\n#if A\n        => 1;\n#else\n        => 2;\n#endif\n    int One() => 1; int Two() => 2;\n}",
+            // Preprocessor-split constructor initializer and catch clause
+            "class C {\n    C(int a)\n#if A\n        : this(a, 1)\n#else\n        : this(a, 2)\n#endif\n    {}\n    C(int a, int b) {}\n    void M() { try {}\n#if A\n    catch (System.Exception ex)\n#else\n    catch (System.Exception)\n#endif\n    {} }\n}",
+            // Preprocessor-split member alternative with attributes, plus branch_tail (=, :, =>)
+            "class C {\n#if A\n    [Attr]\n    void M()\n#else\n    [Attr]\n    public void M()\n#endif\n    {\n        bool x =\n#if A\n            false;\n#else\n            true;\n#endif\n        throw ok ? new System.Exception()\n#if A\n            : new System.Exception(\"a\");\n#else\n            : new System.Exception(\"b\");\n#endif\n    }\n    bool ok;\n}",
         ] {
             assert!(fixtures::clean(&CSHARP, source), "{source}");
         }
