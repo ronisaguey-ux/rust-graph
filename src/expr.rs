@@ -4039,10 +4039,38 @@ impl Emit<'_> {
     /// `select (a, b)` are the words of a query, `x is Shape.Point(1, var y)`
     /// takes a value apart and `operator Name[](Path p)` declares.
     fn cs_uncalled_name(&self) -> Option<usize> {
-        if self.pos < 2 {
+        if self.pos < 1 {
             return None;
         }
         let text = |token: &Token| &self.src[token.start as usize..token.end as usize];
+        if text(&self.toks[self.pos - 1]) == b"from" && self.op_byte(0) == b'(' {
+            let mut depth = 0u32;
+            let mut at = self.pos;
+            while at < self.toks.len() {
+                match self.op_byte_at(at) {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            at += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            if at + 1 < self.toks.len()
+                && self.toks[at].kind == Kind::Ident
+                && self.toks[at + 1].kind == Kind::Ident
+                && text(&self.toks[at + 1]) == b"in"
+            {
+                return Some(self.pos);
+            }
+        }
+        if self.pos < 2 {
+            return None;
+        }
         let previous = &self.toks[self.pos - 2];
         let query = matches!(
             text(&self.toks[self.pos - 1]),

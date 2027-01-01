@@ -108,6 +108,20 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            "branch_tail" => {
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    let next = self.node(child).next_sibling;
+                    if self.csharp_carries_value(child) {
+                        let line = self.line(child);
+                        let form = self.form(child);
+                        if form != "0" {
+                            self.lexer_event(b'x', line, &[], &form, false);
+                        }
+                    }
+                    child = next;
+                }
+            }
             "expression_bodied_member" => {
                 self.csharp_arrow_body(id);
             }
@@ -276,17 +290,30 @@ impl<'a> Walker<'a> {
     /// `int Total(int seed) => Sum(seed);`: the body behind the arrow is the
     /// statement of the member's line, and its header is none.
     pub(super) fn csharp_arrow_body(&mut self, id: u32) -> bool {
-        let children = self.children(id);
-        let Some(at) = children.iter().position(|&child| self.kind(child) == "=>") else { return false };
-        let Some(value) = children[at + 1..].iter().copied().find(|&child| self.csharp_carries_value(child)) else { return true };
-        let line = self.line(id);
-        if !self.csharp_binding(value, line) {
-            let form = self.form(value);
-            if form != "0" {
-                self.lexer_event(b'x', line, &[], &form, false);
+        let mut found = false;
+        let mut child = self.node(id).first_child;
+        let mut waiting_value = false;
+        let mut first_arm = true;
+        while child != NONE {
+            let next = self.node(child).next_sibling;
+            let kind = self.kind(child);
+            if kind == "=>" {
+                found = true;
+                waiting_value = true;
+            } else if waiting_value && self.csharp_carries_value(child) {
+                waiting_value = false;
+                let line = if first_arm { self.line(id) } else { self.line(child) };
+                first_arm = false;
+                if !self.csharp_binding(child, line) {
+                    let form = self.form(child);
+                    if form != "0" {
+                        self.lexer_event(b'x', line, &[], &form, false);
+                    }
+                }
             }
+            child = next;
         }
-        true
+        found
     }
 
     /// `private int a = 1, b = Load(x);`: one assignment to the first name, whose
@@ -710,13 +737,18 @@ impl<'a> Walker<'a> {
         let mut list = None;
         let mut beside = Vec::new();
         let mut initialiser = Vec::new();
-        for child in self.csharp_operands(id) {
-            match self.kind(child) {
-                "arguments" | "nameof_arguments" => list = Some(child),
-                "type_arguments" => beside.push(self.form(child)),
-                "object_initializer" => initialiser.push(child),
-                _ => callee = Some(child),
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            let next = self.node(child).next_sibling;
+            if self.csharp_carries_value(child) {
+                match self.kind(child) {
+                    "arguments" | "nameof_arguments" => list = Some(child),
+                    "type_arguments" => beside.push(self.form(child)),
+                    "object_initializer" => initialiser.push(child),
+                    _ => callee = Some(child),
+                }
             }
+            child = next;
         }
         let path = callee.map_or_else(|| "nameof".to_string(), |callee| self.path_of(callee));
         if path.is_empty() {
@@ -752,24 +784,29 @@ impl<'a> Walker<'a> {
     }
 
     fn csharp_arguments(&mut self, list: u32) -> String {
-        let mut out = String::from("[");
-        let mut first = true;
+        let mut out = String::new();
         let mut child = self.node(list).first_child;
         while child != NONE {
             let next = self.node(child).next_sibling;
             if self.csharp_carries_value(child) {
-                if !first {
+                if out.is_empty() {
+                    out.reserve(32);
+                    out.push('[');
+                } else {
                     out.push(',');
                 }
-                first = false;
                 // `rows.Select(Load)` names the function it passes.
                 self.note_value_refs(child);
                 out.push_str(&self.form(child));
             }
             child = next;
         }
-        out.push(']');
-        out
+        if out.is_empty() {
+            "[]".to_string()
+        } else {
+            out.push(']');
+            out
+        }
     }
 
     /// `store.Size`, `rows[i].Next`, `Load(x).Next`: the path, and the values
@@ -1014,18 +1051,38 @@ impl<'a> Walker<'a> {
         if !raw.contains(&b'{') || !raw.contains(&b'$') {
             return "0".to_string();
         }
-        let text = raw.to_vec();
         let line = self.line(id);
         let mut parts = Vec::new();
-        for (hole, offset) in string_holes(&text) {
-            parts.extend(self.csharp_hole(hole, line + offset));
+        let mut has_complex = false;
+        for (hole, _offset) in string_holes(raw) {
+            if let Some(simple) = simple_hole_path(hole) {
+                parts.push(names_value(&[simple.to_string()]));
+            } else {
+                has_complex = true;
+                break;
+            }
+        }
+        if has_complex {
+            // Re-walk in source order when any hole needs full CST parsing.
+            parts.clear();
+            let text = self.text(id).to_vec();
+            for (hole, offset) in string_holes(&text) {
+                if let Some(simple) = simple_hole_path(hole) {
+                    parts.push(names_value(&[simple.to_string()]));
+                } else {
+                    parts.extend(self.csharp_hole(hole, line + offset));
+                }
+            }
         }
         merged(parts)
     }
 
     fn csharp_hole(&mut self, hole: &[u8], line: u32) -> Option<String> {
         let lang = crate::deep_integration::Lang::CSharp;
-        let source = [b"_ = ".as_slice(), hole, b";"].concat();
+        let mut source = Vec::with_capacity(hole.len() + 5);
+        source.extend_from_slice(b"_ = ");
+        source.extend_from_slice(hole);
+        source.push(b';');
         let tree = crate::deep_integration::parse_file(&source, lang)?;
         let mut walker = Walker::new(&source, &tree, lang);
         let mut assignment = tree.root;
@@ -1111,3 +1168,31 @@ fn merged(mut parts: Vec<String>) -> String {
     }
 }
 
+
+/// Fast path for interpolated string holes that are a plain ASCII identifier
+/// or dotted path (`{name}`, `{obj.Prop}`), avoiding a nested CST parse.
+fn simple_hole_path(hole: &[u8]) -> Option<&str> {
+    let trimmed = hole.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for segment in trimmed.split(|&b| b == b'.') {
+        if segment.is_empty() || !(segment[0].is_ascii_alphabetic() || segment[0] == b'_') {
+            return None;
+        }
+        if !segment[1..].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        // Defer keywords with special CST / word semantics to the full parser.
+        if matches!(
+            segment,
+            b"this" | b"true" | b"false" | b"null" | b"new" | b"typeof" | b"sizeof"
+                | b"nameof" | b"default" | b"await" | b"ref" | b"out" | b"in" | b"is"
+                | b"as" | b"from" | b"throw" | b"switch" | b"stackalloc" | b"checked"
+                | b"unchecked" | b"delegate" | b"async" | b"static" | b"base" | b"global"
+        ) {
+            return None;
+        }
+    }
+    std::str::from_utf8(trimmed).ok()
+}
