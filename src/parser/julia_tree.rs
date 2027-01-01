@@ -84,8 +84,19 @@ pub(crate) struct Path {
 impl Path {
     /// `dots`, then the names of `parts`.
     pub(crate) fn new(dots: &[u8], parts: &[Expr], alias: Option<String>) -> Path {
-        let names: Vec<String> = parts.iter().filter_map(Expr::imported).collect();
-        Path { module: String::from_utf8_lossy(dots).into_owned() + &names.join("."), alias, from: false }
+        let mut module = String::with_capacity(dots.len() + parts.len() * 8);
+        module.push_str(&String::from_utf8_lossy(dots));
+        let mut first = true;
+        for part in parts {
+            if let Some(name) = part.imported() {
+                if !first {
+                    module.push('.');
+                }
+                first = false;
+                module.push_str(&name);
+            }
+        }
+        Path { module, alias, from: false }
     }
 }
 
@@ -236,6 +247,15 @@ impl Expr {
         }
     }
 
+    /// Borrowed name when `self` is a plain identifier or operator.
+    #[inline]
+    pub(crate) fn name_str(&self) -> Option<&str> {
+        match &self.bare().node {
+            Node::Name(name) | Node::Operator(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     /// The name a definition is given: `f`, `==`, or `$f` where code writes it.
     pub(crate) fn name(&self) -> Option<String> {
         match &self.bare().node {
@@ -253,13 +273,52 @@ impl Expr {
         }
     }
 
-    /// `a`, `a.b`: the dotted path the other languages write.
-    pub(crate) fn path(&self) -> Option<String> {
+    /// True when `self` is a dotted identifier path (`a` or `a.b.c`).
+    #[inline]
+    pub(crate) fn has_path(&self) -> bool {
         match &self.bare().node {
-            Node::Name(name) => Some(name.clone()),
-            Node::Member(base, field, _) => Some(format!("{}.{field}", base.path()?)),
+            Node::Name(_) => true,
+            Node::Member(base, _, _) => base.has_path(),
+            _ => false,
+        }
+    }
+
+    /// True when `self` is `include` or `<path>.include`, without allocating.
+    #[inline]
+    pub(crate) fn is_include_path(&self) -> bool {
+        match &self.bare().node {
+            Node::Name(name) => name == "include",
+            Node::Member(base, field, _) => field == "include" && base.has_path(),
+            _ => false,
+        }
+    }
+
+    fn path_len(&self) -> Option<usize> {
+        match &self.bare().node {
+            Node::Name(name) => Some(name.len()),
+            Node::Member(base, field, _) => Some(base.path_len()? + 1 + field.len()),
             _ => None,
         }
+    }
+
+    fn push_path(&self, out: &mut String) {
+        match &self.bare().node {
+            Node::Name(name) => out.push_str(name),
+            Node::Member(base, field, _) => {
+                base.push_path(out);
+                out.push('.');
+                out.push_str(field);
+            }
+            _ => {}
+        }
+    }
+
+    /// `a`, `a.b`: the dotted path the other languages write.
+    pub(crate) fn path(&self) -> Option<String> {
+        let len = self.path_len()?;
+        let mut out = String::with_capacity(len);
+        self.push_path(&mut out);
+        Some(out)
     }
 }
 
@@ -268,6 +327,8 @@ pub(crate) struct Definition<'e> {
     /// The type or the module it is written with: the `Base` of `Base.show`.
     pub owner: Option<String>,
     pub name: String,
+    /// The callable receiver parameter of `(f::Type)(args...)`, when named.
+    pub receiver: Option<&'e Expr>,
     pub params: &'e [Expr],
 }
 
@@ -280,22 +341,25 @@ pub(crate) fn signature(expr: &Expr) -> &Expr {
 }
 
 /// What the call `callee(params)` names where it is defined.
-pub(crate) fn definition<'e>(callee: &Expr, params: &'e [Expr]) -> Option<Definition<'e>> {
+pub(crate) fn definition<'e>(callee: &'e Expr, params: &'e [Expr]) -> Option<Definition<'e>> {
     let callee = callee.bare();
-    let (owner, name) = match &callee.node {
+    let (owner, name, receiver) = match &callee.node {
         Node::Curly(base, _) | Node::Where(base) => return definition(base, params),
-        Node::Member(base, field, _) => (Some(base.path()?), field.clone()),
+        Node::Member(base, field, _) => (Some(base.path()?), field.clone(), None),
         // `(f::Filter)(x)`: what a value of that type does when it is called.
-        Node::Typed(_, of) => (None, format!("(::{})", head(of)?)),
-        _ => (None, callee.name()?),
+        Node::Typed(recv, of) => (None, format!("(::{})", head(of)?), recv.as_deref()),
+        _ => (None, callee.name()?, None),
     };
-    Some(Definition { owner, name, params })
+    Some(Definition { owner, name, receiver, params })
 }
 
 /// The name of a type without its parameters.
 pub(crate) fn head(of: &Expr) -> Option<String> {
     match &of.node {
         Node::Curly(base, _) | Node::Where(base) => head(base),
+        Node::Call(callee, args) if args.len() == 1 && callee.name_str() == Some("typeof") => {
+            Some(format!("typeof({})", head(&args[0])?))
+        }
         _ => of.path().or_else(|| of.name()),
     }
 }

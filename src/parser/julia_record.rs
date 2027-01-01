@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::julia_tree::{declared, definition, head, signature, Definition, Expr, Node, Path, Try};
-use super::r_record::{atom, quoted, Sink};
+use super::r_record::{atom, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR};
 use crate::json::push_string;
 
@@ -27,7 +27,7 @@ fn merged(mut atoms: Vec<String>) -> String {
                 }
             }
             if kept.len() == 1 {
-                return kept[0].to_string();
+                return atoms.swap_remove(0);
             }
             let mut out = String::with_capacity(total);
             out.push_str("[\"m\",[");
@@ -52,7 +52,7 @@ fn merged(mut atoms: Vec<String>) -> String {
                 }
             }
             if kept.len() == 1 {
-                return kept[0].to_string();
+                return atoms.swap_remove(0);
             }
             let mut out = String::with_capacity(total);
             out.push_str("[\"m\",[");
@@ -149,7 +149,7 @@ impl<S: Sink> Writer<'_, S> {
                 };
                 if let Some(name) = callee.name() {
                     let owner = self.0.owner();
-                    self.define(format!("@{name}"), owner, params, body, (expr.line, expr.end));
+                    self.define(format!("@{name}"), owner, None, params, body, (expr.line, expr.end));
                 }
             }
             Node::Type(of, body) => {
@@ -297,7 +297,9 @@ impl<S: Sink> Writer<'_, S> {
             }
             Node::Return(value) => {
                 let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
-                self.0.event(&format!("[\"r\",{},{value}]", expr.line));
+                let mut buf = String::with_capacity(14 + value.len());
+                let _ = write!(buf, "[\"r\",{},{value}]", expr.line);
+                self.0.event(&buf);
             }
             Node::Declare(inner) => self.value(inner, atoms),
             _ => self.statement(expr),
@@ -305,9 +307,18 @@ impl<S: Sink> Writer<'_, S> {
     }
 
     fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
-        let mut inner = Vec::new();
-        self.value(expr, &mut inner);
-        atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
+        let start = atoms.len();
+        self.value(expr, atoms);
+        let mut write = start;
+        for read in start..atoms.len() {
+            if atoms[read].starts_with("[\"c\"") {
+                if write != read {
+                    atoms.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        atoms.truncate(write);
     }
 
     /// `if`: the values of the arms go to `atoms`, or are events of their arm.
@@ -366,21 +377,21 @@ impl<S: Sink> Writer<'_, S> {
     fn function(&mut self, expr: &Expr, of: &Expr, body: &Expr) {
         let span = (expr.line, expr.end);
         let of = signature(of);
-        let defined = match &of.node {
+        let (defined, fallback_params) = match &of.node {
             // `function (x) ... end` has no name.
             Node::Tuple(_) => return self.lambda(None, of, body, span),
-            Node::Call(callee, params) => definition(callee, params),
-            _ => definition(of, &[]),
+            Node::Call(callee, params) => (definition(callee, params), &params[..]),
+            _ => (definition(of, &[]), &[][..]),
         };
         match defined {
             Some(defined) => self.definition(defined, body, span),
-            None => self.lambda(None, of, body, span),
+            None => self.define(format!("<anonymous>@{}", span.0), String::new(), None, fallback_params, body, span),
         }
     }
 
     fn definition(&mut self, defined: Definition, body: &Expr, span: (u32, u32)) {
         let owner = defined.owner.unwrap_or_else(|| self.0.owner());
-        self.define(defined.name, owner, defined.params, body, span);
+        self.define(defined.name, owner, defined.receiver, defined.params, body, span);
     }
 
     /// `x -> body`, `function (x) body end`, under the name it is given to.
@@ -389,11 +400,22 @@ impl<S: Sink> Writer<'_, S> {
             Some(name) => (name, self.0.owner()),
             None => (format!("<anonymous>@{}", span.0), String::new()),
         };
-        self.define(name, owner, std::slice::from_ref(params), body, span);
+        self.define(name, owner, None, std::slice::from_ref(params), body, span);
     }
 
-    fn define(&mut self, name: String, owner: String, params: &[Expr], body: &Expr, span: (u32, u32)) {
-        let mut names = Vec::new();
+    fn define(
+        &mut self,
+        name: String,
+        owner: String,
+        receiver: Option<&Expr>,
+        params: &[Expr],
+        body: &Expr,
+        span: (u32, u32),
+    ) {
+        let mut names = Vec::with_capacity(params.len() + usize::from(receiver.is_some()));
+        if let Some(recv) = receiver {
+            declared(recv, &mut names);
+        }
         params.iter().for_each(|param| declared(param, &mut names));
         self.0.open_in(name, owner, names, span.0);
         params.iter().for_each(|param| self.default(param));
@@ -419,7 +441,7 @@ impl<S: Sink> Writer<'_, S> {
 
     fn called(&mut self, callee: &Expr, input: Option<String>, args: &[Expr], atoms: &mut Vec<String>) {
         let callee = callee.bare();
-        if callee.path().as_deref().is_some_and(|path| path == "include" || path.ends_with(".include")) {
+        if callee.is_include_path() {
             let file = match args {
                 [Expr { node: Node::Text(file), .. }] | [_, Expr { node: Node::Text(file), .. }] => Some(file),
                 _ => None,
@@ -432,8 +454,14 @@ impl<S: Sink> Writer<'_, S> {
         }
         let (path, receiver, line) = match &callee.node {
             Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
-            Node::Member(base, field, line) => match callee.path() {
-                Some(path) => (path, base.path().map_or("0".to_string(), |base| atom(&base)), *line),
+            Node::Member(base, field, line) => match base.path() {
+                Some(base_path) => {
+                    let mut full = String::with_capacity(base_path.len() + 1 + field.len());
+                    full.push_str(&base_path);
+                    full.push('.');
+                    full.push_str(field);
+                    (full, atom(&base_path), *line)
+                }
                 None => (format!(".{field}"), self.merge(base), *line),
             },
             Node::Curly(base, of) => {
@@ -453,12 +481,34 @@ impl<S: Sink> Writer<'_, S> {
     }
 
     fn arguments(&mut self, args: &[Expr], input: Option<String>) -> Vec<String> {
-        let mut out: Vec<String> = input.into_iter().collect();
+        let mut out = Vec::with_capacity(args.len() + usize::from(input.is_some()));
+        if let Some(input) = input {
+            out.push(input);
+        }
         for arg in args {
             out.push(match &arg.node {
-                Node::Assign(name, value, false) if name.name().is_some() => {
-                    let value = self.merge(value);
-                    format!("[\"k\",{},{value}]", quoted(&name.name().unwrap_or_default()))
+                Node::Assign(name, value, false) => {
+                    if let Some(key) = name.name_str() {
+                        let value = self.merge(value);
+                        let mut buf = String::with_capacity(10 + key.len() + value.len());
+                        buf.push_str("[\"k\",");
+                        push_string(&mut buf, key);
+                        buf.push(',');
+                        buf.push_str(&value);
+                        buf.push(']');
+                        buf
+                    } else if let Some(key) = name.name() {
+                        let value = self.merge(value);
+                        let mut buf = String::with_capacity(10 + key.len() + value.len());
+                        buf.push_str("[\"k\",");
+                        push_string(&mut buf, &key);
+                        buf.push(',');
+                        buf.push_str(&value);
+                        buf.push(']');
+                        buf
+                    } else {
+                        self.merge(arg)
+                    }
                 }
                 _ => self.merge(arg),
             });
@@ -492,7 +542,7 @@ impl<S: Sink> Writer<'_, S> {
         if let (Node::Call(callee, params), false) = (&signature(target).node, reads) {
             return match definition(callee, params) {
                 Some(defined) => self.definition(defined, value, span),
-                None => self.lambda(None, &signature(target), value, span),
+                None => self.define(format!("<anonymous>@{}", span.0), String::new(), None, params, value, span),
             };
         }
         if let (Node::Name(name), Node::Lambda(params, body), false) = (&target.node, &value.node, reads) {
@@ -508,18 +558,22 @@ impl<S: Sink> Writer<'_, S> {
     /// The names an assignment stores into, and the calls made to get there. It
     /// is weak when what the name held before is still in it.
     fn targets(&mut self, target: &Expr, names: &mut Vec<String>, calls: &mut Vec<String>, weak: &mut bool) {
-        match (&target.node, target.path()) {
-            (Node::Tuple(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
-            (_, Some(path)) => names.push(path),
-            (Node::Typed(Some(inner), _) | Node::Interpolated(inner) | Node::Curly(inner, _), _) => {
+        match &target.node {
+            Node::Tuple(items) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
+            Node::Name(name) => names.push(name.clone()),
+            Node::Member(base, ..) => {
+                if let Some(path) = target.path() {
+                    names.push(path);
+                } else {
+                    *weak = true;
+                    self.targets(base, names, calls, weak);
+                }
+            }
+            Node::Typed(Some(inner), _) | Node::Interpolated(inner) | Node::Curly(inner, _) => {
                 self.targets(inner, names, calls, weak);
             }
-            (Node::Index(base, inner), _) => {
+            Node::Index(base, inner) => {
                 inner.iter().for_each(|inner| self.calls_in(inner, calls));
-                *weak = true;
-                self.targets(base, names, calls, weak);
-            }
-            (Node::Member(base, ..), _) => {
                 *weak = true;
                 self.targets(base, names, calls, weak);
             }
