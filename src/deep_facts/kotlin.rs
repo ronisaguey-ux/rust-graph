@@ -22,29 +22,32 @@ impl<'a> Walker<'a> {
     pub(super) fn kotlin_form(&mut self, id: u32) -> Option<String> {
         match self.kind(id) {
             "callable_reference" => {
-                let children = self.children(id);
+                let first = self.node(id).first_child;
                 // `Any()::toString`: what is referred to is a member of a value.
-                if children.first().is_some_and(|&receiver| self.kind(receiver) == "call_expression") {
-                    return Some(self.form(children[0]));
+                if first != NONE && self.kind(first) == "call_expression" {
+                    return Some(self.form(first));
                 }
                 let mut text = String::new();
-                for child in children {
-                    if self.is_layout(child) || self.kind(child) == "::" {
-                        continue;
+                let mut child = first;
+                while child != NONE {
+                    let kind = self.kind(child);
+                    if !self.is_layout(child) && kind != "::" {
+                        if !text.is_empty() {
+                            text.push('.');
+                        }
+                        // `this::run`: the lexer's name for the receiver itself.
+                        match kind {
+                            "this" | "this_expression" => text.push_str("self"),
+                            _ => text.push_str(&String::from_utf8_lossy(self.text(child))),
+                        }
                     }
-                    if !text.is_empty() {
-                        text.push('.');
-                    }
-                    // `this::run`: the lexer's name for the receiver itself.
-                    match self.kind(child) {
-                        "this" | "this_expression" => text.push_str("self"),
-                        _ => text.push_str(&self.text_string(child)),
-                    }
+                    child = self.node(child).next_sibling;
                 }
                 if text.is_empty() {
                     Some("0".to_string())
                 } else {
-                    let mut out = "[\"n\",".to_string();
+                    let mut out = String::with_capacity(text.len() + 8);
+                    out.push_str("[\"n\",");
                     push_string(&mut out, &text);
                     out.push(']');
                     Some(out)
@@ -53,18 +56,19 @@ impl<'a> Walker<'a> {
             // `get() = ::periodPatternCategory`: a bare callable reference has
             // no receiver, so the grammar files it as `absolute_reference`.
             "absolute_reference" => {
-                let children = self.children(id);
                 let mut text = String::new();
-                for child in children {
-                    if self.is_layout(child) || self.kind(child) == "::" {
-                        continue;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if !self.is_layout(child) && self.kind(child) != "::" {
+                        text.push_str(&String::from_utf8_lossy(self.text(child)));
                     }
-                    text.push_str(&self.text_string(child));
+                    child = self.node(child).next_sibling;
                 }
                 if text.is_empty() {
                     Some("0".to_string())
                 } else {
-                    let mut out = "[\"n\",".to_string();
+                    let mut out = String::with_capacity(text.len() + 8);
+                    out.push_str("[\"n\",");
                     push_string(&mut out, &text);
                     out.push(']');
                     Some(out)
@@ -74,45 +78,49 @@ impl<'a> Walker<'a> {
             // with its supertype constructors' calls, which is how the lexer
             // writes it; the default arm read the node as nothing.
             "object_expression" => {
-                let mut parts: Vec<String> = vec![String::from("[\"n\",\"object\"]")];
+                let mut out = String::new();
                 if let Some(list) = self.child_of_kind(id, "supertypes") {
-                    for child in self.children(list) {
-                        if self.is_layout(child) {
-                            continue;
+                    let mut child = self.node(list).first_child;
+                    while child != NONE {
+                        if !self.is_layout(child) {
+                            let part = self.form(child);
+                            if part != "0" {
+                                if out.is_empty() {
+                                    out.push_str("[\"m\",[[\"n\",\"object\"]");
+                                }
+                                out.push(',');
+                                out.push_str(&part);
+                            }
                         }
-                        let part = self.form(child);
-                        if part != "0" {
-                            parts.push(part);
-                        }
+                        child = self.node(child).next_sibling;
                     }
                 }
-                Some(match parts.len() {
-                    0 => "0".to_string(),
-                    1 => parts.remove(0),
-                    _ => format!("[\"m\",[{}]]", parts.join(",")),
-                })
+                if out.is_empty() {
+                    Some("[\"n\",\"object\"]".to_string())
+                } else {
+                    out.push_str("]]");
+                    Some(out)
+                }
             }
             // A `when` and its parts are one value to the lexer: the subject,
             // the conditions and the branch bodies are the names and calls the
             // record carries, so every non-layout child is merged.
             "when_statement" | "when_subject" | "when_body" | "when_entry" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&child| {
-                        !self.is_layout(child)
-                            && !matches!(
-                                self.kind(child),
-                                "when" | "(" | ")" | "val" | "var" | "=" | "{" | "}" | ";" | "LINE_END"
-                                    | "else" | "in" | "!in" | "is" | "!is" | "->" | ","
-                            )
-                    })
-                    .collect();
-                Some(match items.len() {
-                    0 => "0".to_string(),
-                    1 => self.form(items[0]),
-                    _ => self.merge_form(&items),
-                })
+                let mut items = Vec::new();
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if !self.is_layout(child)
+                        && !matches!(
+                            self.kind(child),
+                            "when" | "(" | ")" | "val" | "var" | "=" | "{" | "}" | ";" | "LINE_END"
+                                | "else" | "in" | "!in" | "is" | "!is" | "->" | ","
+                        )
+                    {
+                        items.push(child);
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                Some(self.kotlin_merge(&items))
             }
             // `list.map { it ?: return@map null }`: the lambda left is a name the
             // record carries beside the value handed to it.
@@ -123,8 +131,14 @@ impl<'a> Walker<'a> {
             // `event ?: break`: the jump is a word of the record, as it is on a
             // line of its own.
             "break_statement" | "continue_statement" => {
-                let words: Vec<String> =
-                    self.children(id).into_iter().filter(|&child| self.kind(child) != "@").map(|child| self.text_string(child)).collect();
+                let mut words = Vec::new();
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if self.kind(child) != "@" {
+                        words.push(self.text_string(child));
+                    }
+                    child = self.node(child).next_sibling;
+                }
                 Some(names_value(&words))
             }
             // The blocks of a `try` are its value; the exception a `catch` names
@@ -159,7 +173,7 @@ impl<'a> Walker<'a> {
                     match self.kind(child) {
                         "." | "?." => path.push('.'),
                         "type_arguments" => {}
-                        _ => path.push_str(&self.text_string(child)),
+                        _ => path.push_str(&String::from_utf8_lossy(self.text(child))),
                     }
                 }
                 let value = match arguments {
@@ -197,21 +211,39 @@ impl<'a> Walker<'a> {
         if let Some(text) = self.kotlin_calls.get(&key) {
             return text.clone();
         }
-        let parts = self.kotlin_operands(id, &["type_arguments"]);
-        let out = match parts[..] {
-            [callee, lambda] if matches!(self.kind(lambda), "lambda_literal" | "annotated_lambda" | "labeled_lambda") => {
-                match self.kind(callee) {
-                    "identifier" => {
-                        self.push_call(self.text_string(callee), self.line(callee));
-                        self.merge_form(&[callee, lambda])
+        let mut first = NONE;
+        let mut second = NONE;
+        let mut count = 0u32;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !self.is_layout(child) && self.kind(child) != "type_arguments" {
+                match count {
+                    0 => first = child,
+                    1 => second = child,
+                    _ => {
+                        count = 3;
+                        break;
                     }
-                    // `tasks.register("x") { … }`: the block goes to the call
-                    // in front of it.
-                    "call_expression" => self.merge_form(&[callee, lambda]),
-                    _ => self.call_form(id),
                 }
+                count += 1;
             }
-            _ => self.call_form(id),
+            child = self.node(child).next_sibling;
+        }
+        let out = if count == 2
+            && matches!(self.kind(second), "lambda_literal" | "annotated_lambda" | "labeled_lambda")
+        {
+            match self.kind(first) {
+                "identifier" => {
+                    self.push_call(self.text_string(first), self.line(first));
+                    self.merge_form(&[first, second])
+                }
+                // `tasks.register("x") { … }`: the block goes to the call
+                // in front of it.
+                "call_expression" => self.merge_form(&[first, second]),
+                _ => self.call_form(id),
+            }
+        } else {
+            self.call_form(id)
         };
         self.kotlin_calls.insert(key, out.clone());
         out
@@ -220,7 +252,15 @@ impl<'a> Walker<'a> {
     /// The children of a node that carry a value: neither layout nor one of
     /// `words`.
     fn kotlin_operands(&self, id: u32, words: &[&str]) -> Vec<u32> {
-        self.children(id).into_iter().filter(|&child| !self.is_layout(child) && !words.contains(&self.kind(child))).collect()
+        let mut out = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !self.is_layout(child) && !words.contains(&self.kind(child)) {
+                out.push(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
     }
 
     fn kotlin_merge(&mut self, items: &[u32]) -> String {
@@ -235,10 +275,16 @@ impl<'a> Walker<'a> {
     /// components they are taken from.
     pub(crate) fn kotlin_components(&self, id: u32) -> Vec<String> {
         let mut names = Vec::new();
+        self.kotlin_components_into(id, &mut names);
+        names
+    }
+
+    fn kotlin_components_into(&self, id: u32, names: &mut Vec<String>) {
         let mut at_name = true;
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
             match self.kind(child) {
-                "bracket_destructuring" | "destructuring_entry" => names.extend(self.kotlin_components(child)),
+                "bracket_destructuring" | "destructuring_entry" => self.kotlin_components_into(child, names),
                 "," => at_name = true,
                 "annotation" | "val" | "var" | "(" | ")" | "[" | "]" => {}
                 _ if at_name => {
@@ -247,8 +293,8 @@ impl<'a> Walker<'a> {
                 }
                 _ => {}
             }
+            child = self.node(child).next_sibling;
         }
-        names
     }
 
     /// The names written in a type, `Map.Entry` as one.
@@ -258,8 +304,10 @@ impl<'a> Walker<'a> {
             "identifier" => names.push(self.text_string(id)),
             "qualified_type" => names.push(self.decl_path(id)),
             _ => {
-                for child in self.children(id) {
+                let mut child = self.node(id).first_child;
+                while child != NONE {
                     self.kotlin_type_names(child, names);
+                    child = self.node(child).next_sibling;
                 }
             }
         }
