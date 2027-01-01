@@ -25,7 +25,11 @@ impl Tree {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for (file, source) in files {
-            fs::write(dir.join(file), source).unwrap();
+            let path = dir.join(file);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, source).unwrap();
         }
         Tree(dir)
     }
@@ -212,4 +216,36 @@ fn unresolved_dynamic_and_string_reexports_invent_nothing() {
     )
     .json();
     assert!(!json.contains(r#""module":"./a""#), "a string became a re-export: {json}");
+}
+
+#[test]
+fn node_protocol_and_ancestor_lib_root_imports_resolve_calls() {
+    let json = Tree::new(
+        "node-protocol-and-lib-root",
+        &[
+            ("pkg/lib/buffer.js", "function fromBytes(x) { return x; }
+module.exports = { fromBytes };
+"),
+            ("pkg/lib/internal/buffer.js", "function fromBytes(x) { return x; }
+module.exports = { fromBytes };
+"),
+            ("pkg/lib/url.js", "export function fileURLToPath(u) { return u; }
+"),
+            ("pkg/lib/internal/boot.js", "const { fromBytes } = require('buffer');
+fromBytes(1);
+"),
+            ("pkg/config.mjs", "import { fileURLToPath } from 'node:url';
+fileURLToPath('file:///a');
+"),
+        ],
+    )
+    .json();
+    assert!(
+        has_edge(&json, "pkg/lib/internal/boot.js:<module>", "pkg/lib/buffer.js:fromBytes", "call"),
+        "expected bare `buffer` require to resolve to ancestor lib/buffer.js: {json}"
+    );
+    assert!(
+        has_edge(&json, "pkg/config.mjs:<module>", "pkg/lib/url.js:fileURLToPath", "call"),
+        "expected `node:url` import to resolve to pkg/lib/url.js: {json}"
+    );
 }

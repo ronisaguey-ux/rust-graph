@@ -970,6 +970,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[from as usize] == family("CR") {
             return self.crystal_file(module, from);
         }
+        if self.index.families[from as usize] == family("JS") {
+            return self.js_file(module, from);
+        }
         if module.starts_with("./") || module.starts_with("../") {
             return self.exact(&join(dir, module)?, from);
         }
@@ -1017,6 +1020,51 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let sibling = join(dir, &path).and_then(|target| self.exact(&target, from));
         let far = || self.by_suffix(&path, from).filter(|found| module.contains('.') || self.can_require(*found, from));
         self.exact(&path, from).or(sibling).or_else(far)
+    }
+
+    /// The JS/TS file that `import` or `require` names in `from`: relative
+    /// paths resolve from `from`'s directory; bare and `node:`-prefixed
+    /// specifiers check ancestor `lib/`, `src/`, and `node_modules/` roots
+    /// before falling back to sibling, root-exact, and unique suffix matches.
+    fn js_file(&self, module: &str, from: u32) -> Option<u32> {
+        let importer = self.index.paths[from as usize].as_str();
+        let dir = parent(importer);
+        if module.starts_with("./") || module.starts_with("../") {
+            return self.exact(&join(dir, module)?, from);
+        }
+        let spec = module.strip_prefix("node:").unwrap_or(module);
+        if spec.is_empty() || spec.starts_with('.') {
+            return None;
+        }
+        let mut cursor = dir;
+        loop {
+            let is_root = matches!(cursor, "lib" | "src")
+                || cursor.ends_with("/lib")
+                || cursor.ends_with("/src");
+            if is_root {
+                if let Some(hit) = self.exact(&format!("{cursor}/{spec}"), from) {
+                    return Some(hit);
+                }
+            }
+            for sub in ["node_modules", "lib", "src"] {
+                let candidate = if cursor.is_empty() {
+                    format!("{sub}/{spec}")
+                } else {
+                    format!("{cursor}/{sub}/{spec}")
+                };
+                if let Some(hit) = self.exact(&candidate, from) {
+                    return Some(hit);
+                }
+            }
+            if cursor.is_empty() {
+                break;
+            }
+            cursor = parent(cursor);
+        }
+        if let Some(hit) = join(dir, spec).and_then(|path| self.exact(&path, from)) {
+            return Some(hit);
+        }
+        self.exact(spec, from).or_else(|| self.by_suffix(spec, from))
     }
 
     /// The Crystal file that `require` names in `from`: relative paths check
@@ -4198,5 +4246,83 @@ mod tests {
         for broken in ["", " ", "1,", "1]", r#"["c",1"#, r#"["c",1]]"#, r#"["c",1.5]"#, r#"["c",-1]"#, r#"["c",1,"a"#, "[,]"] {
             assert!(receiver_calls(broken).is_empty(), "{broken}");
         }
+    }
+
+    #[test]
+    fn js_bare_subpath_node_protocol_and_node_modules_resolve() {
+        let sym = |name: &str| Symbol {
+            key: name.into(),
+            name: name.into(),
+            kind: KIND_FUNCTION,
+            visibility: VIS_PUBLIC,
+            ..Symbol::default()
+        };
+        let imp = |module: &str, name: &str| Import {
+            module: module.into(),
+            name: name.into(),
+            alias: name.into(),
+            kind: 0,
+            ..Import::default()
+        };
+
+        let mut buf_pub = Facts { tag: "JS".into(), ..Facts::default() };
+        buf_pub.symbols = vec![sym("alloc")];
+        let mut buf_int = Facts { tag: "JS".into(), ..Facts::default() };
+        buf_int.symbols = vec![sym("alloc")];
+        let mut fs_prom = Facts { tag: "JS".into(), ..Facts::default() };
+        fs_prom.symbols = vec![sym("readFile")];
+        let mut url_mod = Facts { tag: "JS".into(), ..Facts::default() };
+        url_mod.symbols = vec![sym("fileURLToPath")];
+        let mut nm_mod = Facts { tag: "JS".into(), ..Facts::default() };
+        nm_mod.symbols = vec![sym("helper")];
+
+        let mut boot = Facts { tag: "JS".into(), ..Facts::default() };
+        boot.imports = vec![imp("buffer", "alloc"), imp("fs/promises", "readFile")];
+        let mut cfg = Facts { tag: "JS".into(), ..Facts::default() };
+        cfg.imports = vec![imp("node:url", "fileURLToPath")];
+        let mut app = Facts { tag: "JS".into(), ..Facts::default() };
+        app.imports = vec![imp("tiny", "helper")];
+
+        let tree = vec![
+            ("pkg/lib/buffer.js".to_string(), buf_pub),
+            ("pkg/lib/internal/buffer.js".to_string(), buf_int),
+            ("pkg/lib/fs/promises.js".to_string(), fs_prom),
+            ("pkg/lib/url.js".to_string(), url_mod),
+            ("pkg/node_modules/tiny/index.js".to_string(), nm_mod),
+            ("pkg/lib/internal/bootstrap/node.js".to_string(), boot),
+            ("pkg/eslint.config.mjs".to_string(), cfg),
+            ("pkg/src/app/main.js".to_string(), app),
+        ];
+        let mut index = Index::default();
+        for (path, facts) in &tree {
+            index.add_file(path, facts);
+        }
+        index.seal();
+        let mut source = Counted {
+            tree: tree.into_iter().map(|file| file.1).collect(),
+            links: Rc::default(),
+            asked: 0,
+        };
+
+        // Ancestor lib/ root disambiguates `buffer` from `internal/buffer.js`
+        assert_eq!(
+            call(&index, &mut source, 5, "alloc"),
+            Some(("pkg/lib/buffer.js:alloc".into(), "import"))
+        );
+        // Subpath `fs/promises` resolves under ancestor `lib/`
+        assert_eq!(
+            call(&index, &mut source, 5, "readFile"),
+            Some(("pkg/lib/fs/promises.js:readFile".into(), "import"))
+        );
+        // `node:` protocol prefix strips cleanly and resolves under `pkg/lib/`
+        assert_eq!(
+            call(&index, &mut source, 6, "fileURLToPath"),
+            Some(("pkg/lib/url.js:fileURLToPath".into(), "import"))
+        );
+        // Ancestor `node_modules/` package resolves via `index.js`
+        assert_eq!(
+            call(&index, &mut source, 7, "helper"),
+            Some(("pkg/node_modules/tiny/index.js:helper".into(), "import"))
+        );
     }
 }
