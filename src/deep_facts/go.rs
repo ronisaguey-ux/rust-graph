@@ -681,7 +681,9 @@ impl<'a> Walker<'a> {
     pub(crate) fn go_range_loop(&mut self, id: u32) {
         let mut targets = Vec::new();
         let mut range_rhs = None;
+        let mut clause_end = 0u32;
         if let Some(clause) = self.child_of_kind(id, "range_clause") {
+            clause_end = self.node(clause).end;
             let mut saw_assign = false;
             let mut saw_range = false;
             for child in self.children(clause) {
@@ -717,7 +719,7 @@ impl<'a> Walker<'a> {
         }
         if self.language.name == "go" && self.frame().symbol != 0 {
             for target in &targets {
-                self.note_local(target);
+                self.note_local_from(target, clause_end);
             }
         }
         if let Some(rhs) = range_rhs {
@@ -807,8 +809,9 @@ impl<'a> Walker<'a> {
             .collect();
         // `x := f()` binds x: a later `g(x)` passes the local, not a function x.
         if is_define && self.language.name == "go" {
+            let decl_end = self.node(id).end;
             for target in &targets {
-                self.note_local(target);
+                self.note_local_from(target, decl_end);
             }
         }
         if !targets.is_empty() {
@@ -1081,6 +1084,7 @@ impl<'a> Walker<'a> {
         }
         let Some(equal) = parts.iter().position(|&child| self.kind(child) == "=") else {
             if self.language.name == "go" && self.frame().symbol != 0 {
+                let decl_end = self.node(spec).end;
                 let mut expect_name = true;
                 for &part in &parts {
                     if self.is_layout(part) {
@@ -1091,7 +1095,7 @@ impl<'a> Walker<'a> {
                         expect_name = true;
                     } else if expect_name && kind == "identifier" {
                         if let Some(name) = self.decl_target(part) {
-                            self.note_local(&name);
+                            self.note_local_from(&name, decl_end);
                         }
                         expect_name = false;
                     } else {
@@ -1177,8 +1181,9 @@ impl<'a> Walker<'a> {
             }
         }
         if self.frame().symbol != 0 {
+            let decl_end = self.node(spec).end;
             for name in &declared {
-                self.note_local(name);
+                self.note_local_from(name, decl_end);
             }
         }
         if declared.is_empty() {
@@ -1227,6 +1232,26 @@ impl<'a> Walker<'a> {
         while spec != NONE {
             let next_spec = self.node(spec).next_sibling;
             if matches!(self.kind(spec), "var_spec" | "const_spec") {
+                if self.language.name == "go" && self.frame().symbol != 0 {
+                    let decl_end = self.node(spec).end;
+                    let mut expect_name = true;
+                    for part in self.children(spec) {
+                        if self.is_layout(part) {
+                            continue;
+                        }
+                        let kind = self.kind(part);
+                        if kind == "," {
+                            expect_name = true;
+                        } else if expect_name && kind == "identifier" {
+                            if let Some(name) = self.decl_target(part) {
+                                self.note_local_from(&name, decl_end);
+                            }
+                            expect_name = false;
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 let mut child = self.node(spec).first_child;
                 while child != NONE {
                     let next_child = self.node(child).next_sibling;
@@ -1423,6 +1448,7 @@ impl<'a> Walker<'a> {
                 if self.language.name == "go" && self.frame().symbol != 0 {
                     for &expr in &exprs {
                         if self.kind(expr) == "short_var_declaration" {
+                            let decl_end = self.node(expr).end;
                             for child in self.children(expr) {
                                 if self.node(child).first_child == NONE && self.text(child) == b":=" {
                                     break;
@@ -1431,7 +1457,7 @@ impl<'a> Walker<'a> {
                                     continue;
                                 }
                                 if let Some(target) = self.decl_target(child) {
-                                    self.note_local(&target);
+                                    self.note_local_from(&target, decl_end);
                                 }
                             }
                         }
@@ -9520,7 +9546,7 @@ fn dotted_piece(text: &str) -> bool {
             "identifier" | "simple_identifier" | "variable_name" | "name" | "shorthand_property_identifier" => {
                 let text = self.leaf_name(id).unwrap_or_else(|| self.text_string(id));
                 let name = text.trim_start_matches('$');
-                if !name.is_empty() && !self.is_local(name) {
+                if !name.is_empty() && !self.is_local_at(name, self.node(id).start) {
                     self.push_call_once(name.to_string(), self.line(id));
                 }
             }

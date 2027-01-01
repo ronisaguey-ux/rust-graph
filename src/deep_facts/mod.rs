@@ -662,7 +662,9 @@ struct Walker<'a> {
     declared_variants: std::collections::HashSet<u32>,
     /// Names bound as locals or parameters, by symbol index: a bare name used
     /// as a value references a function only when no local binding shadows it.
-    local_names: std::collections::HashMap<usize, std::collections::HashSet<String>>,
+    /// Names bound as locals in each symbol, mapped to the earliest byte
+    /// offset from which the binding is in scope (`0` when unscoped by offset).
+    local_names: std::collections::HashMap<usize, std::collections::HashMap<String, u32>>,
     /// `hidden void f(void);`: the macro that opened the declaration, read by
     /// the item's own node and spent on the declaration inside it.
     macro_prefix: Option<String>,
@@ -1672,22 +1674,42 @@ impl<'a> Walker<'a> {
     /// not read as a reference to a function. Dotted targets are members, not
     /// locals.
     pub(crate) fn note_local(&mut self, name: &str) {
+        self.note_local_from(name, 0);
+    }
+
+    /// Record a local binding whose scope starts at byte offset `from`.
+    pub(crate) fn note_local_from(&mut self, name: &str, from: u32) {
         if name.is_empty() || name.contains('.') {
             return;
         }
         let symbol = self.frame().symbol;
-        self.local_names.entry(symbol).or_default().insert(name.to_string());
+        self.local_names
+            .entry(symbol)
+            .or_default()
+            .entry(name.to_string())
+            .and_modify(|prev| *prev = (*prev).min(from))
+            .or_insert(from);
     }
 
     /// Whether `name` is bound in the current symbol as a parameter, a receiver
     /// or a local.
     pub(crate) fn is_local(&self, name: &str) -> bool {
+        self.is_local_at(name, u32::MAX)
+    }
+
+    /// Whether `name` is in scope as a parameter, receiver, or local at byte
+    /// offset `pos`.
+    pub(crate) fn is_local_at(&self, name: &str, pos: u32) -> bool {
         if self.facts.tag == "GO" {
             return self.stack.iter().rev().any(|frame| {
                 frame.symbol != 0
                     && (self.facts.symbols[frame.symbol].params.iter().any(|param| param == name)
                         || frame.receiver == name
-                        || self.local_names.get(&frame.symbol).is_some_and(|names| names.contains(name)))
+                        || self
+                            .local_names
+                            .get(&frame.symbol)
+                            .and_then(|names| names.get(name))
+                            .is_some_and(|&from| from <= pos))
             });
         }
         let symbol = self.frame().symbol;
@@ -1695,7 +1717,11 @@ impl<'a> Walker<'a> {
             || self.frame().receiver == name
             // `fn f(this: &T)`: the parameter list leaves a leading `this` out.
             || (name == "this" && self.is_rust())
-            || self.local_names.get(&symbol).is_some_and(|names| names.contains(name))
+            || self
+                .local_names
+                .get(&symbol)
+                .and_then(|names| names.get(name))
+                .is_some_and(|&from| from <= pos)
     }
 
     /// `push_call` once per (path, line): a node reached twice by two readers
