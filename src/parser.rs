@@ -3668,6 +3668,9 @@ impl<'a> Parser<'a> {
             }
             let head = self.lambda_head(&stmt);
             let brackets = std::mem::take(&mut self.brackets);
+            if self.lang.tag == "GO" && matches!(self.word_at(&stmt, 0).as_deref(), Some("var" | "const")) {
+                self.go_note_var_decl(&stmt);
+            }
             self.push_function(head, start_col, Some((stmt, brackets)));
             return;
         }
@@ -4698,6 +4701,9 @@ impl<'a> Parser<'a> {
 
     /// Record local variable names declared by a Go `var`/`const` declaration,
     /// both single (`var a, b T`) and parenthesized (`var ( a T; b U )`).
+    /// When `(` is still open (e.g. entering a function literal inside a
+    /// `var`/`const` block), only specs that have already ended before the
+    /// current spec are recorded, matching Go's VarSpec/ConstSpec scope rule.
     fn go_note_var_decl(&mut self, stmt: &[Token]) {
         if self.lang.tag != "GO" || self.top().symbol == 0 {
             return;
@@ -4708,55 +4714,77 @@ impl<'a> Parser<'a> {
             at += 1;
         }
         if at < stmt.len() && self.is_op(&stmt[at], b"(") {
-            if let Some((inner, close)) = self.group_at(stmt, at) {
-                let mut depth = 0i32;
-                let mut in_head = true;
-                let mut expect = true;
-                let mut prev_line = 0u32;
-                for token in &stmt[inner..close] {
-                    if token.kind == Kind::Newline {
-                        if depth == 0 && !expect {
-                            in_head = true;
-                            expect = true;
-                        }
-                        continue;
-                    }
-                    if depth == 0 && prev_line != 0 && token.line != prev_line && !expect {
+            let (inner, close, closed) = match self.group_at(stmt, at) {
+                Some((inner, close)) => (inner, close, true),
+                None => (at + 1, stmt.len(), false),
+            };
+            let mut spec_names = Vec::new();
+            let mut depth = 0i32;
+            let mut in_head = true;
+            let mut expect = true;
+            let mut prev_line = 0u32;
+            let mut last_continues = false;
+            for token in &stmt[inner..close] {
+                if token.kind == Kind::Newline {
+                    if depth == 0 && !expect && !last_continues {
+                        names.append(&mut spec_names);
                         in_head = true;
                         expect = true;
                     }
-                    prev_line = token.line;
-                    if token.kind == Kind::Op {
-                        match self.raw(token) {
-                            b"(" | b"[" | b"{" => {
-                                depth += 1;
-                                in_head = false;
-                                expect = false;
-                            }
-                            b")" | b"]" | b"}" => depth -= 1,
-                            b";" if depth == 0 => {
-                                in_head = true;
-                                expect = true;
-                            }
-                            b"," if depth == 0 && in_head => {
-                                expect = true;
-                            }
-                            _ if depth == 0 && in_head => {
-                                in_head = false;
-                                expect = false;
-                            }
-                            _ => {}
-                        }
-                    } else if depth == 0 && in_head {
-                        if expect && token.kind == Kind::Ident {
-                            names.push(self.text(token));
-                            expect = false;
-                        } else {
+                    continue;
+                }
+                if depth == 0 && prev_line != 0 && token.line != prev_line && !expect && !last_continues {
+                    names.append(&mut spec_names);
+                    in_head = true;
+                    expect = true;
+                }
+                prev_line = token.line;
+                last_continues = false;
+                if token.kind == Kind::Op {
+                    match self.raw(token) {
+                        b"(" | b"[" | b"{" => {
+                            depth += 1;
                             in_head = false;
                             expect = false;
                         }
+                        b")" | b"]" | b"}" => depth -= 1,
+                        b";" if depth == 0 => {
+                            names.append(&mut spec_names);
+                            in_head = true;
+                            expect = true;
+                        }
+                        b"," if depth == 0 && in_head => {
+                            expect = true;
+                            last_continues = true;
+                        }
+                        raw if depth == 0 => {
+                            if in_head {
+                                in_head = false;
+                                expect = false;
+                            }
+                            if matches!(
+                                raw,
+                                b"=" | b"," | b"+" | b"-" | b"*" | b"/" | b"%" | b"&" | b"|"
+                                    | b"^" | b"<<" | b">>" | b"&^" | b"&&" | b"||" | b"=="
+                                    | b"!=" | b"<" | b"<=" | b">" | b">=" | b"<-" | b":"
+                            ) {
+                                last_continues = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if depth == 0 && in_head {
+                    if expect && token.kind == Kind::Ident {
+                        spec_names.push(self.text(token));
+                        expect = false;
+                    } else {
+                        in_head = false;
+                        expect = false;
                     }
                 }
+            }
+            if closed {
+                names.append(&mut spec_names);
             }
         } else {
             while at < stmt.len() {

@@ -383,7 +383,11 @@ fn go_local_bindings_in_generics_headers_closures_and_named_results() {
 	var (
 		buf   int
 		extra int
+		use   = func() {
+			consume(buf, extra)
+		}
 	)
+	use()
 	for idx, limit := 0, val; idx < limit; idx++ {
 		consume(idx, limit, first, second, c1, c2, buf, extra, ref)
 	}
@@ -410,7 +414,7 @@ func consume(args ...any) {}
 func run(f func())        {}
 var ch chan int
 "#;
-    both("local_bindings", body, &[r#"["consume",10"#, r#"["run",16"#, r#"["consume",28"#]);
+    both("local_bindings", body, &[r#"["consume",14"#, r#"["run",20"#, r#"["consume",32"#]);
     let lexer = build("local_bindings", body, Some("--lexer"));
     let lexer_calls: String = lexer
         .lines()
