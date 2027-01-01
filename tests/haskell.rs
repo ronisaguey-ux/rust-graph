@@ -245,3 +245,58 @@ run = intersperse
     assert!(stderr.contains("2 deep, 0 lexer, 0 fallbacks"), "expected 0 fallbacks, got:
 {stderr}");
 }
+
+#[test]
+fn record_fields_are_recorded_as_selectors_and_resolved_across_modules() {
+    let model = r##"module Rec.Model (Config(..), Entry(..), Port(..), Point(px), Secret) where
+data Config = Config
+  { cfgHost :: String
+  , cfgPort :: Int
+  }
+data Entry
+  = File { entryPath :: String, fileSize :: Int }
+  | Dir { entryPath :: String, dirCount :: Int }
+newtype Port = Port { unPort :: Int }
+data Point = Point { px, py :: Double }
+data Secret = Secret { secretKey :: String }
+localSum pt = px pt + py pt
+"##;
+    let main = r##"module Rec.Main where
+import Rec.Model
+useModel c e p pt s = (cfgHost c, entryPath e, unPort p, px pt, py pt, secretKey s)
+"##;
+    let rec = record(&[("src/Rec/Main.hs", main), ("src/Rec/Model.hs", model)]);
+    holds(
+        &rec,
+        &[
+            r#"src/Rec/Model.hs:cfgHost","name":"cfgHost","owner":"","file":"src/Rec/Model.hs","line":2,"end_line":2,"kind":"function","lang":"HS","params":["_"],"visibility":"public""#,
+            r#"src/Rec/Model.hs:cfgPort","name":"cfgPort","owner":"","file":"src/Rec/Model.hs","line":2,"end_line":2,"kind":"function","lang":"HS","params":["_"],"visibility":"public""#,
+            r#"src/Rec/Model.hs:entryPath","name":"entryPath","owner":"","file":"src/Rec/Model.hs","line":7,"end_line":7,"kind":"function","lang":"HS","params":["_"],"visibility":"public""#,
+            r#"src/Rec/Model.hs:fileSize","name":"fileSize""#,
+            r#"src/Rec/Model.hs:dirCount","name":"dirCount""#,
+            r#"src/Rec/Model.hs:unPort","name":"unPort","owner":"","file":"src/Rec/Model.hs","line":9,"end_line":9,"kind":"function","lang":"HS","params":["_"],"visibility":"public""#,
+            r#"src/Rec/Model.hs:px","name":"px","owner":"","file":"src/Rec/Model.hs","line":10,"end_line":10,"kind":"function","lang":"HS","params":["_"],"visibility":"public""#,
+            r#"src/Rec/Model.hs:py","name":"py","owner":"","file":"src/Rec/Model.hs","line":10,"end_line":10,"kind":"function","lang":"HS","params":["_"]}"#,
+            r#"src/Rec/Model.hs:secretKey","name":"secretKey","owner":"","file":"src/Rec/Model.hs","line":11,"end_line":11,"kind":"function","lang":"HS","params":["_"]}"#,
+            r#""caller":"src/Rec/Model.hs:localSum","callee":"src/Rec/Model.hs:px","line":12,"#,
+            r#""caller":"src/Rec/Model.hs:localSum","callee":"src/Rec/Model.hs:py","line":12,"#,
+            r#""caller":"src/Rec/Main.hs:useModel","callee":"src/Rec/Model.hs:cfgHost","line":3,"#,
+            r#""caller":"src/Rec/Main.hs:useModel","callee":"src/Rec/Model.hs:entryPath","line":3,"#,
+            r#""caller":"src/Rec/Main.hs:useModel","callee":"src/Rec/Model.hs:unPort","line":3,"#,
+            r#""caller":"src/Rec/Main.hs:useModel","callee":"src/Rec/Model.hs:px","line":3,"#,
+        ],
+    );
+    assert_eq!(
+        rec.matches(r#"src/Rec/Model.hs:entryPath","name":"entryPath""#).count(),
+        1,
+        "shared record field across constructors should be emitted once:\n{rec}"
+    );
+    assert!(
+        !rec.contains(r#""caller":"src/Rec/Main.hs:useModel","callee":"src/Rec/Model.hs:py""#),
+        "unexported field py should not resolve across modules:\n{rec}"
+    );
+    assert!(
+        !rec.contains(r#""caller":"src/Rec/Main.hs:useModel","callee":"src/Rec/Model.hs:secretKey""#),
+        "abstract type field secretKey should not resolve across modules:\n{rec}"
+    );
+}
