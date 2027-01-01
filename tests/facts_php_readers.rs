@@ -227,3 +227,36 @@ class Encrypter {
     ];
     all("global_ns_reset", &[("openssl.stub.php", stub), ("Encrypter.php", caller)], &facts, &[]);
 }
+
+#[test]
+fn untyped_property_assigned_from_typed_parameter_resolves_calls() {
+    let encrypter = r##"<?php
+namespace App\Crypto;
+class Encrypter {
+  public function decrypt($payload) { return $payload; }
+}
+"##;
+    let middleware = r##"<?php
+namespace App\Http;
+use App\Crypto\Encrypter;
+class EncryptCookies {
+  protected $encrypter;
+  public function beforeCtor($cookie) {
+    return $this->encrypter->decrypt($cookie);
+  }
+  public function __construct(Encrypter $encrypter) {
+    $this->encrypter = $encrypter;
+  }
+  public function handle($cookie) {
+    $e = $this->encrypter;
+    return $this->encrypter->decrypt($e->decrypt($cookie));
+  }
+}
+"##;
+    let facts = [
+        r#"["self.encrypter.decrypt",7,"Crypto/Encrypter.php:Encrypter.decrypt",null,0]"#,
+        r#"["self.encrypter.decrypt",14,"Crypto/Encrypter.php:Encrypter.decrypt",null,0]"#,
+        r#"["e.decrypt",14,"Crypto/Encrypter.php:Encrypter.decrypt",null,0]"#,
+    ];
+    all("prop_param_propagation", &[("Crypto/Encrypter.php", encrypter), ("Http/EncryptCookies.php", middleware)], &facts, &[]);
+}

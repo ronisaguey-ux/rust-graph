@@ -270,3 +270,52 @@ fn a_single_class_union_type_keeps_its_class() {
         assert_eq!(deep.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "deep var {name}");
     }
 }
+
+#[test]
+fn assigned_typed_params_and_properties_propagate_without_leaking() {
+    let source = concat!(
+        "<?php\n",
+        "class Service {\n",
+        "    protected $encrypter;\n",
+        "    protected $other;\n",
+        "    protected $first;\n",
+        "    protected $second;\n",
+        "    protected $chained;\n",
+        "    public function __construct(Encrypter $encrypter, $fallback = new Fallback()) {\n",
+        "        $this->encrypter = $encrypter;\n",
+        "        $this->chained = $copy = $fallback;\n",
+        "        $self = $this;\n",
+        "        $late = $this->lateProp;\n",
+        "    }\n",
+        "    public function untypedParam($encrypter) {\n",
+        "        $this->other = $encrypter;\n",
+        "    }\n",
+        "    public function setFirst(Alpha $item) {\n",
+        "        $this->first = $item;\n",
+        "    }\n",
+        "    public function setSecond(Beta $item) {\n",
+        "        $this->second = $item;\n",
+        "        $this->other .= $item;\n",
+        "    }\n",
+        "    private LateType $lateProp;\n",
+        "}\n",
+    );
+    let (lexer, deep) = records(source);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+    for (name, expected) in [
+        ("self.encrypter", Some("Encrypter")),
+        ("fallback", Some("Fallback")),
+        ("copy", Some("Fallback")),
+        ("self.chained", Some("Fallback")),
+        ("self", Some("Service")),
+        ("late", Some("LateType")),
+        ("self.first", Some("Alpha")),
+        ("self.second", Some("Beta")),
+        ("self.other", None),
+        ("item", None),
+    ] {
+        assert_eq!(lexer.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "lexer var {name}");
+        assert_eq!(deep.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "deep var {name}");
+    }
+}
