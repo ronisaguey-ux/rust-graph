@@ -371,3 +371,70 @@ fn native_record_defaults_record_calls() {
         r#"["legacy",3"#,
     ]);
 }
+
+#[test]
+fn pattern_reads_record_binary_sizes_and_map_keys() {
+    let body = r##"-module(pat_reads).
+decode(Size, <<Data:Size/binary, Rest/binary>>, Map, Key) ->
+    #{Key := Val} = Map,
+    case Rest of
+        <<Chunk:(chunk_len(Size))/binary>> -> {Data, Val, Chunk}
+    end.
+"##;
+    let parsed = record("pat_reads.erl", body);
+    holds(&parsed, &[
+        // Function clause binary pattern reads `Size` and declares `Data`, `Rest`.
+        r#"["x",2,["n","Size"]]"#,
+        r#"["a",2,["Data","Rest"],0,0]"#,
+        // Map pattern `#{Key := Val} = Map` reads `Key` and declares `Val`.
+        r#"["x",3,["n","Key"]]"#,
+        r#"["a",3,["Val"],["n","Map"],0]"#,
+        // Case arm binary pattern evaluates `chunk_len(Size)` and declares `Chunk`.
+        r#"["chunk_len",5,null,null,0]"#,
+        r#"["a",5,["Chunk"],["n","Rest"],0]"#,
+    ]);
+    assert!(!parsed.contains(r#"["a",3,["Key""#), "map key is read, not declared:\n{parsed}");
+}
+
+#[test]
+fn on_load_and_parse_transform_record_edges_and_imports() {
+    let body = r##"-module(hooks).
+-compile([export_all, {parse_transform, qlc}]).
+-on_load(init_nif/0).
+
+init_nif() -> ok.
+init_nif(Arg) -> Arg.
+"##;
+    let parsed = record("hooks.erl", body);
+    holds(&parsed, &[
+        r#""module":"qlc","name":"","alias":"qlc""#,
+        r#""caller":"hooks.erl:<module>","callee":"hooks.erl:init_nif""#,
+        r#""name":"init_nif","owner":"","file":"hooks.erl","line":5,"end_line":5,"kind":"function","lang":"ERL","params":[],"visibility":"public""#,
+    ]);
+    assert!(
+        !parsed.contains(r#""caller":"hooks.erl:<module>","callee":"hooks.erl:init_nif@6""#),
+        "-on_load/0 must bind to arity 0:\n{parsed}"
+    );
+}
+
+#[test]
+fn dynamic_remote_function_variable_reads_callee_and_imports_module() {
+    let body = r##"-module(dyn_call).
+-define(TARGET, worker).
+
+dispatch(Mod, Fun, Arg) ->
+    lists:Fun(Arg),
+    ?TARGET:Fun(Arg),
+    Mod:Fun(Arg).
+"##;
+    let parsed = record("dyn_call.erl", body);
+    holds(&parsed, &[
+        r#""module":"lists","name":"","alias":"lists""#,
+        r#""module":"worker","name":"","alias":"worker""#,
+        r#"["x",5,["m",[["n","Fun"],["n","Arg"]]]]"#,
+        r#"["x",6,["m",[["n","Fun"],["n","Arg"]]]]"#,
+        r#"["r",7,["m",[["n","Mod"],["n","Fun"],["n","Arg"]]]]"#,
+    ]);
+    assert!(!parsed.contains(r#"["lists.Fun""#), "variable function must not emit static callee:\n{parsed}");
+    assert!(!parsed.contains(r#"["Mod.Fun""#), "variable function must not emit static callee:\n{parsed}");
+}
