@@ -249,3 +249,89 @@ return Q
     ];
     both("returned_object", body, &facts, &[]);
 }
+
+#[test]
+fn renamed_table_exports_and_aliases_resolve() {
+    let phases = r##"local function new_phase(p) return p end
+local function check_phase(p) return p end
+return {
+  new = new_phase,
+  check = check_phase,
+}
+"##;
+    let reports = r##"local _M = {}
+local function send_report(x) return x end
+_M.send = send_report
+function _M.flush()
+  return _M.send(1)
+end
+return _M
+"##;
+    let caller = r##"local phases = require "app.phases"
+local check = phases.check
+local reports = require "app.reports"
+local function run()
+  local p = phases.new(1)
+  check(p)
+  reports.send(p)
+end
+"##;
+    let files = [
+        ("app/phases.lua", phases),
+        ("app/reports.lua", reports),
+        ("app/caller.lua", caller),
+    ];
+    let facts = [
+        r#""name":"new_phase","owner":"","file":"app/phases.lua","line":1,"end_line":1,"kind":"function","lang":"LUA","params":["p"],"visibility":"public"}"#,
+        r#""name":"check_phase","owner":"","file":"app/phases.lua","line":2,"end_line":2,"kind":"function","lang":"LUA","params":["p"],"visibility":"public"}"#,
+        r#""name":"send_report","owner":"","file":"app/reports.lua","line":2,"end_line":2,"kind":"function","lang":"LUA","params":["x"],"visibility":"public"}"#,
+        r#"["_M.send",5,"app/reports.lua:send_report",null,0]"#,
+        r#"["phases.new",5,"app/phases.lua:new_phase",null,0]"#,
+        r#"["check",6,"app/phases.lua:check_phase",null,0]"#,
+        r#"["reports.send",7,"app/reports.lua:send_report",null,0]"#,
+    ];
+    all("renamed_exports", &files, &facts, &[]);
+}
+
+#[test]
+fn cross_file_makers_type_their_returned_objects() {
+    let base = r##"local _M = {}
+function _M.define(name)
+  return setmetatable({ name = name }, { __index = _M })
+end
+function _M:enable(x) return x end
+function _M.label() return "ok" end
+
+local bulk_mt = {}
+bulk_mt.__index = bulk_mt
+function bulk_mt:add(item) return item end
+function _M.new_bulk()
+  return setmetatable({}, bulk_mt)
+end
+return _M
+"##;
+    let caller = r##"local base = require "app.base"
+local define = base.define
+local function run()
+  local p = base.define("a")
+  p:enable(1)
+  local p2 = define("b")
+  p2:enable(2)
+  local b = base.new_bulk()
+  b:add(3)
+  local s = base.label()
+  s:enable(4)
+end
+"##;
+    let files = [
+        ("app/base.lua", base),
+        ("app/caller.lua", caller),
+    ];
+    let facts = [
+        r#"["p.enable",5,"app/base.lua:_M.enable",null,0]"#,
+        r#"["p2.enable",7,"app/base.lua:_M.enable",null,0]"#,
+        r#"["b.add",9,"app/base.lua:bulk_mt.add",null,0]"#,
+        r#"["s.enable",11,null,null,0]"#,
+    ];
+    all("cross_file_makers", &files, &facts, &[]);
+}
