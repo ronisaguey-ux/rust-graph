@@ -63,33 +63,51 @@ impl<'a> Walker<'a> {
         let (line, end) = self.erl_span(id);
         match (self.kind(id), self.erl_first(id)) {
             ("attribute", Some(name)) => {
-                let pieces = self.erl_pieces_from(self.node(name).next_sibling, 0);
-                Expr::attribute(self.text(name), pieces, line, end)
+                let items = self.erl_listed_from(self.node(name).next_sibling, 0);
+                Expr::attribute_items(self.text(name), items, line, end)
             }
             ("function_definition", _) => Expr::new(Node::Function(self.erl_clauses_from(self.node(id).first_child, 0)), line, end),
             _ => Expr::nothing(line, end),
         }
     }
 
+    #[inline]
+    fn erl_is_chain(kind: &str) -> bool {
+        matches!(
+            kind,
+            "generator" | "pair" | "annotated" | "binary" | "match_expression" | "remote" | "call" | "updated" | "adjacent"
+        )
+    }
+
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a list may be put together from any number of parts.
     fn erl_expression(&self, id: u32, depth: u32) -> Expr<'a> {
-        let mut chain = Vec::new();
+        if !Self::erl_is_chain(self.kind(id)) {
+            return self.erl_operand(id, depth);
+        }
+        let mut inline_chain = [0u32; 8];
+        let mut inline_len = 0usize;
+        let mut spill: Vec<u32> = Vec::new();
         let mut at = id;
-        while matches!(
-            self.kind(at),
-            "generator" | "pair" | "annotated" | "binary" | "match_expression" | "remote" | "call" | "updated" | "adjacent"
-        ) {
+        while Self::erl_is_chain(self.kind(at)) {
             let first = self.node(at).first_child;
             if first == NONE {
                 break;
             }
-            chain.push(at);
+            if inline_len < inline_chain.len() {
+                inline_chain[inline_len] = at;
+                inline_len += 1;
+            } else {
+                spill.push(at);
+            }
             at = first;
         }
         let mut left = self.erl_operand(at, depth);
-        for at in chain.into_iter().rev() {
-            left = self.erl_step(left, at, depth);
+        for &node_id in spill.iter().rev() {
+            left = self.erl_step(left, node_id, depth);
+        }
+        for &node_id in inline_chain[..inline_len].iter().rev() {
+            left = self.erl_step(left, node_id, depth);
         }
         left
     }
@@ -111,7 +129,7 @@ impl<'a> Walker<'a> {
         }
         match self.kind(id) {
             "remote" if has_third => Expr::remote(left, self.erl_operand(last, depth)),
-            "call" => Expr::call(left, self.erl_pieces_from(self.node(last).first_child, depth), self.end_line(id)),
+            "call" => Expr::call_args(left, self.erl_listed_from(self.node(last).first_child, depth), self.end_line(id)),
             "updated" => {
                 let line = left.line;
                 self.erl_record(Some(left), last, line, depth)
@@ -134,6 +152,37 @@ impl<'a> Walker<'a> {
     #[inline]
     fn erl_is_value(&self, id: u32) -> bool {
         self.node(id).first_child != NONE || matches!(self.kind(id), "atom" | "variable" | "constant" | "string")
+    }
+
+    #[inline]
+    fn erl_has_bars(&self, mut child: u32) -> bool {
+        while child != NONE {
+            if self.node(child).first_child == NONE && self.kind(child) == "||" {
+                return true;
+            }
+            child = self.node(child).next_sibling;
+        }
+        false
+    }
+
+    fn erl_listed_from(&self, mut child: u32, depth: u32) -> Vec<Expr<'a>> {
+        let mut items: Vec<Expr<'a>> = Vec::new();
+        let mut joins = false;
+        while child != NONE {
+            let kind = self.kind(child);
+            if self.node(child).first_child != NONE || matches!(kind, "atom" | "variable" | "constant" | "string") {
+                let value = self.erl_nested(child, depth);
+                match items.pop_if(|_| joins) {
+                    Some(before) => items.push(Expr::infix(b"", before, value)),
+                    None => items.push(value),
+                }
+                joins = true;
+            } else if matches!(kind, "," | "||") {
+                joins = false;
+            }
+            child = self.node(child).next_sibling;
+        }
+        items
     }
 
     fn erl_pieces_from(&self, mut child: u32, depth: u32) -> Vec<Piece<'a>> {
@@ -224,13 +273,16 @@ impl<'a> Walker<'a> {
 
     /// `#name{...}`, `#name.field`
     fn erl_record(&self, base: Option<Expr<'a>>, id: u32, line: u32, depth: u32) -> Expr<'a> {
-        let mut fields = None;
+        let mut tuple_first = NONE;
         let mut field = None;
         let mut child = self.node(id).first_child;
         while child != NONE {
             match self.kind(child) {
-                "tuple" if fields.is_none() => {
-                    fields = Some(self.erl_pieces_from(self.node(child).first_child, depth));
+                "tuple" if tuple_first == NONE => {
+                    tuple_first = self.node(child).first_child;
+                    if tuple_first == NONE {
+                        return Expr::record_items(base.map(Box::new), Vec::new(), line, self.end_line(id));
+                    }
                 }
                 "field_dot" if field.is_none() => {
                     let next = self.node(child).next_sibling;
@@ -242,7 +294,14 @@ impl<'a> Walker<'a> {
             }
             child = self.node(child).next_sibling;
         }
-        Expr::record(base, fields, field, line, self.end_line(id))
+        let end = self.end_line(id);
+        if tuple_first != NONE {
+            if base.is_none() && self.erl_has_bars(tuple_first) {
+                return Expr::record(None, Some(self.erl_pieces_from(tuple_first, depth)), field, line, end);
+            }
+            return Expr::record_items(base.map(Box::new), self.erl_listed_from(tuple_first, depth), line, end);
+        }
+        Expr::record(base, None, field, line, end)
     }
 
     fn erl_operand(&self, id: u32, depth: u32) -> Expr<'a> {
@@ -272,7 +331,11 @@ impl<'a> Walker<'a> {
             "parenthesized_expression" | "list" | "tuple" | "binary_literal" => {
                 let first = self.node(id).first_child;
                 let open = if first == NONE { b"".as_slice() } else { self.text(first) };
-                Node::bracket(open, self.erl_pieces_from(first, depth))
+                if self.erl_has_bars(first) {
+                    Node::bracket(open, self.erl_pieces_from(first, depth))
+                } else {
+                    Node::bracket_items(open, self.erl_listed_from(first, depth))
+                }
             }
             "fun_reference" => match self.erl_first(id).and_then(|first| self.erl_next(first)) {
                 Some(target) => return Expr::refer(self.erl_nested(target, depth), line, end),

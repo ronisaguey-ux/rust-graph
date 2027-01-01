@@ -13,10 +13,22 @@ use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 use crate::json::push_string;
 
 /// The macros the compiler defines, which are constants.
-const PREDEFINED: &[&str] = &[
-    "MODULE", "MODULE_STRING", "FILE", "LINE", "MACHINE", "FUNCTION_NAME", "FUNCTION_ARITY", "OTP_RELEASE", "FEATURE_AVAILABLE",
-    "FEATURE_ENABLED",
-];
+#[inline]
+fn is_predefined(name: &str) -> bool {
+    matches!(
+        name,
+        "MODULE"
+            | "MODULE_STRING"
+            | "FILE"
+            | "LINE"
+            | "MACHINE"
+            | "FUNCTION_NAME"
+            | "FUNCTION_ARITY"
+            | "OTP_RELEASE"
+            | "FEATURE_AVAILABLE"
+            | "FEATURE_ENABLED"
+    )
+}
 
 #[derive(PartialEq, Eq)]
 enum MacroTarget {
@@ -36,6 +48,8 @@ pub(crate) struct Writer {
     open: bool,
     /// Reusable buffer for formatting events.
     buf: String,
+    /// Reusable value-atom stack shared across recursive `merge` calls.
+    atoms: Vec<String>,
 }
 
 struct Pass<'w, 's, S: Sink> {
@@ -81,42 +95,52 @@ fn whole<'a>(arg: &'a Expr<'_>) -> Option<&'a str> {
     }
 }
 
-/// Fast Erlang-local merge of value atoms without allocating on 0 or 1 item.
-fn merged_erl(mut atoms: Vec<String>) -> Cow<'static, str> {
-    if atoms.is_empty() {
+/// Fast Erlang-local merge of value atoms in `atoms[base..]`, truncating back to `base`.
+fn merged_erl_tail(atoms: &mut Vec<String>, base: usize) -> Cow<'static, str> {
+    let len = atoms.len() - base;
+    if len == 0 {
         return Cow::Borrowed("0");
     }
-    if atoms.len() == 1 {
-        return Cow::Owned(atoms.swap_remove(0));
+    if len == 1 {
+        return Cow::Owned(atoms.pop().unwrap());
     }
-    let mut unique: Vec<String> = Vec::with_capacity(atoms.len());
-    if atoms.len() <= 8 {
-        for item in atoms {
-            if !unique.iter().any(|seen| seen == &item) {
-                unique.push(item);
+    let mut write = base;
+    if len <= 8 {
+        for read in base..atoms.len() {
+            let dup = atoms[base..write].iter().any(|seen| seen == &atoms[read]);
+            if !dup {
+                if write != read {
+                    atoms.swap(write, read);
+                }
+                write += 1;
             }
         }
     } else {
-        let mut seen = HashSet::with_capacity(atoms.len());
-        for item in atoms {
-            if seen.insert(item.clone()) {
-                unique.push(item);
+        let mut seen: HashSet<String> = HashSet::with_capacity(len);
+        for read in base..atoms.len() {
+            if seen.insert(atoms[read].clone()) {
+                if write != read {
+                    atoms.swap(write, read);
+                }
+                write += 1;
             }
         }
     }
-    if unique.len() == 1 {
-        return Cow::Owned(unique.swap_remove(0));
+    atoms.truncate(write);
+    if atoms.len() - base == 1 {
+        return Cow::Owned(atoms.pop().unwrap());
     }
-    let cap: usize = 8 + unique.iter().map(|s| s.len() + 1).sum::<usize>();
+    let cap: usize = 8 + atoms[base..].iter().map(|s| s.len() + 1).sum::<usize>();
     let mut out = String::with_capacity(cap);
     out.push_str("[\"m\",[");
-    for (i, item) in unique.iter().enumerate() {
+    for (i, item) in atoms[base..].iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str(item);
     }
     out.push_str("]]");
+    atoms.truncate(base);
     Cow::Owned(out)
 }
 
@@ -129,6 +153,7 @@ impl Writer {
             macros: HashMap::new(),
             open: false,
             buf: String::with_capacity(128),
+            atoms: Vec::with_capacity(32),
         }
     }
 
@@ -159,8 +184,8 @@ impl<S: Sink> Pass<'_, '_, S> {
                 let value = self.merge(value);
                 self.store(target, &value, expr.line);
             }
-            Node::Case(of, clauses) => self.choose(of, clauses, expr.line, None),
-            Node::Try(parts) => self.attempt(parts, None),
+            Node::Case(of, clauses) => self.choose(of, clauses, expr.line, false),
+            Node::Try(parts) => self.attempt(parts, false),
             _ => self.plain(expr),
         }
     }
@@ -177,8 +202,14 @@ impl<S: Sink> Pass<'_, '_, S> {
                     }
                 }
             }
-            "compile" => {
-                self.w.open |= args.iter().flat_map(items).any(|option| option.name() == Some("export_all"));
+            "compile" => self.compile_options(args, line),
+            "on_load" => {
+                for (fname, _) in args.iter().flat_map(items).filter_map(exported) {
+                    let index = self.sink.call(fname.to_string(), line);
+                    self.w.buf.clear();
+                    let _ = write!(self.w.buf, "[\"x\",{line},[\"c\",{index},0,[]]]");
+                    self.sink.event(&self.w.buf);
+                }
             }
             "behaviour" | "behavior" => first.into_iter().for_each(|module| self.uses(module, line)),
             "include" | "include_lib" => {
@@ -245,6 +276,57 @@ impl<S: Sink> Pass<'_, '_, S> {
         }
     }
 
+    /// `-compile(export_all)`, `-compile({parse_transform, Mod})`, and nested option lists.
+    fn compile_options(&mut self, options: &[Expr<'_>], line: u32) {
+        for option in options {
+            let option = option.bare();
+            if option.name() == Some("export_all") {
+                self.w.open = true;
+            } else if let Node::List(inner) = &option.node {
+                if let [first, second] = inner.as_slice() {
+                    if first.name() == Some("parse_transform") {
+                        if let Node::Atom(module) = &second.bare().node {
+                            self.uses(module, line);
+                            continue;
+                        }
+                    }
+                }
+                self.compile_options(inner, line);
+            }
+        }
+    }
+
+    /// Expressions evaluated while matching a pattern: binary segment sizes
+    /// (`<<Name:Size/binary>>`) and map pattern keys (`#{Key := Val}`).
+    fn pattern_reads(&mut self, pattern: &Expr<'_>) {
+        match &pattern.node {
+            Node::Binary(items) => {
+                for item in items {
+                    if let Some(size) = item.size_expr() {
+                        self.plain(size);
+                    }
+                    self.pattern_reads(item.sized());
+                }
+            }
+            Node::Record(_, items) => items.iter().for_each(|item| self.pattern_reads(item)),
+            Node::Pair(key, value) => {
+                self.plain(key);
+                self.pattern_reads(value);
+            }
+            Node::Merge(items) | Node::List(items) | Node::Group(items) => {
+                items.iter().for_each(|item| self.pattern_reads(item));
+            }
+            Node::Match(left, right) | Node::Remote(left, right) => {
+                self.pattern_reads(left);
+                self.pattern_reads(right);
+            }
+            Node::Call(callee, args) if matches!(callee.node, Node::Macro(_)) => {
+                args.iter().for_each(|arg| self.pattern_reads(arg));
+            }
+            _ => {}
+        }
+    }
+
     /// A call to `module:f` finds the module by its name, without an import.
     fn uses(&mut self, module: &str, line: u32) {
         if !self.w.used.contains(module) {
@@ -271,6 +353,14 @@ impl<S: Sink> Pass<'_, '_, S> {
         for (at, clause) in clauses.iter().enumerate() {
             self.fork(at, clauses.len() > 1);
             for (param, arg) in params.iter().zip(clause.args()) {
+                if let Node::Variable(name) = &arg.node {
+                    if name != "_" && name.as_ref() != param.as_str() {
+                        let value = if param == "_" { Cow::Borrowed("0") } else { Cow::Owned(atom(param)) };
+                        self.bind(&[name.as_ref()], &value, arg.line);
+                    }
+                    continue;
+                }
+                self.pattern_reads(arg);
                 let mut names = Vec::new();
                 arg.declared(&mut names);
                 names.retain(|name| *name != param.as_str());
@@ -338,6 +428,15 @@ impl<S: Sink> Pass<'_, '_, S> {
 
     /// `pattern = value`. One without a variable only compares.
     fn store(&mut self, pattern: &Expr<'_>, value: &str, line: u32) {
+        if let Node::Variable(name) = &pattern.node {
+            if name == "_" {
+                self.effect(value, line);
+            } else {
+                self.bind(&[name.as_ref()], value, line);
+            }
+            return;
+        }
+        self.pattern_reads(pattern);
         let mut names = Vec::new();
         pattern.declared(&mut names);
         match names.is_empty() {
@@ -347,13 +446,13 @@ impl<S: Sink> Pass<'_, '_, S> {
     }
 
     /// The clauses of a `case`, an `if` or a `receive`. Their values go to
-    /// `atoms`, or are events of their arm.
-    fn choose(&mut self, of: &Expr<'_>, clauses: &[Clause<'_>], line: u32, atoms: Option<&mut Vec<String>>) {
+    /// `self.w.atoms` when `collect` is true, or are events of their arm.
+    fn choose(&mut self, of: &Expr<'_>, clauses: &[Clause<'_>], line: u32, collect: bool) {
         let value = self.merge(of);
-        self.arms(&value, clauses, line, atoms);
+        self.arms(&value, clauses, line, collect);
     }
 
-    fn arms(&mut self, value: &str, clauses: &[Clause<'_>], line: u32, mut atoms: Option<&mut Vec<String>>) {
+    fn arms(&mut self, value: &str, clauses: &[Clause<'_>], line: u32, collect: bool) {
         let mut names = Vec::new();
         clauses.iter().filter_map(|clause| clause.head.as_ref()).for_each(|head| head.declared(&mut names));
         if names.is_empty() {
@@ -361,44 +460,52 @@ impl<S: Sink> Pass<'_, '_, S> {
         }
         for (at, clause) in clauses.iter().enumerate() {
             self.fork(at, true);
-            self.arm(clause, value, atoms.as_deref_mut());
+            self.arm(clause, value, collect);
         }
         if !clauses.is_empty() {
             self.sink.event("[\"j\"]");
         }
     }
 
-    fn arm(&mut self, clause: &Clause<'_>, value: &str, atoms: Option<&mut Vec<String>>) {
+    fn arm(&mut self, clause: &Clause<'_>, value: &str, collect: bool) {
         if let Some(head) = &clause.head {
-            let mut names = Vec::new();
-            head.declared(&mut names);
-            if !names.is_empty() {
-                self.bind(&names, value, head.line);
+            if let Node::Variable(name) = &head.node {
+                if name != "_" {
+                    self.bind(&[name.as_ref()], value, head.line);
+                }
+            } else {
+                self.pattern_reads(head);
+                let mut names = Vec::new();
+                head.declared(&mut names);
+                if !names.is_empty() {
+                    self.bind(&names, value, head.line);
+                }
             }
         }
         clause.tests.iter().for_each(|test| self.plain(test));
         if let Some(body) = &clause.body {
-            self.read(body, atoms);
+            self.read(body, collect);
         }
     }
 
-    fn read(&mut self, body: &Expr<'_>, atoms: Option<&mut Vec<String>>) {
-        match atoms {
-            Some(atoms) => self.value(body, atoms),
-            None => self.statement(body),
+    fn read(&mut self, body: &Expr<'_>, collect: bool) {
+        if collect {
+            self.value(body);
+        } else {
+            self.statement(body);
         }
     }
 
-    fn attempt(&mut self, parts: &Try<'_>, mut atoms: Option<&mut Vec<String>>) {
+    fn attempt(&mut self, parts: &Try<'_>, collect: bool) {
         self.sink.event("[\"b\"]");
         if parts.arms.is_empty() {
-            self.read(&parts.body, atoms.as_deref_mut());
+            self.read(&parts.body, collect);
         } else {
-            self.choose(&parts.body, &parts.arms, parts.body.line, atoms.as_deref_mut());
+            self.choose(&parts.body, &parts.arms, parts.body.line, collect);
         }
         for handler in &parts.handlers {
             self.sink.event("[\"e\"]");
-            self.arm(handler, "0", atoms.as_deref_mut());
+            self.arm(handler, "0", collect);
         }
         if let Some(last) = &parts.last {
             self.sink.event("[\"e\"]");
@@ -408,65 +515,89 @@ impl<S: Sink> Pass<'_, '_, S> {
     }
 
     fn merge(&mut self, expr: &Expr<'_>) -> Cow<'static, str> {
-        let mut atoms = Vec::new();
-        self.value(expr, &mut atoms);
-        merged_erl(atoms)
+        let base = self.w.atoms.len();
+        self.value(expr);
+        merged_erl_tail(&mut self.w.atoms, base)
     }
 
     /// Reads an expression for its value: what it names, in order. What it does
     /// on the way there is written first.
-    fn value(&mut self, expr: &Expr<'_>, atoms: &mut Vec<String>) {
+    fn value(&mut self, expr: &Expr<'_>) {
         match &expr.node {
             Node::Constant | Node::Number(_) | Node::Text(_) | Node::Atom(_) => {}
             Node::Variable(name) if name == "_" => {}
-            Node::Macro(name) if PREDEFINED.contains(&name.as_ref()) => {}
-            Node::Variable(name) | Node::Macro(name) => atoms.push(atom(name)),
+            Node::Macro(name) if is_predefined(name) => {}
+            Node::Variable(name) | Node::Macro(name) => self.w.atoms.push(atom(name)),
             Node::Merge(items) | Node::List(items) | Node::Group(items) | Node::Binary(items) => {
-                items.iter().for_each(|item| self.value(item, atoms));
+                items.iter().for_each(|item| self.value(item));
             }
             Node::Comprehension(results, parts) => {
                 parts.iter().for_each(|part| self.part(part));
-                results.iter().for_each(|result| self.value(result, atoms));
+                results.iter().for_each(|result| self.value(result));
             }
             Node::Record(base, items) => {
-                base.iter().for_each(|base| self.value(base, atoms));
-                items.iter().for_each(|item| self.value(item, atoms));
+                base.iter().for_each(|base| self.value(base));
+                items.iter().for_each(|item| self.value(item));
             }
             Node::Field(base, field) => match &base.bare().node {
                 Node::Variable(name) => {
-                    let mut path = String::with_capacity(name.len() + 1 + field.len());
-                    path.push_str(name);
-                    path.push('.');
-                    path.push_str(field);
-                    atoms.push(atom(&path));
+                    let mut out = String::with_capacity(name.len() + field.len() + 10);
+                    out.push_str("[\"n\",");
+                    if name.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+                        && field.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+                    {
+                        out.push('"');
+                        out.push_str(name);
+                        out.push('.');
+                        out.push_str(field);
+                        out.push_str("\"]");
+                    } else {
+                        let mut path = String::with_capacity(name.len() + 1 + field.len());
+                        path.push_str(name);
+                        path.push('.');
+                        path.push_str(field);
+                        push_string(&mut out, &path);
+                        out.push(']');
+                    }
+                    self.w.atoms.push(out);
                 }
-                _ => self.value(base, atoms),
+                _ => self.value(base),
             },
             Node::Remote(left, right) | Node::Pair(left, right) | Node::Generator(left, right) => {
-                self.value(left, atoms);
-                self.value(right, atoms);
+                self.value(left);
+                self.value(right);
             }
-            Node::Call(callee, args) => self.called(callee, args, atoms),
+            Node::Call(callee, args) => self.called(callee, args),
             Node::Match(pattern, value) => {
+                if let Node::Variable(name) = &pattern.node {
+                    if name == "_" {
+                        return self.value(value);
+                    }
+                    let value = self.merge(value);
+                    self.bind(&[name.as_ref()], &value, expr.line);
+                    self.w.atoms.push(atom(name));
+                    return;
+                }
+                self.pattern_reads(pattern);
                 let mut names = Vec::new();
                 pattern.declared(&mut names);
                 if names.is_empty() {
-                    return self.value(value, atoms);
+                    return self.value(value);
                 }
                 let value = self.merge(value);
                 self.bind(&names, &value, expr.line);
-                atoms.extend(names.iter().map(|name| atom(name)));
+                self.w.atoms.extend(names.iter().map(|name| atom(name)));
             }
             Node::Body(items) => {
                 if let Some((last, before)) = items.split_last() {
                     before.iter().for_each(|item| self.statement(item));
-                    self.value(last, atoms);
+                    self.value(last);
                 }
             }
-            Node::Case(of, clauses) => self.choose(of, clauses, expr.line, Some(atoms)),
-            Node::Try(parts) => self.attempt(parts, Some(atoms)),
-            Node::Fun(clauses) => self.closure(clauses, expr, atoms),
-            Node::Refer(name) => self.refer(name, atoms),
+            Node::Case(of, clauses) => self.choose(of, clauses, expr.line, true),
+            Node::Try(parts) => self.attempt(parts, true),
+            Node::Fun(clauses) => self.closure(clauses, expr),
+            Node::Refer(name) => self.refer(name),
             Node::Function(_) | Node::Attribute(..) => self.statement(expr),
         }
     }
@@ -478,6 +609,8 @@ impl<S: Sink> Pass<'_, '_, S> {
             Node::Generator(pattern, list) => {
                 let value = self.merge(list);
                 if let Node::Pair(key, val) = &pattern.bare().node {
+                    self.pattern_reads(key);
+                    self.pattern_reads(val);
                     let mut names = Vec::new();
                     key.declared(&mut names);
                     val.declared(&mut names);
@@ -496,11 +629,11 @@ impl<S: Sink> Pass<'_, '_, S> {
 
     /// One expression belongs to the function around it; more is a function of
     /// its own.
-    fn closure(&mut self, clauses: &[Clause<'_>], expr: &Expr<'_>, atoms: &mut Vec<String>) {
+    fn closure(&mut self, clauses: &[Clause<'_>], expr: &Expr<'_>) {
         let name = clauses.first().and_then(Clause::name);
         if let ([Clause { tests, body: Some(body), .. }], None) = (clauses, name) {
             if let Some(result) = single(body).filter(|_| tests.is_empty()) {
-                return self.value(result, atoms);
+                return self.value(result);
             }
         }
         if clauses.is_empty() {
@@ -510,17 +643,17 @@ impl<S: Sink> Pass<'_, '_, S> {
     }
 
     /// `fun f/1`, `fun m:f/1`
-    fn refer(&mut self, name: &Expr<'_>, atoms: &mut Vec<String>) {
+    fn refer(&mut self, name: &Expr<'_>) {
         match &name.node {
-            Node::Atom(name) => atoms.push(atom(name)),
+            Node::Atom(name) => self.w.atoms.push(atom(name)),
             Node::Remote(module, function) => match function.name() {
                 Some(function) => {
                     let (path, _) = self.path(module, function, name.line);
-                    atoms.push(atom(&path));
+                    self.w.atoms.push(atom(&path));
                 }
-                None => self.value(name, atoms),
+                None => self.value(name),
             },
-            _ => self.value(name, atoms),
+            _ => self.value(name),
         }
     }
 
@@ -551,10 +684,41 @@ impl<S: Sink> Pass<'_, '_, S> {
         }
     }
 
-    fn called(&mut self, callee: &Expr<'_>, args: &[Expr<'_>], atoms: &mut Vec<String>) {
+    fn called(&mut self, callee: &Expr<'_>, args: &[Expr<'_>]) {
         let callee = callee.bare();
         let (path, receiver, line) = match (&callee.node, callee.name()) {
             (_, Some(name)) => (name.to_string(), Cow::Borrowed("0"), callee.line),
+            // `Mod:Fun(Args)` where `Fun` is a runtime variable: record module use
+            // and read `Mod`, `Fun`, and `Args` instead of emitting a fake static callee.
+            (Node::Remote(module, function), _) if matches!(function.bare().node, Node::Variable(_)) => {
+                let resolved = match &module.bare().node {
+                    Node::Atom(name) => {
+                        if self.w.module.as_deref() != Some(name.as_ref()) {
+                            self.uses(name, callee.line);
+                        }
+                        true
+                    }
+                    Node::Macro(name) if name == "MODULE" => true,
+                    Node::Macro(name) => match self.w.macros.get(name.as_ref()) {
+                        Some(MacroTarget::SelfModule) => true,
+                        Some(MacroTarget::Module(target)) => {
+                            let target = target.clone();
+                            if self.w.module.as_deref() != Some(target.as_str()) {
+                                self.uses(&target, callee.line);
+                            }
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !resolved {
+                    self.value(module);
+                }
+                self.value(function);
+                args.iter().for_each(|arg| self.value(arg));
+                return;
+            }
             (Node::Remote(module, function), _) if function.name().is_some() => {
                 let (path, resolved) = self.path(module, function.name().unwrap_or_default(), callee.line);
                 let recv = if resolved { Cow::Borrowed("0") } else { self.merge(module) };
@@ -562,8 +726,8 @@ impl<S: Sink> Pass<'_, '_, S> {
             }
             // `(f(X))(Y)`: what is called has no name to follow.
             _ => {
-                self.value(callee, atoms);
-                args.iter().for_each(|arg| self.value(arg, atoms));
+                self.value(callee);
+                args.iter().for_each(|arg| self.value(arg));
                 return;
             }
         };
@@ -578,6 +742,6 @@ impl<S: Sink> Pass<'_, '_, S> {
             out.push_str(&val);
         }
         out.push_str("]]");
-        atoms.push(out);
+        self.w.atoms.push(out);
     }
 }
