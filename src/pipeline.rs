@@ -6181,12 +6181,38 @@ fn mask_eex_template(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Decodes UTF-16LE (`FF FE`, excluding UTF-32LE `FF FE 00 00`) or UTF-16BE
+/// (`FE FF`) BOM-prefixed sources into UTF-8 so both readers see source text
+/// rather than NUL-interleaved bytes.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn decode_utf16_bom(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (le, body) = if bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        (true, &bytes[2..])
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (false, &bytes[2..])
+    } else {
+        return None;
+    };
+    if body.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|pair| if le { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) })
+        .collect();
+    String::from_utf16(&units).ok().map(String::into_bytes)
+}
+
 #[cfg(all(feature = "deep", feature = "parser"))]
 fn parse_source_untimed(bytes: &[u8], path: &str, language: &'static Language) -> Facts {
     use gate::deep_integration::{self, Lang};
 
     let mode = deep_run::get();
     deep_run::enter(path);
+    let utf16_decoded = (language.tag == "PAS")
+        .then(|| decode_utf16_bom(bytes))
+        .flatten();
+    let bytes = utf16_decoded.as_deref().unwrap_or(bytes);
     if mode == PathMode::Lexer {
         deep_run::record(path, deep_run::Taken::default());
         return parser::parse(bytes, language);
@@ -6623,5 +6649,47 @@ mod eex_template_tests {
         assert!(mask_eex_template(b"foo <%# unclosed").is_none());
         assert!(mask_eex_template(b"foo <%!-- unclosed").is_none());
         assert!(mask_eex_template(b"foo <%% unclosed").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "deep", feature = "parser"))]
+mod pascal_utf16_tests {
+    use super::{decode_utf16_bom, loses_in};
+    use crate::deep_facts;
+    use crate::deep_integration::{self, Lang};
+    use crate::langs;
+    use crate::parser;
+
+    fn encode_utf16(text: &str, le: bool) -> Vec<u8> {
+        let mut out = if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if le { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_utf16le_and_utf16be_pascal_with_zero_errors_and_losses() {
+        let src = "program UnicodeEncoded;\r\nuses\r\n  System, Classes;\r\n\r\nbegin\r\n  writeln('Hello');\r\nend.\r\n";
+        let language = langs::by_content("pas", src.as_bytes()).expect("Pascal language");
+        for le in [true, false] {
+            let encoded = encode_utf16(src, le);
+            let decoded = decode_utf16_bom(&encoded).expect("valid UTF-16 BOM");
+            let cst = deep_integration::parse_file(&decoded, Lang::Pascal).expect("CST");
+            assert_eq!(cst.errors, 0, "expected 0 CST errors for UTF-16 (le={le})");
+            let lexer = parser::parse(&decoded, language);
+            let deep = deep_facts::extract(&decoded, &cst, Lang::Pascal);
+            let verdict = loses_in(&lexer, &deep, std::str::from_utf8(&decoded).unwrap());
+            assert!(!verdict.lost(), "unexpected loss for UTF-16 (le={le}): {verdict:?}");
+            assert!(deep.imports.iter().any(|imp| imp.module == "system"));
+            assert!(deep.imports.iter().any(|imp| imp.module == "classes"));
+        }
+    }
+
+    #[test]
+    fn ignores_utf8_and_utf32le_bom() {
+        assert!(decode_utf16_bom(b"program Plain; begin end.").is_none());
+        assert!(decode_utf16_bom(&[0xFF, 0xFE, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00]).is_none());
+        assert!(decode_utf16_bom(&[0xFF, 0xFE, 0x70]).is_none());
     }
 }
