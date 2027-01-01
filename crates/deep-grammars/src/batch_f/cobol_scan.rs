@@ -152,6 +152,62 @@ fn number_end(line: &[u8], at: usize) -> usize {
     end
 }
 
+/// Continues a numeric literal across a `-` continuation line, including a
+/// split decimal point (e.g. `999` / `- .` / `- 777`) or exponent.
+fn number_cont_end(code: &[u8], at: usize, prev: &[u8]) -> usize {
+    let has_dot = prev.contains(&b'.');
+    let has_exp = prev.iter().any(|b| matches!(b, b'E' | b'e'));
+    let mut end = at;
+    if !has_dot && !has_exp && code.get(end) == Some(&b'.') {
+        let after = end + 1;
+        if code.get(after).is_some_and(u8::is_ascii_digit) || code[after..].iter().all(u8::is_ascii_whitespace) {
+            end = digits(code, after);
+        } else {
+            return at;
+        }
+    } else if code.get(end).is_some_and(u8::is_ascii_digit) {
+        end = digits(code, end);
+        if !has_dot && !has_exp && matches!(code.get(end), Some(b'.' | b',')) {
+            let after = digits(code, end + 1);
+            if after > end + 1 {
+                end = after;
+            }
+        }
+    } else if has_exp || !matches!(code.get(end), Some(b'E' | b'e')) {
+        return at;
+    }
+    if !has_exp && matches!(code.get(end), Some(b'E' | b'e')) {
+        let sign = usize::from(matches!(code.get(end + 1), Some(b'+' | b'-')));
+        let after = digits(code, end + 1 + sign);
+        if after > end + 1 + sign {
+            end = after;
+        }
+    }
+    end
+}
+
+fn is_number_text(text: &[u8]) -> bool {
+    let mut i = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while i < text.len() {
+        match text[i] {
+            b'0'..=b'9' => saw_digit = true,
+            b'.' if !saw_dot => saw_dot = true,
+            b'E' | b'e' if saw_digit => {
+                i += 1;
+                if matches!(text.get(i), Some(b'+' | b'-')) {
+                    i += 1;
+                }
+                return i < text.len() && text[i..].iter().all(u8::is_ascii_digit);
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    saw_digit
+}
+
 /// The end of the picture at `at`, `X(10).99.`: all up to a blank, without the
 /// period of the sentence.
 fn picture_end(line: &[u8], at: usize) -> usize {
@@ -211,15 +267,19 @@ impl Scanner<'_> {
         }
     }
 
-    /// `-   REST`: the rest of the last word of the line before.
+    /// `-   REST`: the rest of the last word or number of the line before.
     fn go_on(&mut self, line: Line) {
         let code = &self.src[..line.to];
         let at = line.from + code[line.from..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
-        let (word, picture) = (word_end(code, at, true), picture_end(code, at));
         let Some(last) = self.scan.pieces.last_mut() else { return };
         let end = match last.sort {
-            Sort::Word | Sort::Number => word,
-            Sort::Picture => picture,
+            Sort::Word => word_end(code, at, true),
+            Sort::Number => {
+                let prev = self.scan.joined.get(&last.start).map_or(&self.src[last.start..last.end], Vec::as_slice);
+                let num = number_cont_end(code, at, prev);
+                if num > at { num } else { word_end(code, at, true) }
+            }
+            Sort::Picture => picture_end(code, at),
             _ => return,
         };
         if end <= at {
@@ -230,7 +290,7 @@ impl Scanner<'_> {
         last.end = end;
         last.sort = match last.sort {
             Sort::Picture => Sort::Picture,
-            _ if text.iter().all(u8::is_ascii_digit) => Sort::Number,
+            _ if is_number_text(text) => Sort::Number,
             _ => Sort::Word,
         };
         let word = known(text).filter(|_| last.sort == Sort::Word);
