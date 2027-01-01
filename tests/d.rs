@@ -233,3 +233,91 @@ void qualified() { auto q = new pkg.Box(1); q.volume(3); }
         r#""caller":"defaults.d:qualified","callee":"defaults.d:Box.volume""#,
     ]);
 }
+
+#[test]
+fn cross_file_inheritance_and_constructors_bind_inherited_methods() {
+    let base = r##"module base_mod;
+class Grand {
+    void root() {}
+}
+class Base : Grand {
+    this(int x) {}
+    void baseMethod() {}
+}
+"##;
+    let reexport = "module reexport;\npublic import base_mod;\n";
+    let sub = r##"module sub_mod;
+import reexport;
+class Child : Base {
+    this() { super(1); }
+    void own() {
+        baseMethod();
+        root();
+        this.baseMethod();
+    }
+}
+"##;
+    let caller = r##"module caller_mod;
+import sub_mod;
+void useChild(Child c) {
+    c.baseMethod();
+    c.root();
+}
+"##;
+    let bound = record(&[
+        ("caller_mod.d", caller),
+        ("sub_mod.d", sub),
+        ("reexport.d", reexport),
+        ("base_mod.d", base),
+    ]);
+    holds(&bound, &[
+        r#""caller":"sub_mod.d:Child.this","callee":"base_mod.d:Base.this""#,
+        r#""caller":"sub_mod.d:Child.own","callee":"base_mod.d:Base.baseMethod","line":6"#,
+        r#""caller":"sub_mod.d:Child.own","callee":"base_mod.d:Grand.root","line":7"#,
+        r#""caller":"sub_mod.d:Child.own","callee":"base_mod.d:Base.baseMethod","line":8"#,
+        r#""caller":"caller_mod.d:useChild","callee":"base_mod.d:Base.baseMethod","line":4"#,
+        r#""caller":"caller_mod.d:useChild","callee":"base_mod.d:Grand.root","line":5"#,
+    ]);
+}
+
+#[test]
+fn super_method_calls_resolve_across_files() {
+    let parent = "module parent_mod;\nclass Parent { void render() {} }\n";
+    let derived = r##"module derived_mod;
+import parent_mod;
+class Derived : Parent {
+    override void render() { super.render(); }
+}
+"##;
+    let bound = record(&[("derived_mod.d", derived), ("parent_mod.d", parent)]);
+    holds(&bound, &[
+        r#""caller":"derived_mod.d:Derived.render","callee":"parent_mod.d:Parent.render","line":4,"kind":"call","tag":"EXTRACTED","strategy":"super""#,
+        r#""caller":"derived_mod.d:Derived.render","callee":"parent_mod.d:Parent.render","line":4,"kind":"inherit","tag":"EXTRACTED","strategy":"override""#,
+    ]);
+}
+
+#[test]
+fn declared_return_types_and_uppercase_functions_bind_methods() {
+    let body = r##"struct Box {
+    int open() { return 1; }
+    Box next() { return this; }
+}
+Box makeBox() { return Box(); }
+Box UPPERCASEFactory() { return Box(); }
+void useRet() {
+    auto a = makeBox();
+    a.open();
+    auto b = UPPERCASEFactory();
+    b.open();
+    auto c = a.next();
+    c.open();
+}
+"##;
+    let bound = record(&[("ret_mod.d", body)]);
+    holds(&bound, &[
+        r#""caller":"ret_mod.d:useRet","callee":"ret_mod.d:Box.open","line":9"#,
+        r#""caller":"ret_mod.d:useRet","callee":"ret_mod.d:Box.open","line":11"#,
+        r#""caller":"ret_mod.d:useRet","callee":"ret_mod.d:Box.next","line":12"#,
+        r#""caller":"ret_mod.d:useRet","callee":"ret_mod.d:Box.open","line":13"#,
+    ]);
+}
