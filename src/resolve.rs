@@ -3231,6 +3231,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return only.map_or(Outcome::Unknown, |row| bound(row, Tag::Inferred, "this-member", false));
         } else if let Some(row) = self.method(file, owner, name, 0) {
             return bound(row, Tag::Extracted, "same-file", false);
+        } else if let Some((_, target)) = facts.vars.iter().find(|(var, _)| var.strip_prefix("alias ") == Some(path)) {
+            if let Some(row) = self.lua_symbol(file, target, 0) {
+                return bound(row, Tag::Extracted, "same-file", row.kind == KIND_CLASS);
+            }
         }
         if let Some(outcome) = self.imported(path, file, facts) {
             return outcome;
@@ -3245,6 +3249,20 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return Outcome::Unknown;
         }
         let Some((_, held)) = facts.vars.iter().find(|(var, _)| var == owner) else { return Outcome::Unknown };
+        if let Some(callee) = held.strip_prefix("call ") {
+            if let Some(Outcome::Bound(maker)) = self.imported(callee, file, facts) {
+                let target_file = maker.row.file;
+                let target_id = self.index.id(&maker.row);
+                let target_key = target_id.rsplit_once(':').map(|(_, k)| k).unwrap_or("");
+                let vars = self.source.vars_of(target_file);
+                if let Some((_, ret_class)) = vars.iter().find(|(var, _)| var.strip_prefix("returns ") == Some(target_key)) {
+                    if let Some(row) = self.method(target_file, ret_class, name, 0) {
+                        return bound(row, Tag::Inferred, "typed-variable", false);
+                    }
+                }
+            }
+            return Outcome::Unknown;
+        }
         let found = self.method(file, held, name, 0).map(|row| bound(row, Tag::Inferred, "typed-variable", false));
         match found.or_else(|| self.imported(&format!("{held}.{name}"), file, facts)) {
             Some(Outcome::Bound(found)) => bound(found.row, Tag::Inferred, "typed-variable", false),
@@ -3309,13 +3327,31 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 None => self.handed_on(file, "default", &[], depth).or(class.map(|row| (row, true))),
             };
         };
-        if let Some(row) = self.method(file, &path(owners), last, depth) {
+        let method_row = if owners.is_empty() {
+            if table.is_empty() { None } else { self.method(file, &table, last, depth) }
+        } else {
+            self.method(file, &path(owners), last, depth)
+        };
+        if let Some(row) = method_row {
             return Some((row, false));
         }
         if owners.is_empty() {
             if let Some(row) = self.index.named_in(file, hash(last)).find(|row| row.owner == 0 && row.visibility == VIS_PUBLIC) {
                 return Some((*row, row.kind == KIND_CLASS));
             }
+        }
+        let vars = self.source.vars_of(file);
+        if !vars.is_empty() {
+            let joined = if names.len() == 1 { None } else { Some(names.join(".")) };
+            let lookup = joined.as_deref().unwrap_or(last);
+            if let Some((_, target)) = vars.iter().find(|(var, _)| var.strip_prefix("export ") == Some(lookup)) {
+                if let Some(row) = self.lua_symbol(file, target, depth) {
+                    return Some((row, row.kind == KIND_CLASS));
+                }
+            }
+        }
+        if self.source.imports_of(file).is_empty() {
+            return None;
         }
         for at in (1..=names.len()).rev() {
             let name = names[..at].join(".");
@@ -3326,6 +3362,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         self.handed_on(file, "default", names, depth)
+    }
+
+    /// Resolves a Lua symbol key (`f` or `M.f`) within `file`.
+    fn lua_symbol(&mut self, file: u32, key: &str, depth: usize) -> Option<Row> {
+        match key.rsplit_once('.') {
+            Some((owner, name)) => self.method(file, owner, name, depth),
+            None => self.index.top_level(file, hash(key)),
+        }
     }
 
     /// `names` in what `file` itself requires as `alias`.

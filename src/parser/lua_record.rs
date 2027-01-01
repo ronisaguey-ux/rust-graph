@@ -14,6 +14,7 @@ use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 
 /// The name of the function or the table that a file returns without one.
 const RETURNED: &str = "default";
@@ -102,12 +103,18 @@ struct Tables {
     /// The functions that others can use: the one that is returned, and those
     /// that are in the table that is, under their own names.
     shown: HashSet<String>,
-    /// The functions that are in any table under their own names, and it.
-    kept: Vec<(String, String)>,
+    /// The functions defined in this file, by their full key (`f`, `M.f`).
+    functions: HashSet<String>,
+    /// Table fields that store a named value: `(table, key, target)`.
+    kept: Vec<(String, String, String)>,
+    /// Renamed exports on the returned table: `exported_path -> target_key`.
+    exports: BTreeMap<String, Option<String>>,
+    /// Renamed aliases on any named table: `table.key -> target_key`.
+    aliases: BTreeMap<String, Option<String>>,
     /// The metatables that each function returns.
     returns: HashMap<String, Vec<String>>,
     /// The table that each function returning an object makes.
-    makers: HashMap<String, String>,
+    makers: BTreeMap<String, String>,
 }
 
 impl Tables {
@@ -128,8 +135,24 @@ impl Tables {
         }
         tables.learn_makers();
         let kept = std::mem::take(&mut tables.kept);
-        let shown: Vec<String> = kept.into_iter().filter(|(table, _)| tables.is_shown(table)).map(|(_, name)| name).collect();
-        tables.shown.extend(shown);
+        for (table, key, target) in kept {
+            let shown = tables.is_shown(&table);
+            if key == target {
+                if shown {
+                    tables.shown.insert(target);
+                }
+            } else if tables.functions.contains(&target) {
+                if shown {
+                    tables.shown.insert(target.clone());
+                    if let Some(export_path) = tables.export_path(&table, &key) {
+                        record_unique(&mut tables.exports, export_path, &target);
+                    }
+                }
+                if table != RETURNED {
+                    record_unique(&mut tables.aliases, format!("{table}.{key}"), &target);
+                }
+            }
+        }
         tables
     }
 
@@ -148,10 +171,21 @@ impl Tables {
         }
     }
 
-    /// `a = a` in a table.
+    /// `a = b` in a table: same-name or renamed function export/alias.
     fn keep(&mut self, table: &str, name: &str, value: &Expr) {
-        if matches!(&value.node, Node::Name(function) if function == name) {
-            self.kept.push((table.to_string(), name.to_string()));
+        if let Some(target) = path(value) {
+            self.kept.push((table.to_string(), name.to_string(), target));
+        }
+    }
+
+    /// Relative path under the returned table for `table.key`, if `table` is shown.
+    fn export_path(&self, table: &str, key: &str) -> Option<String> {
+        let returned = self.returned.as_deref()?;
+        let rest = table.strip_prefix(returned)?;
+        if rest.is_empty() {
+            Some(key.to_string())
+        } else {
+            rest.strip_prefix('.').map(|sub| format!("{sub}.{key}"))
         }
     }
 
@@ -291,6 +325,7 @@ impl Tables {
         for (field, value) in fields(table) {
             if is_function(value) {
                 self.owners.insert(name.clone());
+                self.functions.insert(format!("{name}.{field}"));
             }
             self.keep(&name, field, value);
             if let Some(inner) = literal(value) {
@@ -303,6 +338,7 @@ impl Tables {
         match &expr.node {
             Node::Routine(routine) => {
                 if let Some(name) = &routine.name {
+                    self.functions.insert(name.clone());
                     self.record_routine(name, routine);
                 }
                 let around = routine.name.as_ref().and_then(|name| name.rsplit_once('.')).map(|(around, _)| around);
@@ -313,6 +349,7 @@ impl Tables {
             }
             Node::Assign(target, value, _) => {
                 if let (Some(name), Node::Routine(routine)) = (path(target), &value.node) {
+                    self.functions.insert(name.clone());
                     if routine.name.is_none() {
                         self.record_routine(&name, routine);
                     }
@@ -390,6 +427,8 @@ pub(crate) struct Writer<'s, S: Sink> {
     types: BTreeMap<String, Option<String>>,
     /// The module each name stands for.
     modules: HashMap<String, String>,
+    /// Local names bound to a member of a required module (`local f = mod.f`).
+    imported_fns: HashSet<String>,
     /// The table whose function is read.
     class: String,
     /// How many functions are around what is read.
@@ -407,13 +446,28 @@ impl<'s, S: Sink> Writer<'s, S> {
             declared: HashSet::new(),
             types: BTreeMap::new(),
             modules: HashMap::new(),
+            imported_fns: HashSet::new(),
             class: String::new(),
             within: 0,
             handed: None,
         };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
-        writer.sink.facts().vars.extend(known);
+        let vars = &mut writer.sink.facts().vars;
+        vars.extend(known);
+        for (export, target) in writer.tables.exports {
+            if let Some(target) = target {
+                vars.push((format!("export {export}"), target));
+            }
+        }
+        for (alias, target) in writer.tables.aliases {
+            if let Some(target) = target {
+                vars.push((format!("alias {alias}"), target));
+            }
+        }
+        for (maker, class) in writer.tables.makers {
+            vars.push((format!("returns {maker}"), class));
+        }
     }
 
     /// Reads an expression for its events.
@@ -497,11 +551,24 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        let mut event = String::with_capacity(24 + value.len() + names.len() * 12);
+        let _ = write!(event, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                event.push(',');
+            }
+            event.push_str(&quoted(name));
+        }
+        let _ = write!(event, "],{value},{}]", u8::from(weak));
+        self.sink.event(&event);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
+        match &expr.node {
+            Node::Constant | Node::Text(_) => return "0".to_string(),
+            Node::Name(name) | Node::Declared(_, name) => return atom(name),
+            _ => {}
+        }
         let mut atoms = Vec::new();
         self.value(expr, &mut atoms);
         merged(atoms)
@@ -556,9 +623,18 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
-        let mut inner = Vec::new();
-        self.value(expr, &mut inner);
-        atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
+        let start = atoms.len();
+        self.value(expr, atoms);
+        let mut write = start;
+        for read in start..atoms.len() {
+            if atoms[read].starts_with("[\"c\"") {
+                if write != read {
+                    atoms.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        atoms.truncate(write);
     }
 
     fn branch(&mut self, arms: &[(Option<Expr>, Expr)]) {
@@ -637,7 +713,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         };
         self.declare(&owner, expr.line, expr.line);
         let class = if owner.is_empty() { self.class.clone() } else { owner.clone() };
-        let shown = expr.shown || if owner.is_empty() { self.tables.shown.contains(name) } else { self.tables.is_shown(&owner) };
+        let shown = expr.shown || if owner.is_empty() { self.tables.shown.contains(name) } else { self.tables.is_shown(&owner) || self.tables.shown.contains(path) };
         let class = std::mem::replace(&mut self.class, class);
         let handed = self.handed.take();
         self.within += 1;
@@ -695,16 +771,23 @@ impl<'s, S: Sink> Writer<'s, S> {
         } else {
             String::new()
         };
-        let values = args.iter().map(|arg| match &arg.node {
-            Node::Routine(routine) => {
-                let mut atoms = Vec::new();
-                self.closure(routine, &from, arg.line, &mut atoms);
-                merged(atoms)
+        let mut call_atom = String::with_capacity(24 + receiver.len() + args.len() * 12);
+        let _ = write!(call_atom, "[\"c\",{index},{receiver},[");
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                call_atom.push(',');
             }
-            _ => self.merge(arg),
-        });
-        let values = values.collect::<Vec<String>>();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+            match &arg.node {
+                Node::Routine(routine) => {
+                    let mut inner = Vec::new();
+                    self.closure(routine, &from, arg.line, &mut inner);
+                    call_atom.push_str(&merged(inner));
+                }
+                _ => call_atom.push_str(&self.merge(arg)),
+            }
+        }
+        call_atom.push_str("]]");
+        atoms.push(call_atom);
     }
 
     /// The module that a value is, and the one thing it picks from it.
@@ -736,7 +819,14 @@ impl<'s, S: Sink> Writer<'s, S> {
         }
         let class = [".new", ".init", ".create"].iter().find_map(|maker| callee.strip_suffix(maker)).unwrap_or(&callee);
         let required = matches!(&value.node, Node::Call(callee, _) if matches!(&callee.node, Node::Member(base, ..) if matches!(base.node, Node::Import(_))));
-        (required || self.tables.owners.contains(class) || self.modules.contains_key(class)).then(|| class.to_string())
+        if required || self.tables.owners.contains(class) || self.modules.contains_key(class) {
+            return Some(class.to_string());
+        }
+        let head = callee.split('.').next().unwrap_or("");
+        if self.modules.contains_key(head) || self.imported_fns.contains(&callee) {
+            return Some(format!("call {callee}"));
+        }
+        None
     }
 
     fn typed(&mut self, name: &str, class: Option<String>) {
@@ -758,6 +848,8 @@ impl<'s, S: Sink> Writer<'s, S> {
                 self.link(expr.line, &module, &picked, &name);
                 if picked.is_empty() {
                     self.modules.insert(name.clone(), module);
+                } else {
+                    self.imported_fns.insert(name.clone());
                 }
                 if required(value) {
                     return;
@@ -814,4 +906,12 @@ fn params_of(routine: &Routine) -> Vec<String> {
     let mut names = Vec::new();
     routine.params.iter().for_each(|param| param.names(&mut names));
     names
+}
+
+/// Records `key -> target` unless `key` is bound to more than one target.
+fn record_unique(map: &mut BTreeMap<String, Option<String>>, key: String, target: &str) {
+    let slot = map.entry(key).or_insert_with(|| Some(target.to_string()));
+    if slot.as_deref() != Some(target) {
+        *slot = None;
+    }
 }
