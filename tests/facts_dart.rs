@@ -225,3 +225,87 @@ typedef Legacy(int x);
     ];
     both("typedefs", body, &facts, &[r#""name":"Callback""#, r#""name":"Builder""#, r#""name":"Pair""#, r#""name":"Legacy""#]);
 }
+
+#[test]
+fn a_hide_clause_blocks_hidden_names_from_imports() {
+    let files = [
+        (
+            "a.dart",
+            r#"import "lib.dart" hide secret, SecretBox;
+import "lib.dart" as pref hide secret;
+void main(SecretBox box) {
+  openFn();
+  secret();
+  pref.openFn();
+  pref.secret();
+  box.ping();
+}
+"#,
+        ),
+        (
+            "lib.dart",
+            "void openFn() {}\nvoid secret() {}\nclass SecretBox { void ping() {} }\n",
+        ),
+    ];
+    let facts = [
+        r#"["openFn",4,"lib.dart:openFn",null,0]"#,
+        r#"["secret",5,null,null,0]"#,
+        r#"["pref.openFn",6,"lib.dart:openFn",null,0]"#,
+        r#"["pref.secret",7,null,"lib.dart.secret",0]"#,
+        r#"["box.ping",8,null,null,0]"#,
+    ];
+    all("hide", &files, &facts, &[r#""callee":"lib.dart:secret""#, r#""callee":"lib.dart:SecretBox.ping""#]);
+}
+
+#[test]
+fn typed_vars_super_and_typedefs_follow_open_and_prefixed_imports() {
+    let files = [
+        (
+            "base.dart",
+            r#"class Controller {
+  Controller(int n);
+  void tap() {}
+  void dispose() {}
+}
+"#,
+        ),
+        (
+            "tester.dart",
+            r#"import "base.dart";
+class WidgetTester extends Controller {
+  WidgetTester() : super(1);
+  void pumpWidget() {}
+  @override
+  void dispose() { super.dispose(); }
+}
+"#,
+        ),
+        (
+            "barrel.dart",
+            "export \"tester.dart\";\n",
+        ),
+        (
+            "app.dart",
+            r#"import "barrel.dart";
+import "base.dart" as b;
+typedef AliasCtrl = b.Controller;
+void run(WidgetTester tester, b.Controller ctrl, AliasCtrl alias) {
+  tester.pumpWidget();
+  tester.tap();
+  ctrl.tap();
+  alias.tap();
+}
+"#,
+        ),
+    ];
+    let facts = [
+        r#"["super",3,"base.dart:Controller",null,0]"#,
+        r#"["super.dispose",6,"base.dart:Controller.dispose",null,0]"#,
+        r#""caller":"tester.dart:WidgetTester.dispose","callee":"base.dart:Controller.dispose""#,
+        r#"["tester.pumpWidget",5,"tester.dart:WidgetTester.pumpWidget",null,0]"#,
+        r#"["tester.tap",6,"base.dart:Controller.tap",null,0]"#,
+        r#"["ctrl.tap",7,"base.dart:Controller.tap",null,0]"#,
+        r#"["alias.tap",8,"base.dart:Controller.tap",null,0]"#,
+    ];
+    all("open_imports_and_super", &files, &facts, &[]);
+}
