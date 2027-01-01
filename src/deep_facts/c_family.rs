@@ -2654,32 +2654,62 @@ impl<'a> Walker<'a> {
         // designated array element in the corpus read as the bare constant the
         // value alone writes (musl's signal table, musl's `sizeprefix`).
         if self.kind(id) == "designated_index" {
-            let kids: Vec<u32> = self
-                .children(id)
-                .into_iter()
-                .filter(|&child| !self.is_layout(child) && self.kind(child) != "=")
-                .collect();
-            let suffix = *kids.iter().find(|&&child| self.kind(child) == "array_suffix")?;
-            // `[0 ... (N - 1)] = x` has an index at both ends.
-            let mut ends = self.children(suffix);
-            ends.retain(|&child| !self.is_layout(child) && self.kind(child) != "...");
-            let ends: Vec<String> = ends.into_iter().map(|child| self.form(child)).collect();
-            let index = if ends.len() > 1 { mixed(ends) } else { ends.into_iter().next()? };
-            let mut out = format!("[\"t\",[{index}]]");
-            let Some(&value) = kids.iter().find(|&&child| child != suffix) else { return Some(out) };
-            let form = self.form(value);
-            if form == "0" && !self.c_writes_a_constant(value) {
-                return Some(out);
+            let mut parts: Vec<String> = Vec::new();
+            let mut sep = NONE;
+            let mut cur = self.node(id).first_child;
+            while cur != NONE {
+                let kind = self.kind(cur);
+                if kind == "=" {
+                    sep = cur;
+                    break;
+                }
+                if kind == "array_suffix" {
+                    if let Some(index) = self.c_designator_index(cur) {
+                        parts.push(index);
+                    }
+                } else if kind == "identifier" {
+                    let bytes = self.text(cur);
+                    if !bytes.is_empty() {
+                        let key = String::from_utf8_lossy(bytes).into_owned();
+                        let mut name = String::with_capacity(key.len() + 8);
+                        name.push_str("[\"n\",");
+                        push_string(&mut name, &key);
+                        name.push(']');
+                        self.push_call_once(key, self.line(id));
+                        parts.push(name);
+                    }
+                }
+                cur = self.node(cur).next_sibling;
             }
-            out = format!("[\"m\",[{},{}]]", out, form);
-            return Some(out);
+            if parts.is_empty() {
+                return None;
+            }
+            if sep != NONE {
+                let mut cur = self.node(sep).next_sibling;
+                while cur != NONE {
+                    if !self.is_layout(cur) {
+                        let form = self.form(cur);
+                        if form != "0" || self.c_writes_a_constant(cur) {
+                            parts.push(form);
+                        }
+                        break;
+                    }
+                    cur = self.node(cur).next_sibling;
+                }
+            }
+            return Some(if parts.len() == 1 {
+                parts.into_iter().next().unwrap()
+            } else {
+                mixed(parts)
+            });
         }
         if self.kind(id) != "designated_field" {
             return None;
         }
-        // `.it_value.tv_sec = seconds` (C99) and `field: value` (GNU): the
-        // designator chains, and the one-pass reader keeps the chain as one
-        // dotted name - `m:[n:it_value.tv_sec,n:seconds]`.
+        // `.it_value.tv_sec = seconds` (C99), `.cat[LC_CTYPE] = &loc` (C99
+        // mixed designator chain), and `field: value` (GNU): keep dotted field
+        // chains as one name and preserve any chained `[index]` designators.
+        let mut parts: Vec<String> = Vec::new();
         let mut key = String::new();
         let mut sep = NONE;
         let mut cur = self.node(id).first_child;
@@ -2700,39 +2730,72 @@ impl<'a> Walker<'a> {
                         Err(_) => key.push_str(&String::from_utf8_lossy(bytes)),
                     }
                 }
+            } else if kind == "array_suffix" {
+                if !key.is_empty() {
+                    let mut name = String::with_capacity(key.len() + 8);
+                    name.push_str("[\"n\",");
+                    push_string(&mut name, &key);
+                    name.push(']');
+                    self.push_call_once(std::mem::take(&mut key), self.line(id));
+                    parts.push(name);
+                }
+                if let Some(index) = self.c_designator_index(cur) {
+                    parts.push(index);
+                }
             }
             cur = self.node(cur).next_sibling;
         }
-        if sep == NONE || key.is_empty() {
+        if !key.is_empty() {
+            let mut name = String::with_capacity(key.len() + 8);
+            name.push_str("[\"n\",");
+            push_string(&mut name, &key);
+            name.push(']');
+            self.push_call_once(key, self.line(id));
+            parts.push(name);
+        }
+        if sep == NONE || parts.is_empty() {
             return None;
         }
-        let mut name = String::with_capacity(key.len() + 8);
-        name.push_str("[\"n\",");
-        push_string(&mut name, &key);
-        name.push(']');
-        // `.x = 1` / `x: 1` names the field it initializes.
-        self.push_call_once(key, self.line(id));
-        let mut value = NONE;
         let mut cur = self.node(sep).next_sibling;
         while cur != NONE {
             if !self.is_layout(cur) {
-                value = cur;
+                let form = self.form(cur);
+                if form != "0" || self.c_writes_a_constant(cur) {
+                    parts.push(form);
+                }
                 break;
             }
             cur = self.node(cur).next_sibling;
         }
-        if value == NONE {
-            return Some(name);
+        Some(if parts.len() == 1 {
+            parts.into_iter().next().unwrap()
+        } else {
+            mixed(parts)
+        })
+    }
+
+    /// Reads an `array_suffix` designator (`[idx]` or GNU `[lo ... hi]`) as
+    /// `["t",[...]]` without allocating an intermediate child list.
+    fn c_designator_index(&mut self, suffix: u32) -> Option<String> {
+        let mut ends: Vec<String> = Vec::new();
+        let mut cur = self.node(suffix).first_child;
+        while cur != NONE {
+            if !self.is_layout(cur) && self.kind(cur) != "..." {
+                ends.push(self.form(cur));
+            }
+            cur = self.node(cur).next_sibling;
         }
-        let form = self.form(value);
-        if form == "0" && !self.c_writes_a_constant(value) {
-            return Some(name);
+        if ends.is_empty() {
+            return None;
         }
-        let mut out = String::with_capacity(name.len() + form.len() + 8);
-        out.push_str("[\"m\",[");
-        out.push_str(&name);
-        out.push(',');
-        out.push_str(&form);
+        let index = if ends.len() > 1 {
+            mixed(ends)
+        } else {
+            ends.into_iter().next().unwrap()
+        };
+        let mut out = String::with_capacity(index.len() + 8);
+        out.push_str("[\"t\",[");
+        out.push_str(&index);
         out.push_str("]]");
         Some(out)
     }
@@ -3448,6 +3511,19 @@ mod designated_initializer_tests {
         let events = module_events("static const char map[] = {\n\t[SIGHUP] = 1,\n\t[SIGINT] = 'a',\n};\n");
         assert!(events.contains("[\"t\",[[\"n\",\"SIGHUP\"]]]"), "{events}");
         assert!(events.contains("[\"m\",[[\"t\",[[\"n\",\"SIGINT\"]]],0]]"), "{events}");
+    }
+
+    #[test]
+    fn a_chained_mixed_designator_keeps_field_index_and_value() {
+        let events = module_events("const struct loc l = {\n\t.cat[LC_CTYPE] = &utf8,\n};\n");
+        assert!(events.contains("[\"n\",\"cat\"]"), "{events}");
+        assert!(events.contains("[\"t\",[[\"n\",\"LC_CTYPE\"]]]"), "{events}");
+        assert!(events.contains("[\"n\",\"utf8\"]"), "{events}");
+
+        let events2 = module_events("struct item items[] = {\n\t[IDX].name = target,\n};\n");
+        assert!(events2.contains("[\"t\",[[\"n\",\"IDX\"]]]"), "{events2}");
+        assert!(events2.contains("[\"n\",\"name\"]"), "{events2}");
+        assert!(events2.contains("[\"n\",\"target\"]"), "{events2}");
     }
     /// `struct chunk *c = MEM_TO_CHUNK(start), *n = …;`: each declarator whose
     /// initialiser is a call binds the declared name to the callee.
