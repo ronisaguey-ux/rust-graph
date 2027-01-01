@@ -249,3 +249,27 @@ fileURLToPath('file:///a');
         "expected `node:url` import to resolve to pkg/lib/url.js: {json}"
     );
 }
+
+#[test]
+fn ts_esm_js_specifiers_and_scoped_workspace_packages_resolve_calls() {
+    let json = Tree::new(
+        "ts-esm-and-workspace-packages",
+        &[
+            ("packages/common/utils/shared.utils.ts", "export function isUndefined(v: unknown): boolean { return v === undefined; }
+"),
+            ("packages/common/index.ts", "export { isUndefined } from './utils/shared.utils.js';
+"),
+            ("packages/core/service.ts", "import { isUndefined } from '@acme/common';
+import { isUndefined as checkUndef } from '../common/utils/shared.utils.js';
+export function run(x: unknown) {
+    return isUndefined(x) && checkUndef(x);
+}
+"),
+        ],
+    )
+    .json();
+    assert!(
+        has_edge(&json, "packages/core/service.ts:run", "packages/common/utils/shared.utils.ts:isUndefined", "call"),
+        "expected TS ESM .js specifier and scoped workspace barrel import to resolve call: {json}"
+    );
+}
