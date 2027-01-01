@@ -143,3 +143,49 @@ let update (items: int[]) (counter: int ref) (raw: string) =
     let (_, auto_err) = tree.build(&[]);
     assert!(auto_err.contains("0 fallbacks"), "unexpected fallback:\n{auto_err}");
 }
+
+#[test]
+fn fsharp_comprehensions_amp_and_static_let_extract_clean_facts() {
+    let source = "\
+module ExtendedCst
+
+type Boxed() =
+    static let seed = 42
+    static do ignore seed
+    member _.Compute(xs: int list, flag: bool) =
+        let doubled = [| for x in xs -> x + seed |]
+        let ok = flag && doubled.Length > 0
+        let ptr = &seed
+        if ok then ptr else ptr
+";
+    let tree = Tree::new("ext", &[("ExtendedCst.fs", source)]);
+    let (json, _) = tree.build(&["--deep"]);
+
+    // `static let seed = 42` is extracted as a member/value symbol and assignment.
+    assert!(
+        json.contains(r#""name":"seed""#) || json.contains(r#"["a",4,["seed"]"#),
+        "missing CST fact for `static let seed`:
+{json}"
+    );
+    // `for x in xs -> x + seed` comprehension preserves `xs` and `seed` without error.
+    assert!(
+        json.contains(r#"["a",7,["doubled"]"#),
+        "missing CST assignment for `for ... -> ...` comprehension:
+{json}"
+    );
+    // `&seed` unary amp unwraps to `["n","seed"]`.
+    assert!(
+        json.contains(r#"["a",9,["ptr"],["n","seed"]]"#),
+        "missing CST unwrapped `&seed` unary amp assignment:
+{json}"
+    );
+
+    let (_, auto_err) = tree.build(&[]);
+    assert!(auto_err.contains("0 fallbacks"), "unexpected fallback:
+{auto_err}");
+    assert!(
+        !auto_err.lines().any(|l| l.starts_with("loss\t")),
+        "unexpected loss rows:
+{auto_err}"
+    );
+}
