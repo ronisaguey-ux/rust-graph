@@ -149,11 +149,35 @@ const MODIFIERS: [&str; 34] = [
 ];
 /// The words Kotlin writes in front of a member. `lateinit`, `suspend`,
 /// `vararg` and `reified` are not in [`MODIFIERS`], which is the C-family list.
-const KOTLIN_MODIFIERS: [&str; 24] = [
-    "public", "private", "protected", "internal", "abstract", "final", "open", "sealed", "data", "value", "inner",
-    "override", "lateinit", "const", "suspend", "inline", "infix", "operator", "tailrec", "external", "annotation",
-    "vararg", "expect", "actual",
-];
+fn is_kotlin_modifier(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"public"
+            | b"private"
+            | b"protected"
+            | b"internal"
+            | b"abstract"
+            | b"final"
+            | b"open"
+            | b"sealed"
+            | b"data"
+            | b"value"
+            | b"inner"
+            | b"override"
+            | b"lateinit"
+            | b"const"
+            | b"suspend"
+            | b"inline"
+            | b"infix"
+            | b"operator"
+            | b"tailrec"
+            | b"external"
+            | b"annotation"
+            | b"vararg"
+            | b"expect"
+            | b"actual"
+    )
+}
 /// A word Java writes in front of a member and binds nothing.
 fn java_modifier(word: &str) -> bool {
     matches!(
@@ -3753,7 +3777,11 @@ impl<'a> Parser<'a> {
             // `macro name {`: a definition header names no value; the
             // rules are read as a type body (see `decl_macro_head`).
             let decl_macro = self.lang.tag == "RS" && self.decl_macro_head(&stmt);
-            if !decl_macro {
+            // `get() { ... }` / `set(value) { ... }`: block-bodied Kotlin
+            // property accessors at file or class scope are member headers,
+            // not calls to `get`/`set`.
+            let kt_accessor = self.lang.tag == "KT" && self.kotlin_accessor_block_head(&stmt);
+            if !decl_macro && !kt_accessor {
                 self.statement(&stmt);
             }
             let symbol = self.top().symbol;
@@ -8289,6 +8317,12 @@ impl<'a> Parser<'a> {
                 }
                 return;
             }
+            if let Some(delegation) = self.kotlin_secondary_constructor(stmt) {
+                if let Some(start) = delegation {
+                    self.expression_event("x", &stmt[start..]);
+                }
+                return;
+            }
             if self.kotlin_declares_only(stmt) {
                 return;
             }
@@ -8879,7 +8913,38 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn kotlin_declares_only(&self, stmt: &[Token]) -> bool {
+    fn kotlin_skip_annotation(&self, stmt: &[Token], mut index: usize) -> usize {
+        index += 1;
+        while index < stmt.len() && stmt[index].kind == Kind::Ident {
+            index += 1;
+            if index < stmt.len() && self.is_op(&stmt[index], b":") {
+                index += 1;
+                continue;
+            }
+            if index < stmt.len() && self.is_op(&stmt[index], b".") {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        if index < stmt.len() && self.is_op(&stmt[index], b"(") {
+            let mut depth = 0usize;
+            while index < stmt.len() {
+                if self.is_op(&stmt[index], b"(") {
+                    depth += 1;
+                } else if self.is_op(&stmt[index], b")") {
+                    depth -= 1;
+                }
+                index += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        index
+    }
+
+    fn kotlin_after_prefix(&self, stmt: &[Token]) -> usize {
         let mut index = 0;
         // `@SinceKotlin("1.1") public actual typealias Error = java.lang.Error`:
         // the annotation in front of a declaration is not a name, and reading
@@ -8891,49 +8956,107 @@ impl<'a> Parser<'a> {
         while index < stmt.len() {
             let token = &stmt[index];
             if self.is_op(token, b"@") {
-                index += 1;
-                while index < stmt.len() && stmt[index].kind == Kind::Ident {
-                    index += 1;
-                    if index < stmt.len() && self.is_op(&stmt[index], b":") {
-                        index += 1;
-                        continue;
-                    }
-                    if index < stmt.len() && self.is_op(&stmt[index], b".") {
-                        index += 1;
-                        continue;
-                    }
-                    break;
-                }
-                if index < stmt.len() && self.is_op(&stmt[index], b"(") {
-                    let mut depth = 0usize;
-                    while index < stmt.len() {
-                        if self.is_op(&stmt[index], b"(") {
-                            depth += 1;
-                        } else if self.is_op(&stmt[index], b")") {
-                            depth -= 1;
-                        }
-                        index += 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
+                index = self.kotlin_skip_annotation(stmt, index);
                 continue;
             }
-            if token.kind == Kind::Ident {
-                let word = self.text(token);
-                if KOTLIN_MODIFIERS.contains(&word.as_str()) {
-                    index += 1;
-                    continue;
-                }
-                return matches!(
-                    word.as_str(),
-                    "val" | "var" | "fun" | "class" | "interface" | "object" | "companion" | "enum" | "typealias" | "init"
-                );
+            if token.kind == Kind::Ident && is_kotlin_modifier(self.raw(token)) {
+                index += 1;
+                continue;
             }
+            break;
+        }
+        index
+    }
+
+    fn kotlin_declares_only(&self, stmt: &[Token]) -> bool {
+        let index = self.kotlin_after_prefix(stmt);
+        stmt.get(index).is_some_and(|token| {
+            token.kind == Kind::Ident
+                && matches!(
+                    self.raw(token),
+                    b"val"
+                        | b"var"
+                        | b"fun"
+                        | b"class"
+                        | b"interface"
+                        | b"object"
+                        | b"companion"
+                        | b"enum"
+                        | b"typealias"
+                        | b"init"
+                )
+        })
+    }
+
+    /// `[annotations/modifiers] constructor(...) [: this(...)|super(...)]`:
+    /// a secondary constructor header is not a call to `constructor`. When a
+    /// delegation call follows `:`, returns the slice start of `this`/`super`.
+    fn kotlin_secondary_constructor(&self, stmt: &[Token]) -> Option<Option<usize>> {
+        let index = self.kotlin_after_prefix(stmt);
+        let head = stmt.get(index)?;
+        if head.kind != Kind::Ident || self.raw(head) != b"constructor" {
+            return None;
+        }
+        if !stmt.get(index + 1).is_some_and(|t| self.is_op(t, b"(")) {
+            return None;
+        }
+        let close = self.matching_close(stmt, index + 1)?;
+        if close + 1 == stmt.len() {
+            return Some(None);
+        }
+        if self.is_op(&stmt[close + 1], b":") {
+            let target = stmt.get(close + 2)?;
+            if target.kind == Kind::Ident && matches!(self.raw(target), b"this" | b"super") {
+                return Some(Some(close + 2));
+            }
+        }
+        None
+    }
+
+    /// `[annotations/modifiers] get()[: Type]` or `set(param[: Type])` opening
+    /// a `{ ... }` block at file or class scope.
+    fn kotlin_accessor_block_head(&self, stmt: &[Token]) -> bool {
+        if !matches!(self.top().kind, FrameKind::Module | FrameKind::Class) {
             return false;
         }
-        false
+        let index = self.kotlin_after_prefix(stmt);
+        let Some(head) = stmt.get(index) else { return false };
+        if head.kind != Kind::Ident {
+            return false;
+        }
+        let word = self.raw(head);
+        if word != b"get" && word != b"set" {
+            return false;
+        }
+        if !stmt.get(index + 1).is_some_and(|t| self.is_op(t, b"(")) {
+            return false;
+        }
+        let Some(close) = self.matching_close(stmt, index + 1) else { return false };
+        if word == b"get" {
+            close == index + 2 && (close + 1 == stmt.len() || self.is_op(&stmt[close + 1], b":"))
+        } else {
+            if close + 1 != stmt.len() {
+                return false;
+            }
+            let inner = &stmt[index + 2..close];
+            let mut p = 0;
+            while p < inner.len() {
+                if self.is_op(&inner[p], b"@") {
+                    p = self.kotlin_skip_annotation(inner, p);
+                    continue;
+                }
+                if inner[p].kind == Kind::Ident
+                    && is_kotlin_modifier(self.raw(&inner[p]))
+                    && inner.get(p + 1).is_some_and(|next| next.kind == Kind::Ident)
+                {
+                    p += 1;
+                    continue;
+                }
+                break;
+            }
+            inner.get(p).is_some_and(|t| t.kind == Kind::Ident)
+                && (p + 1 == inner.len() || self.is_op(&inner[p + 1], b":"))
+        }
     }
 
     /// `T value;`: an uninitialised C# local variable declaration inside a

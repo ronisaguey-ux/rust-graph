@@ -4624,7 +4624,7 @@ impl<'a> Walker<'a> {
                     // whose getter stood before another member lost its value
                     // (`get() = keys.length` in a class with more members).
                     self.event(&format!("[\"x\",{line},{value}]"));
-                } else {
+                } else if !children.iter().any(|&child| self.kind(child) == "block") {
                     // `override var size: Int = 0` / `private set`: a bare
                     // accessor writes its modifiers and keyword as one value on
                     // its own line (`m:[n:private,n:set]`), and nothing was read
@@ -4632,22 +4632,25 @@ impl<'a> Walker<'a> {
                     // (ArrayDeque.kt, SlidingWindow.kt, SequenceTest.kt).
                     let line = self.line(id);
                     let mut parts: Vec<String> = Vec::new();
-                    for child in self.children(id) {
+                    for &child in &children {
                         match self.kind(child) {
                             "modifiers" => {
-                                for modifier in self.children(child) {
-                                    let word = self.text_string(modifier);
+                                let mut modifier = self.node(child).first_child;
+                                while modifier != NONE {
+                                    let word = String::from_utf8_lossy(self.text(modifier));
                                     if !word.is_empty() {
                                         let mut atom = String::from("[\"n\",");
                                         push_string(&mut atom, &word);
                                         atom.push(']');
                                         parts.push(atom);
                                     }
+                                    modifier = self.node(modifier).next_sibling;
                                 }
                             }
                             "get" | "set" => {
+                                let word = String::from_utf8_lossy(self.text(child));
                                 let mut atom = String::from("[\"n\",");
-                                push_string(&mut atom, &self.text_string(child));
+                                push_string(&mut atom, &word);
                                 atom.push(']');
                                 parts.push(atom);
                             }
