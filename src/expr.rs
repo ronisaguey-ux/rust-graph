@@ -3871,6 +3871,19 @@ impl Emit<'_> {
             {
                 break;
             }
+            // `#if ... keyAttrs` / `#else` / `(__bridge id)k`: tokens on opposite
+            // sides of `#else` or `#elif` belong to mutually exclusive branches,
+            // so a `(` in the `#else` branch is never a call of the preceding name.
+            if self.lang.tag == "OBJC"
+                && self.op_byte(0) == b'('
+                && self.pos > 0
+                && self.toks[self.pos - 1].line < self.toks[self.pos].line
+                && has_preproc_branch_split(
+                    &self.src[self.toks[self.pos - 1].end as usize..self.toks[self.pos].start as usize],
+                )
+            {
+                break;
+            }
             if self.op_byte(0) == b'(' && !self.fields {
                 // `f()()`, `Function(source)()`: the CST records the inner call
                 // and nothing else — the outer call, its target and its
@@ -4436,4 +4449,20 @@ mod tests {
             "command after empty env assignment must still emit a call: {calls:?} ({out})"
         );
     }
+}
+
+/// Whether `gap` between two tokens on different lines contains a `#else` or
+/// `#elif` preprocessor directive, separating mutually exclusive branches.
+#[inline]
+fn has_preproc_branch_split(gap: &[u8]) -> bool {
+    for line in gap.split(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii_start();
+        if let Some(rest) = trimmed.strip_prefix(b"#") {
+            let kw = rest.trim_ascii_start();
+            if kw.starts_with(b"else") || kw.starts_with(b"elif") {
+                return true;
+            }
+        }
+    }
+    false
 }

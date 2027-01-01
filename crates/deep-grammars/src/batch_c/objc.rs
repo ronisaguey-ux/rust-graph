@@ -13,6 +13,8 @@
 //! No macro is known by name. One that stands for a word of a declaration is
 //! told from the name by what follows it.
 
+use std::cell::{Cell, RefCell};
+
 use super::{directive, is_word_byte, is_word_start, literal_prefix, number, quoted, trivia};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, UNKNOWN, WHITESPACE};
@@ -1056,8 +1058,170 @@ rust_graph_deep::grammar! { OBJC {
         | KW_CHAR | KW_FLOAT | KW_DOUBLE | KW_BOOL | KW_NEW | KW_DELETE | KW_TRY | KW_CATCH,
 } }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delim {
+    Brace,
+    AtLiteral,
+    Bracket,
+    Paren,
+}
+
+#[derive(Clone, Copy)]
+struct Branch {
+    delim_depth: usize,
+    net_lbrace: i32,
+    if_net_lbrace: i32,
+    else_lbrace_budget: i32,
+    in_else: bool,
+    branch_tokens: u32,
+    in_at_literal: bool,
+    pb_depth: u32,
+}
+
+/// Reusable per-thread streaming preprocessor state (zero per-file heap allocations after warmup).
+struct PreprocState {
+    branches: Vec<Branch>,
+    delims: Vec<Delim>,
+    pb_depth: u32,
+}
+
+impl PreprocState {
+    const fn new() -> Self {
+        Self {
+            branches: Vec::new(),
+            delims: Vec::new(),
+            pb_depth: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.branches.clear();
+        self.delims.clear();
+        self.pb_depth = 0;
+    }
+
+    /// Update branch state on a preprocessor directive line. Returns `true` when
+    /// a zero-width `,` should be owed after `#else`/`#elif` to separate
+    /// alternative entries inside an Objective-C `@{...}` or `@[...]` literal.
+    fn on_directive(&mut self, text: &[u8], previous: Kind) -> bool {
+        let word = text[1..].trim_ascii_start();
+        if word.starts_with(b"if")
+            && word
+                .get(2)
+                .is_none_or(|b| !is_word_byte(*b) || word.starts_with(b"ifdef") || word.starts_with(b"ifndef"))
+        {
+            self.branches.push(Branch {
+                delim_depth: self.delims.len(),
+                net_lbrace: 0,
+                if_net_lbrace: 0,
+                else_lbrace_budget: 0,
+                in_else: false,
+                branch_tokens: 0,
+                in_at_literal: matches!(self.delims.last(), Some(Delim::AtLiteral)),
+                pb_depth: self.pb_depth,
+            });
+            return false;
+        }
+        if word.starts_with(b"endif") {
+            self.branches.pop();
+            return false;
+        }
+        if word.starts_with(b"else") || word.starts_with(b"elif") {
+            if let Some(branch) = self.branches.last_mut() {
+                if !branch.in_else {
+                    branch.if_net_lbrace = branch.net_lbrace;
+                }
+                branch.in_else = true;
+                branch.else_lbrace_budget = branch.if_net_lbrace.max(0);
+                let need_comma = branch.in_at_literal
+                    && self.delims.len() == branch.delim_depth
+                    && branch.branch_tokens > 0
+                    && is_literal_value_end(previous);
+                branch.branch_tokens = 0;
+                return need_comma;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn on_token(&mut self, kind: Kind, previous: Kind) -> Kind {
+        if kind == LBRACE {
+            if let Some(branch) = self.branches.last_mut() {
+                if branch.in_else && branch.else_lbrace_budget > 0 && self.pb_depth == branch.pb_depth {
+                    branch.else_lbrace_budget -= 1;
+                    // Neutralize duplicate `#else` `{` opened by `#if`:
+                    // drop a leading `{`, or turn `if (...) {` into `if (...) ;`
+                    // so calls in both branches stay parsed with balanced braces.
+                    return if branch.branch_tokens > 0
+                        && matches!(previous, RPAREN | KW_ELSE | KW_DO | AT_TRY | AT_FINALLY | AT_AUTORELEASEPOOL)
+                    {
+                        SEMI
+                    } else {
+                        WHITESPACE
+                    };
+                }
+            }
+            let delim = if previous == AT { Delim::AtLiteral } else { Delim::Brace };
+            self.delims.push(delim);
+            for branch in &mut self.branches {
+                if !branch.in_else && self.pb_depth == branch.pb_depth {
+                    branch.net_lbrace += 1;
+                }
+            }
+        } else if kind == RBRACE {
+            self.delims.pop();
+            for branch in &mut self.branches {
+                if !branch.in_else && self.pb_depth == branch.pb_depth {
+                    branch.net_lbrace -= 1;
+                }
+            }
+        } else if kind == LBRACKET {
+            let delim = if previous == AT { Delim::AtLiteral } else { Delim::Bracket };
+            self.delims.push(delim);
+            self.pb_depth += 1;
+        } else if kind == RBRACKET {
+            self.delims.pop();
+            self.pb_depth = self.pb_depth.saturating_sub(1);
+        } else if kind == LPAREN {
+            self.delims.push(Delim::Paren);
+            self.pb_depth += 1;
+        } else if kind == RPAREN {
+            self.delims.pop();
+            self.pb_depth = self.pb_depth.saturating_sub(1);
+        }
+        if let Some(branch) = self.branches.last_mut() {
+            branch.branch_tokens = branch.branch_tokens.saturating_add(1);
+        }
+        kind
+    }
+}
+
+#[inline]
+fn is_literal_value_end(kind: Kind) -> bool {
+    matches!(
+        kind,
+        IDENT | NUMBER | STR | CHAR_LITERAL | AT_NUMBER | RPAREN | RBRACKET | RBRACE | KW_NIL | KW_YES | KW_NO | KW_SELF | KW_SUPER
+    )
+}
+
+thread_local! {
+    static PREPROC: RefCell<PreprocState> = const { RefCell::new(PreprocState::new()) };
+    static PENDING_COMMA: Cell<bool> = const { Cell::new(false) };
+    static IN_BRANCH: Cell<bool> = const { Cell::new(false) };
+}
+
 /// One token at the cursor.
 pub fn lex(c: &mut Cursor) -> Kind {
+    if c.pos() == 0 && c.previous() == UNKNOWN {
+        PENDING_COMMA.set(false);
+        IN_BRANCH.set(false);
+        PREPROC.with(|cell| cell.borrow_mut().reset());
+    } else if PENDING_COMMA.get() {
+        PENDING_COMMA.set(false);
+        return COMMA;
+    }
     if let Some(kind) = trivia(c) {
         return kind;
     }
@@ -1067,10 +1231,23 @@ pub fn lex(c: &mut Cursor) -> Kind {
         c.eat(b'\n');
         return WHITESPACE;
     }
+    let start = c.pos();
     if directive(c) {
+        let previous = c.previous();
+        let text = c.since(start);
+        let (owe_comma, in_branch) = PREPROC.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let owe = s.on_directive(text, previous);
+            (owe, !s.branches.is_empty())
+        });
+        IN_BRANCH.set(in_branch);
+        if owe_comma {
+            PENDING_COMMA.set(true);
+            c.owe(1);
+        }
         return DIRECTIVE;
     }
-    match c.peek() {
+    let kind = match c.peek() {
         b'@' => at_word(c),
         b'"' => {
             c.bump();
@@ -1098,7 +1275,12 @@ pub fn lex(c: &mut Cursor) -> Kind {
         }
         byte if is_word_start(byte) => word(c),
         _ => operator(c),
+    };
+    if matches!(kind, LBRACE | RBRACE | LBRACKET | RBRACKET | LPAREN | RPAREN) || IN_BRANCH.get() {
+        let previous = c.previous();
+        return PREPROC.with(|cell| cell.borrow_mut().on_token(kind, previous));
     }
+    kind
 }
 
 /// `@keyword`, or an Objective-C string literal `@"..."`.
