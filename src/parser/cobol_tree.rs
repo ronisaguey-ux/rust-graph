@@ -21,10 +21,24 @@ pub(crate) enum Part {
 }
 
 pub(crate) fn name(text: &[u8]) -> String {
+    if text.is_ascii() {
+        let mut out = String::with_capacity(text.len());
+        for &b in text {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+        return out;
+    }
     String::from_utf8_lossy(text).to_lowercase()
 }
 
 pub(crate) fn word(text: &[u8]) -> String {
+    if text.is_ascii() {
+        let mut out = String::with_capacity(text.len());
+        for &b in text {
+            out.push(b.to_ascii_uppercase() as char);
+        }
+        return out;
+    }
     String::from_utf8_lossy(text).to_uppercase()
 }
 
@@ -227,7 +241,21 @@ impl At {
                 self.assign(of.take(&["INTO"]), of.take(&[""]), false)
             }
             "INSPECT" | "EXAMINE" | "TRANSFORM" => self.inspected(Clauses::new(parts, &["TALLYING", "FOR", "REPLACING", "CONVERTING", "FROM"])),
-            "READ" | "RETURN" | "RECEIVE" => {
+            "READ" | "RETURN" => {
+                let mut of = Clauses::new(parts, &["INTO", "KEY"]);
+                let mut into = of.take(&["INTO"]);
+                let mut files = of.take(&[""]);
+                let keys = of.take(&["KEY"]);
+                if let Some(Node::Name(file)) = files.first().map(|f| &f.node) {
+                    let file_name = file.clone();
+                    into.retain(|target| !matches!(target.node, Node::Constant | Node::Text(_)));
+                    let extra: Vec<Expr> = files.drain(1..).chain(keys).collect();
+                    let payload = self.expr(Node::Pair(Box::new(self.merge(into)), Box::new(self.merge(extra))));
+                    return self.expr(Node::Declared(Some(Box::new(payload)), file_name));
+                }
+                self.assign(into, files.into_iter().chain(keys).collect(), false)
+            }
+            "RECEIVE" => {
                 let mut of = Clauses::new(parts, &["INTO", "KEY"]);
                 self.assign(of.take(&["INTO"]), of.take(&["", "KEY"]), false)
             }
@@ -243,7 +271,7 @@ impl At {
                 }
                 self.merge(record)
             }
-            "CALL" | "INVOKE" => self.called(verb, Clauses::new(parts, &["USING", "RETURNING", "GIVING"])),
+            "CALL" | "INVOKE" => self.called(verb, parts),
             "GO" => {
                 let mut of = Clauses::new(parts, &["DEPENDING"]);
                 let on = of.take(&["DEPENDING"]);
@@ -306,17 +334,77 @@ impl At {
     }
 
     /// `CALL 'a' USING b RETURNING c`, `INVOKE a 'b' USING c`
-    fn called(self, verb: &str, mut of: Clauses) -> Expr {
-        let mut first = of.take(&[""]).into_iter();
-        let (Some(callee), args) = (first.next(), of.take(&["USING"])) else { return self.nothing() };
+    fn called(self, verb: &str, parts: Vec<Part>) -> Expr {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Head,
+            Using,
+            Returning,
+        }
+        let (mut head, mut args, mut results, mut ref_targets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut mode = Mode::Head;
+        let mut by_ref = verb == "CALL";
+        let mut length_of = false;
+        for part in parts {
+            if let Part::Word(ref w) = part {
+                match w.as_str() {
+                    "USING" => {
+                        mode = Mode::Using;
+                        by_ref = verb == "CALL";
+                        length_of = false;
+                        continue;
+                    }
+                    "RETURNING" | "GIVING" => {
+                        mode = Mode::Returning;
+                        length_of = false;
+                        continue;
+                    }
+                    "REFERENCE" if mode == Mode::Using => {
+                        by_ref = true;
+                        length_of = false;
+                        continue;
+                    }
+                    "CONTENT" | "VALUE" if mode == Mode::Using => {
+                        by_ref = false;
+                        length_of = false;
+                        continue;
+                    }
+                    "LENGTH" if mode == Mode::Using => {
+                        length_of = true;
+                        continue;
+                    }
+                    "OF" if length_of => continue,
+                    _ => {}
+                }
+            }
+            if let Some(v) = value_of(part) {
+                match mode {
+                    Mode::Head => head.push(v),
+                    Mode::Using => {
+                        if by_ref && !length_of {
+                            if let Some(path) = base_path(&v) {
+                                ref_targets.push(Expr::new(Node::Name(path), v.line, v.end));
+                            }
+                        }
+                        length_of = false;
+                        args.push(v);
+                    }
+                    Mode::Returning => results.push(v),
+                }
+            }
+        }
+        let mut first = head.into_iter();
+        let Some(callee) = first.next() else { return self.nothing() };
         let callee = match first.next().as_ref().and_then(said).filter(|_| verb == "INVOKE") {
             Some(method) => Expr::new(Node::Member(Box::new(callee), method, self.line), self.line, self.line),
             None => callee,
         };
         let call = self.call(callee, args);
-        match of.take(&["RETURNING", "GIVING"]) {
-            results if results.is_empty() => call,
-            results => self.assign(results, vec![call], false),
+        match (results.is_empty(), ref_targets.is_empty()) {
+            (true, true) => call,
+            (true, false) => self.assign(ref_targets, vec![call], true),
+            (false, true) => self.assign(results, vec![call], false),
+            (false, false) => self.body(vec![self.assign(results, vec![call], false), self.assign(ref_targets, Vec::new(), true)]),
         }
     }
 
@@ -584,6 +672,14 @@ fn said(of: &Expr) -> Option<String> {
     }
 }
 
+/// The variable path of `expr`, peeling any subscript `a(i)`.
+fn base_path(expr: &Expr) -> Option<String> {
+    match &expr.node {
+        Node::Index(base, _) => base_path(base),
+        _ => expr.path(),
+    }
+}
+
 fn declared(names: Vec<Expr>) -> Vec<Expr> {
     names.iter().filter_map(|name| Some(Expr::declared(name.path()?.as_bytes(), name.line))).collect()
 }
@@ -601,9 +697,41 @@ pub(crate) struct CobolProgram {
     pub links: HashMap<u32, Vec<String>>,
 }
 
+struct ProgramScope<'a> {
+    units: &'a [String],
+    unit_index: Option<HashMap<&'a str, usize>>,
+    record_files: &'a HashMap<String, String>,
+    file_records: &'a HashMap<String, Vec<String>>,
+}
+
+impl<'a> ProgramScope<'a> {
+    fn new(
+        units: &'a [String],
+        record_files: &'a HashMap<String, String>,
+        file_records: &'a HashMap<String, Vec<String>>,
+    ) -> Self {
+        let unit_index = (units.len() > 16).then(|| {
+            let mut map = HashMap::with_capacity(units.len());
+            for (idx, name) in units.iter().enumerate() {
+                map.entry(name.as_str()).or_insert(idx);
+            }
+            map
+        });
+        Self { units, unit_index, record_files, file_records }
+    }
+
+    fn unit_pos(&self, name: &str) -> Option<usize> {
+        if let Some(map) = &self.unit_index {
+            map.get(name).copied()
+        } else {
+            self.units.iter().position(|u| u == name)
+        }
+    }
+}
+
 /// Expands `PERFORM a THRU b` ranges into intermediate paragraphs and links
-/// `WRITE record` to its `FD`/`SD` file when declared in the same program.
-fn resolve_expr(expr: &mut Expr, units: &[String], record_files: &HashMap<String, String>) {
+/// `WRITE record` and `READ file` to their `FD`/`SD` file and `01` records.
+fn resolve_expr(expr: &mut Expr, scope: &ProgramScope<'_>) {
     match &mut expr.node {
         Node::Pair(first, second) => {
             let (line, end) = (expr.line, expr.end);
@@ -616,9 +744,9 @@ fn resolve_expr(expr: &mut Expr, units: &[String], record_files: &HashMap<String
                 _ => None,
             };
             let expanded = start_name.zip(end_name).and_then(|(s, e)| {
-                let i = units.iter().position(|u| u == &s)?;
-                let j = units.iter().position(|u| u == &e)?;
-                (i < j).then(|| &units[i..=j])
+                let i = scope.unit_pos(&s)?;
+                let j = scope.unit_pos(&e)?;
+                (i < j).then(|| &scope.units[i..=j])
             });
             let calls: Vec<Expr> = if let Some(slice) = expanded {
                 let call_line = first.line;
@@ -643,7 +771,7 @@ fn resolve_expr(expr: &mut Expr, units: &[String], record_files: &HashMap<String
         }
         Node::Declared(None, record) => {
             let (line, end) = (expr.line, expr.end);
-            if let Some(file) = record_files.get(record.as_str()) {
+            if let Some(file) = scope.record_files.get(record.as_str()) {
                 let target = Box::new(Expr::new(Node::Name(file.clone()), line, end));
                 let value = Box::new(Expr::new(Node::Name(record.clone()), line, end));
                 expr.node = Node::Assign(target, value, false);
@@ -652,28 +780,60 @@ fn resolve_expr(expr: &mut Expr, units: &[String], record_files: &HashMap<String
                 expr.node = Node::Name(name);
             }
         }
+        Node::Declared(Some(payload), file) => {
+            let (line, end) = (expr.line, expr.end);
+            let file_name = std::mem::take(file);
+            let mut into = Expr::nothing(line, end);
+            let mut extra = Expr::nothing(line, end);
+            if let Node::Pair(p_into, p_extra) = &mut payload.node {
+                std::mem::swap(&mut into, p_into);
+                std::mem::swap(&mut extra, p_extra);
+            }
+            let mut targets = Vec::new();
+            if let Some(records) = scope.file_records.get(file_name.as_str()) {
+                for rec in records {
+                    targets.push(Expr::new(Node::Name(rec.clone()), line, end));
+                }
+            }
+            if !matches!(&into.node, Node::Constant) && !matches!(&into.node, Node::Merge(v) if v.is_empty()) {
+                targets.push(into);
+            }
+            let mut values = vec![Expr::new(Node::Name(file_name), line, end)];
+            if !matches!(&extra.node, Node::Constant) && !matches!(&extra.node, Node::Merge(v) if v.is_empty()) {
+                values.push(extra);
+            }
+            if !targets.is_empty() {
+                expr.node = Node::Assign(
+                    Box::new(Expr::list(targets, false, line, end)),
+                    Box::new(Expr::list(values, false, line, end)),
+                    false,
+                );
+            } else {
+                expr.node = Expr::list(values, false, line, end).node;
+            }
+        }
         Node::Body(items) | Node::Merge(items) => {
             for item in items {
-                resolve_expr(item, units, record_files);
+                resolve_expr(item, scope);
             }
         }
         Node::Branch(arms) => {
             for (test, arm) in arms {
                 if let Some(test) = test {
-                    resolve_expr(test, units, record_files);
+                    resolve_expr(test, scope);
                 }
-                resolve_expr(arm, units, record_files);
+                resolve_expr(arm, scope);
             }
         }
         Node::While(test, body) => {
-            resolve_expr(test, units, record_files);
-            resolve_expr(body, units, record_files);
+            resolve_expr(test, scope);
+            resolve_expr(body, scope);
         }
         Node::Routine(routine) => {
             // Nested programs (`!routine.silent`) are already resolved when closed.
             if routine.silent {
                 for item in &mut routine.body {
-                    resolve_expr(item, units, record_files);
+                    resolve_expr(item, scope);
                 }
             }
         }
@@ -693,6 +853,8 @@ struct Unit {
     units: Vec<String>,
     /// `01` record name -> `FD`/`SD` file name inside this program.
     record_files: HashMap<String, String>,
+    /// `FD`/`SD` file name -> `01` record names inside this program.
+    file_records: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -726,6 +888,8 @@ pub(crate) struct Items {
     top_units: Vec<String>,
     /// Top-level `01` record -> `FD`/`SD` file mapping outside any `PROGRAM-ID`.
     top_record_files: HashMap<String, String>,
+    /// Top-level `FD`/`SD` file -> `01` record names outside any `PROGRAM-ID`.
+    top_file_records: HashMap<String, Vec<String>>,
 }
 
 impl Items {
@@ -745,8 +909,10 @@ impl Items {
 
     fn record_file_link(&mut self, record: String, file: String) {
         if let Some(prog) = self.open.iter_mut().rev().find(|u| u.kind == Kind::Program) {
+            prog.file_records.entry(file.clone()).or_default().push(record.clone());
             prog.record_files.insert(record, file);
         } else {
+            self.top_file_records.entry(file.clone()).or_default().push(record.clone());
             self.top_record_files.insert(record, file);
         }
     }
@@ -762,17 +928,19 @@ impl Items {
             body: Vec::new(),
             units: Vec::new(),
             record_files: HashMap::new(),
+            file_records: HashMap::new(),
         });
     }
 
     /// Closes what is open down to a unit of `kind`, and those too.
     fn close(&mut self, kind: Kind) {
         while let Some(unit) = self.open.pop_if(|unit| unit.kind >= kind) {
-            let Unit { name, line, params, result, mut body, kind, units, record_files } = unit;
+            let Unit { name, line, params, result, mut body, kind, units, record_files, file_records } = unit;
             body.extend(result.map(|result| At { line: result.line, end: result.end }.leave(Some(result))));
             if kind == Kind::Program {
+                let scope = ProgramScope::new(&units, &record_files, &file_records);
                 for item in &mut body {
-                    resolve_expr(item, &units, &record_files);
+                    resolve_expr(item, &scope);
                 }
             }
             // A paragraph results in nothing, a program may.
@@ -963,8 +1131,9 @@ impl Items {
         while !self.open.is_empty() {
             self.close(Kind::Program);
         }
+        let scope = ProgramScope::new(&self.top_units, &self.top_record_files, &self.top_file_records);
         for item in &mut self.done {
-            resolve_expr(item, &self.top_units, &self.top_record_files);
+            resolve_expr(item, &scope);
         }
         CobolProgram { body: Expr::body(self.done, 1, end), fixed: self.fixed, groups: self.groups, links: self.links }
     }
