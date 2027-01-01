@@ -320,6 +320,8 @@ rust_graph_deep::grammar! { SQL {
         KW_STORAGE = "STORAGE",
         KW_RESTART = "RESTART",
         KW_CONSTRAINTS = "CONSTRAINTS",
+        KW_JSON = "JSON",
+        KW_XML = "XML",
     }
 
     program: (_statement | ";")*,
@@ -575,7 +577,7 @@ rust_graph_deep::grammar! { SQL {
     generated_expr: "(" _expression ")",
 
     data_type: _type_name ("." _type_name)* (_type_word | type_arguments)* [array_suffixes],
-    _type_name: IDENT | QUOTED_IDENT | "TEXT" | "INTERVAL" | "TIME",
+    _type_name: IDENT | QUOTED_IDENT | "TEXT" | "INTERVAL" | "TIME" | "JSON" | "XML",
     _type_word:
         WITH_TIME_ZONE
         | "PRECISION" | "VARYING" | "UNSIGNED" | "SIGNED" | "ZEROFILL",
@@ -772,6 +774,7 @@ rust_graph_deep::grammar! { SQL {
             "TIME" "ZONE" _expression
             | "ROLE" (_entity | STRING)
             | "CONSTRAINTS" ("ALL" | qualified_entity ("," qualified_entity)*) _entity
+            | "XML" _entity _entity
             | "SESSION" "AUTHORIZATION" (_entity | STRING | "DEFAULT")
             | "SESSION" _entity "AS" "TRANSACTION" (_entity | STRING)*
             | ("SESSION" | "LOCAL") qualified_entity ("=" | "TO") (set_value % ",")
@@ -1036,7 +1039,7 @@ rust_graph_deep::grammar! { SQL {
         json_question: left PLACEHOLDER => binary_expression,
         similar_to: left "SIMILAR" "TO" => comparison,
         distinct_from: left "IS" ["NOT"] "DISTINCT" "FROM" => comparison,
-        is_null: postfix "IS" ["NOT"] ("NULL" | "TRUE" | "FALSE" | _entity) => is_null,
+        is_null: postfix "IS" ["NOT"] ("NULL" | "TRUE" | "FALSE" | "JSON" ["ARRAY" | IDENT] [("WITH" | "WITHOUT") "UNIQUE" [IDENT]] | IDENT | QUOTED_IDENT) => is_null,
         pattern: left "LIKE" | "ILIKE" => comparison,
         negated_pattern: left "NOT" "LIKE" | "NOT" "ILIKE" => comparison,
         membership: left "IN" => comparison,
@@ -1111,15 +1114,47 @@ rust_graph_deep::grammar! { SQL {
     extract_expression: "EXTRACT" extract_body,
     extract_body: "(" _interval_unit "FROM" _expression ")",
 
-    call_arguments: "(" ["DISTINCT"] [(_call_item) ("," _call_item)*] ")",
-    _call_item: "*" | order_clause | call_argument,
-    /// One call argument: an expression, then the postgres tails that ride on
-    /// it - an aggregate ORDER BY, the `FROM`/`FOR` of `substring(x FROM y FOR
-    /// z)` and `trim(...)`, and named notation `f(mean => 1)` / `f(a := 2)`.
+    call_arguments:
+        "("
+        [
+            with_statement
+            | select_statement
+            | values_statement
+            | "DISTINCT" (_call_item) ("," _call_item)*
+            | (_call_item) ("," _call_item)*
+        ]
+        ")",
+    _call_item:
+        "*"
+        | order_clause
+        | "RETURNING" data_type (call_arg_tail)*
+        | call_argument,
+    /// One call argument: an expression, then the SQL/Postgres tails that ride
+    /// on it - JSON key:value pairs, aggregate ORDER BY, the `FROM`/`FOR` of
+    /// `substring`/`trim`, named notation `f(mean => 1)` / `f(a := 2)`, and
+    /// SQL/JSON & SQL/XML argument clauses (`PASSING`, `AS`, `RETURNING`,
+    /// `COLUMNS`, `ON ERROR`/`ON EMPTY`, `WITH/WITHOUT ...`).
     call_argument:
-        _expression [order_clause]
+        _expression
+        [":" _expression]
+        [order_clause]
         ["FROM" _expression ["FOR" _expression]]
-        [("=" ">" | COLON_EQ) _expression],
+        [("=" ">" | COLON_EQ) _expression]
+        (call_arg_tail)*,
+    call_arg_tail:
+        "AS" (_entity (_type_word | type_arguments)* [array_suffixes] | "TRUE" | "FALSE")
+        | "RETURNING" data_type
+        | "ON"
+        | "WITH"
+        | "UNIQUE"
+        | "NO"
+        | "BY"
+        | "ORDINALITY"
+        | "EXISTS" _entity
+        | "ARRAY" _entity
+        | ARRAY_SUFFIX
+        | WITH_TIME_ZONE
+        | _expression,
 
     _entity: IDENT | QUOTED_IDENT | soft_keyword,
     qualified_entity: _entity ("." _entity)*,
@@ -1139,7 +1174,8 @@ rust_graph_deep::grammar! { SQL {
         | "INHERITS" | "PARALLEL" | "RETURN" | "PUBLICATION" | "SUBSCRIPTION" | "COLLATION" | "WORK"
         | "CONVERSION"
         | "SERVER" | "DATABASE" | "USER" | "EVENT"
-        | "CALL" | "LOCK" | "LOAD" | "REASSIGN" | "ACCESS" | "COMPRESSION" | "STORAGE" | "RESTART" | "CONSTRAINTS",
+        | "CALL" | "LOCK" | "LOAD" | "REASSIGN" | "ACCESS" | "COMPRESSION" | "STORAGE" | "RESTART" | "CONSTRAINTS"
+        | "JSON" | "XML",
 } }
 
 pub fn lex_sql(c: &mut Cursor) -> Kind {
@@ -1603,6 +1639,7 @@ fn keyword(upper: &[u8]) -> Kind {
         b"REASSIGN" => KW_REASSIGN, b"ACCESS" => KW_ACCESS,
         b"COMPRESSION" => KW_COMPRESSION, b"STORAGE" => KW_STORAGE,
         b"RESTART" => KW_RESTART, b"CONSTRAINTS" => KW_CONSTRAINTS,
+        b"JSON" => KW_JSON, b"XML" => KW_XML,
         _ => IDENT,
     }
 }
