@@ -518,6 +518,9 @@ pub struct Resolver<'a, S: ImportSource> {
     /// Per (importing D file, hash(class_ref)) the file that declares that
     /// class/struct/interface via open or qualified imports.
     d_type_owners: HashMap<(u32, u64), Option<u32>, BuildHasherDefault<Mixer>>,
+    /// Per (importing Ruby file, hash(class_leaf)) the file that declares that
+    /// class or module via `require`, `require_relative`, `load`, or `autoload`.
+    ruby_type_owners: HashMap<(u32, u64), Option<u32>, BuildHasherDefault<Mixer>>,
 }
 
 /// The bases a JavaScript prototype assignment states:
@@ -671,6 +674,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             matlab_packages: HashMap::new(),
             dart_type_owners: HashMap::default(),
             d_type_owners: HashMap::default(),
+            ruby_type_owners: HashMap::default(),
         }
     }
 
@@ -926,6 +930,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         // an underscore and hands on the rest.
         if self.index.families[row.file as usize] == family("PY") {
             return self.row_parts(row).is_some_and(|(_, name)| !name.starts_with('_'));
+        }
+        // Ruby classes, modules, and top-level definitions are visible across
+        // `require` / `require_relative` / `load`.
+        if self.index.families[row.file as usize] == family("RB") {
+            return true;
         }
         let Some((_, here)) = self.rust_module(from) else { return false };
         let Some((_, there)) = self.rust_module(row.file) else { return false };
@@ -1202,6 +1211,61 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         self.method(owner, leaf, name, depth + 1)
     }
 
+    /// Resolve a Ruby class or module `class` brought into scope by `require`,
+    /// `require_relative`, `load`, or `autoload` (directly or transitively) to
+    /// the file that declares it, caching per `(file, hash(leaf))`.
+    fn ruby_type_owner(&mut self, file: u32, class: &str) -> Option<u32> {
+        let leaf = class.rsplit_once('.').map_or(class, |(_, l)| l);
+        let leaf_hash = hash(leaf);
+        self.index.holders(leaf_hash)?;
+        let key = (file, leaf_hash);
+        if let Some(&cached) = self.ruby_type_owners.get(&key) {
+            return cached;
+        }
+        let imports = self.source.imports_of(file);
+        let mut found = None;
+        for import in imports.iter().filter(|import| {
+            import.kind == IMPORT_STAR || (import.kind == IMPORT_MODULE && import.alias == leaf)
+        }) {
+            if let Some(target) = self.module_file(&import.module, file) {
+                if self
+                    .index
+                    .top_level(target, leaf_hash)
+                    .is_some_and(|r| r.kind == KIND_CLASS && self.glob_visible(&r, file))
+                {
+                    found = Some(target);
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for import in imports.iter().filter(|import| {
+                import.kind == IMPORT_STAR || (import.kind == IMPORT_MODULE && import.alias == leaf)
+            }) {
+                if let Some(target) = self.module_file(&import.module, file) {
+                    if let Some((row, _)) = self.in_file(target, &[leaf], 0, Some(file)) {
+                        if self.index.top_level(row.file, leaf_hash).is_some_and(|r| r.kind == KIND_CLASS) {
+                            found = Some(row.file);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if self.ruby_type_owners.len() >= 16_384 {
+            self.ruby_type_owners.clear();
+        }
+        self.ruby_type_owners.insert(key, found);
+        found
+    }
+
+    /// Resolve a method `name` on an imported Ruby superclass or mixin `base`.
+    fn ruby_base_method(&mut self, file: u32, base: &str, name: &str, depth: usize) -> Option<Row> {
+        let owner = self.ruby_type_owner(file, base)?;
+        let leaf = base.rsplit_once('.').map_or(base, |(_, l)| l);
+        self.method(owner, leaf, name, depth + 1)
+    }
+
     /// Resolve `super(...)` in a Dart constructor to the default constructor of
     /// the class's first base.
     fn dart_super_ctor(&mut self, file: u32, class: &str) -> Option<Row> {
@@ -1281,7 +1345,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if glob_from.is_none_or(|from| self.glob_visible(&row, from)) {
                 if row.kind == KIND_CLASS {
                     if let Some(&method) = rest.first() {
-                        return self.method(file, first, method, depth).map(|row| (row, false));
+                        if let Some(found) = self.method(file, first, method, depth) {
+                            return Some((found, false));
+                        }
+                        if method == "new" && rest.len() == 1 && self.index.families[file as usize] == family("RB") {
+                            return Some(self.construct(row, file, first));
+                        }
+                        return None;
                     }
                     return Some(self.construct(row, file, first));
                 }
@@ -1975,6 +2045,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     return Some(row);
                 }
             }
+            if self.index.families[file as usize] == family("RB") {
+                if let Some(row) = self.ruby_base_method(file, &base, name, depth) {
+                    return Some(row);
+                }
+            }
         }
         self.dead_methods.record(key, depth);
         None
@@ -2035,6 +2110,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             if self.index.families[file as usize] == family("D") {
                 if let Some(row) = self.d_base_method(file, &base, name, depth) {
+                    return Some(row);
+                }
+            }
+            if self.index.families[file as usize] == family("RB") {
+                if let Some(row) = self.ruby_base_method(file, &base, name, depth) {
                     return Some(row);
                 }
             }
@@ -2435,6 +2515,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
+        // In Ruby, `require` / `require_relative` / `load` / `autoload` bring
+        // classes into scope for variables typed by `x = Foo.new`.
+        if facts.tag == "RB" {
+            if let Some(owner) = self.ruby_type_owner(file, class) {
+                let leaf = class.rsplit_once('.').map_or(class, |(_, l)| l);
+                if let Some(row) = self.method(owner, leaf, name, 0) {
+                    return Some((row, "typed-variable"));
+                }
+            }
+        }
         // In Dart, open imports (`import 'a.dart';`, `part`, `export`) and
         // prefixed imports (`import 'a.dart' as p;`) bring classes into scope
         // for typed variables (`WidgetTester tester`, `p.Box box`).
@@ -2700,6 +2790,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if let Some(name) = path.strip_prefix('$').filter(|_| facts.tag == "PHP") {
             return self.php_held(name, symbol, file, facts);
+        }
+        // In Ruby, `super` / `super(args)` calls the same-named method on a
+        // superclass or mixed-in module.
+        if facts.tag == "RB" && path == "super" {
+            if symbol.kind == KIND_FUNCTION && !symbol.owner.is_empty() && !symbol.name.is_empty() {
+                if let Some(row) = self.overridden(file, &symbol.owner, &symbol.name) {
+                    return Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "super", constructor: false });
+                }
+            }
+            return Outcome::Unknown;
         }
         if let Some(name) = path.strip_prefix('.') {
             if !name.is_empty() && !name.contains('.') {
@@ -3346,7 +3446,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-class")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
-                    } else if matches!(facts.tag.as_str(), "DART" | "D") {
+                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB") {
                         (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
@@ -3395,7 +3495,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     (Tag::Extracted, "same-class")
                 } else if facts.tag == "VB" {
                     (Tag::Inferred, "vb-type")
-                } else if matches!(facts.tag.as_str(), "DART" | "D") {
+                } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB") {
                     (Tag::Inferred, "same-class")
                 } else {
                     (Tag::Inferred, "swift-type")
@@ -3507,7 +3607,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-file")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
-                    } else if matches!(facts.tag.as_str(), "DART" | "D") {
+                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB") {
                         (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
@@ -3544,12 +3644,66 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         // `Reader.new(io)`, or `new(io)` in a method of `Reader` itself: Crystal
-        // and Ruby hand both to `initialize`. A `def self.new` was found above.
+        // and Ruby hand both to `initialize`. A `def self.new` was found above
+        // for two-part names; check qualified `Mod::Reader.new` and imported types.
         if matches!(facts.tag.as_str(), "CR" | "RB") && parts.last() == Some(&"new") {
             let name = parts.iter().rev().nth(1).copied().filter(|name| *name != "self").unwrap_or(class);
+            if facts.tag == "RB" && parts.len() >= 3 && self.index.class_in(file, hash(name)) {
+                if let Some(row) = self.method(file, name, "new", 0) {
+                    let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-file") } else { (Tag::Inferred, "same-class") };
+                    return bound(row, tag, strategy, false);
+                }
+            }
             if let Some(row) = self.index.top_level(file, hash(name)).filter(|row| row.kind == KIND_CLASS) {
                 let (row, constructor) = self.construct(row, file, name);
                 return bound(row, Tag::Extracted, "same-file", constructor);
+            }
+            if facts.tag == "RB" && !name.is_empty() {
+                if let Some(owner) = self.ruby_type_owner(file, name) {
+                    if let Some(row) = self.method(owner, name, "new", 0) {
+                        return bound(row, Tag::Extracted, "star-import", false);
+                    }
+                    if let Some(row) = self.index.top_level(owner, hash(name)).filter(|row| row.kind == KIND_CLASS) {
+                        let (row, constructor) = self.construct(row, owner, name);
+                        return bound(row, Tag::Extracted, "star-import", constructor);
+                    }
+                }
+            }
+        }
+        // Ruby qualified constant calls (`Mod::Cls.method`) and no-paren
+        // chained constructor calls (`Cls.new.method`, `Mod::Cls.new.method`).
+        if facts.tag == "RB" && parts.len() >= 3 {
+            let method_name = parts[parts.len() - 1];
+            let prev = parts[parts.len() - 2];
+            if prev == "new" {
+                let cls = parts[parts.len() - 3];
+                if cls.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    let owner = if self.index.class_in(file, hash(cls)) {
+                        Some(file)
+                    } else {
+                        self.ruby_type_owner(file, cls)
+                    };
+                    if let Some(owner) = owner {
+                        if let Some(row) = self.method(owner, cls, method_name, 0) {
+                            return bound(row, Tag::Inferred, "receiver-call", false);
+                        }
+                    }
+                }
+            } else if prev.starts_with(|c: char| c.is_ascii_uppercase()) {
+                if self.index.class_in(file, hash(prev)) {
+                    if let Some(row) = self.method(file, prev, method_name, 0) {
+                        let (tag, strategy) = if row.file == file {
+                            (Tag::Extracted, "same-file")
+                        } else {
+                            (Tag::Inferred, "same-class")
+                        };
+                        return self.accessor(file, row, tag, strategy, false);
+                    }
+                } else if let Some(owner) = self.ruby_type_owner(file, prev) {
+                    if let Some(row) = self.method(owner, prev, method_name, 0) {
+                        return self.accessor(file, row, Tag::Extracted, "star-import", false);
+                    }
+                }
             }
         }
         // `a.run(b)` is `run(a, b)` in Nim: what follows the dot is a procedure
