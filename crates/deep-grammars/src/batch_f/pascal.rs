@@ -170,16 +170,37 @@ rust_graph_deep::grammar! { PASCAL {
 
     _item: _declaration | block | unit_end | ".",
 
-    /// Everything a routine body may hold before its own `begin`. A `block` is
-    /// deliberately absent: the repetition would swallow the routine's body.
     _declaration:
         program_header
         | unit_header
-        | section_marker
+        | _section_clause
         | init_section
         | uses_clause
         | exports_clause
         | const_section
+        | type_section
+        | var_section
+        | label_section
+        | property_declaration
+        | public_directive
+        | routine_declaration,
+
+    /// An `interface` or `implementation` section marker, optionally followed by
+    /// bare `const` declarations continuing a section opened by an `{$I ...}`
+    /// include file. Kept under `_section_clause` with `_name` (`IDENT`) heads
+    /// so neither `IDENT` nor contextual keywords (`generic`, `operator`) enter
+    /// `FIRST(_item)` or collide with routine declarations after a marker.
+    _section_clause:
+        section_marker (&(_name ("," _field_name)* [":" _type] "=") section_const_declaration | ";")*,
+    section_const_declaration:
+        _name ("," _field_name)* [":" _type] "=" _expression [hint_directive*] ";",
+
+    /// Everything a routine body may hold before its own `begin`. Unit-level
+    /// sections (`implementation`, `initialization`, `uses`, `exports`) are
+    /// excluded so `interface` routine headers close before `implementation`
+    /// instead of swallowing the rest of the unit and its final `begin..end.`.
+    _routine_local:
+        const_section
         | type_section
         | var_section
         | label_section
@@ -328,7 +349,7 @@ rust_graph_deep::grammar! { PASCAL {
     routine_tail:
         routine_directive* [
             routine_terminating_directive routine_directive*
-            | _declaration+ [body]
+            | _routine_local+ [body]
             | body
         ],
     routine_terminating_directive:
@@ -966,6 +987,9 @@ mod tests {
                 "type_section",
                 "var_section",
                 "routine_declaration",
+                "section_marker",
+                "routine_declaration",
+                "routine_declaration",
                 "unit_end",
             ],
         ),
@@ -1209,6 +1233,29 @@ begin
     on Exception do
       N := 0;
   end;
+end."#;
+        let result = harness::parse(&PASCAL, src);
+        assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
+    }
+
+    /// Units that continue a `const` section opened inside an `{$I ...}`
+    /// include file and end with an `implementation` section plus a `begin ... end.`
+    /// initialization block parse without nesting `implementation` inside an
+    /// `interface` routine header.
+    #[test]
+    fn include_continued_consts_and_unit_init_block_parse() {
+        let src = br#"unit SystemDemo;
+interface
+{$I systemh.inc}
+  MaxExitCode = 255;
+  AllowSep : set of AnsiChar = ['\', '/'];
+procedure Init;
+implementation
+procedure Init;
+begin
+end;
+begin
+  Init;
 end."#;
         let result = harness::parse(&PASCAL, src);
         assert_eq!(result.errors, 0, "{}", harness::sexp(&PASCAL, src));
