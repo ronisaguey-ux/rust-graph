@@ -312,7 +312,7 @@ rust_graph_deep::grammar! { C {
     _initializer_list_items: (_initializer ","?)+,
     /// C99 `.name = value` inside an initializer list. A designator chains:
     /// `.it_value.tv_sec = seconds` names the nested member, not just the first.
-    designated_field: "." IDENT ("." IDENT)* "=" _initializer,
+    designated_field: "." IDENT ("." IDENT)* "=" _initializer | &(IDENT ":") IDENT ":" _initializer,
     /// C99 `[index] = value` inside an initializer list.
     designated_index: array_suffix "=" _initializer,
 
@@ -558,7 +558,7 @@ rust_graph_deep::grammar! { C {
     /// in a row, so after a whole expression an identifier opens another one -
     /// the optional pair is the macro operator and its operand, and a group
     /// that has none is unchanged.
-    parenthesized_expression: "(" _expression [IDENT _expression] ")",
+    parenthesized_expression: "(" _expression [ &(IDENT arguments) _expression | IDENT _expression ] ")",
     return_statement: "return" [_expression] ";",
     break_statement: "break" ";",
     continue_statement: "continue" ";",
@@ -569,7 +569,7 @@ rust_graph_deep::grammar! { C {
     _expression: precedence _primary {
         comma: left "," => sequence_expression,
         assign: right "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | GT_JOINED ">=" => assignment_expression,
-        cond: postfix "?" _expression@assign ":" _expression@assign => conditional_expression,
+        cond: postfix "?" [_expression@assign] ":" _expression@assign => conditional_expression,
         lor: left "||" => binary_expression,
         land: left "&&" => binary_expression,
         bor: left "|" => binary_expression,
@@ -1143,6 +1143,9 @@ mod kinds {
             ("NOINLINE(struct ctx *current_ctx(void));", "macro_call_statement", "NOINLINE(struct ctx *current_ctx(void));"),
             ("void f(void) { __asm__ __volatile__ (\"flushw\" : : : \"%o7\") (\"ta 0x03\"); }", "asm_statement", "__asm__ __volatile__ (\"flushw\" : : : \"%o7\") (\"ta 0x03\");"),
             ("#if 0\nDate: Wed, 24 Apr 91 — prose!\n#endif\nint ok(void) { return 1; }\n", "return_statement", "return 1;"),
+            ("int f(int x) { return g(x) ?: h(x); }", "conditional_expression", "g(x) ?: h(x)"),
+            ("struct S s = { field: VALUE };", "designated_field", "field: VALUE"),
+            ("int f(int x) {\n  if (\n#if A\n    g(x)\n#else\n    h(x)\n#endif\n  ) return 1;\n}\n", "call_expression", "g(x)"),
         ] {
             let mut workspace = Workspace::default();
             workspace.parse(src.as_bytes(), &C, &Budget::default()).unwrap();
