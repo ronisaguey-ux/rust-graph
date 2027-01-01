@@ -43,8 +43,8 @@ pub enum Sort {
 #[derive(Clone, Copy, Debug)]
 pub struct Raw {
     pub sort: Sort,
-    pub start: usize,
-    pub end: usize,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// Length of the longest D operator starting at `start` (always >= 1).
@@ -105,20 +105,28 @@ pub fn level(op: &[u8]) -> Option<Level> {
     })
 }
 
+#[inline(always)]
 fn at(src: &[u8], index: usize) -> u8 {
     src.get(index).copied().unwrap_or(0)
 }
 
+#[inline(always)]
 fn starts_word(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
 }
 
+#[inline(always)]
 fn in_word(byte: u8) -> bool {
     starts_word(byte) || byte.is_ascii_digit()
 }
 
-fn past(src: &[u8], start: usize, holds: impl Fn(u8) -> bool) -> usize {
-    src[start..].iter().position(|byte| !holds(*byte)).map_or(src.len(), |length| start + length)
+#[inline(always)]
+fn past(src: &[u8], mut i: usize, holds: impl Fn(u8) -> bool) -> usize {
+    let len = src.len();
+    while i < len && holds(src[i]) {
+        i += 1;
+    }
+    i
 }
 
 /// The end of the first `close` from `start` on.
@@ -189,16 +197,17 @@ fn tokens_end(src: &[u8], start: usize) -> Option<usize> {
     while end < src.len() {
         // A token string in this one is braces and words like all of it.
         let token = match src[end] {
-            b'q' if at(src, end + 1) == b'{' => Raw { sort: Sort::Word, start: end, end: end + 1 },
-            b'i' if src[end..].starts_with(b"iq{") => Raw { sort: Sort::Word, start: end, end: end + 2 },
+            b'q' if at(src, end + 1) == b'{' => Raw { sort: Sort::Word, start: end as u32, end: (end + 1) as u32 },
+            b'i' if src[end..].starts_with(b"iq{") => Raw { sort: Sort::Word, start: end as u32, end: (end + 2) as u32 },
             _ => next(src, end),
         };
-        match &src[end..token.end] {
+        let tend = token.end as usize;
+        match &src[end..tend] {
             b"{" => depth += 1,
             b"}" => depth -= 1,
             _ => {}
         }
-        end = token.end;
+        end = tend;
         if depth == 0 {
             return Some(end);
         }
@@ -244,57 +253,84 @@ fn number_end(src: &[u8], start: usize) -> usize {
     }
 }
 
+#[inline(always)]
 fn is_blank(byte: u8) -> bool {
     byte.is_ascii_whitespace() || matches!(byte, 0x0b | 0x00 | 0x1a)
 }
 
 /// The token at `start`.
+#[inline]
 pub fn next(src: &[u8], start: usize) -> Raw {
-    let cut = |sort: Sort, end: usize| Raw { sort, start, end: end.clamp(start + 1, src.len()) };
+    let len = src.len();
+    let cut = |sort: Sort, end: usize| Raw {
+        sort,
+        start: start as u32,
+        end: end.clamp(start + 1, len) as u32,
+    };
     let line = || past(src, start, |byte| byte != b'\n');
-    if start == 0 && src.starts_with(b"\xef\xbb\xbf") {
+    let b0 = src[start];
+    if start == 0 && b0 == 0xef && src.starts_with(b"\xef\xbb\xbf") {
         return cut(Sort::Blank, 3);
     }
-    match (src[start], at(src, start + 1)) {
-        (byte, _) if is_blank(byte) => cut(Sort::Blank, past(src, start, is_blank)),
-        (b'/', b'/') => cut(Sort::Comment, line()),
-        (b'/', b'*') => cut(Sort::Comment, after(src, start + 2, b"*/").unwrap_or(src.len())),
-        (b'/', b'+') => cut(Sort::Comment, nested(src, start)),
+    match b0 {
+        b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b | 0x00 | 0x1a => {
+            cut(Sort::Blank, past(src, start + 1, is_blank))
+        }
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80..=0xff => {
+            if matches!(b0, b'r' | b'x' | b'i' | b'q') {
+                if let Some(res) = text(src, start) {
+                    return match res {
+                        Some(end) => cut(Sort::Text, end),
+                        None => cut(Sort::Broken, len),
+                    };
+                }
+            }
+            let end = past(src, start + 1, in_word);
+            // What follows `__EOF__` is not read.
+            if end - start == 7 && &src[start..end] == b"__EOF__" {
+                cut(Sort::Comment, len)
+            } else {
+                cut(Sort::Word, end)
+            }
+        }
+        b'0'..=b'9' => cut(Sort::Number, number_end(src, start)),
+        b'"' | b'`' => match text(src, start) {
+            Some(Some(end)) => cut(Sort::Text, end),
+            _ => cut(Sort::Broken, line()),
+        },
+        b'/' => match at(src, start + 1) {
+            b'/' => cut(Sort::Comment, line()),
+            b'*' => cut(Sort::Comment, after(src, start + 2, b"*/").unwrap_or(len)),
+            b'+' => cut(Sort::Comment, nested(src, start)),
+            _ => cut(Sort::Operator, start + op_len(src, start)),
+        },
         // `#!/usr/bin/env rdmd`, `#line 1 "a.d"`
-        (b'#', _) => cut(Sort::Comment, line()),
-        (b'\'', _) => match quoted(&src[..src.len().min(start + CHARACTER)], start, true) {
+        b'#' => cut(Sort::Comment, line()),
+        b'\'' => match quoted(&src[..len.min(start + CHARACTER)], start, true) {
             Some(end) => cut(Sort::Number, end),
             None => cut(Sort::Broken, start + 1),
         },
-        (byte, second) if byte.is_ascii_digit() || byte == b'.' && second.is_ascii_digit() => {
-            cut(Sort::Number, number_end(src, start))
+        b'.' if at(src, start + 1).is_ascii_digit() => cut(Sort::Number, number_end(src, start)),
+        _ if b0.is_ascii_punctuation() && b0 != b'\\' => {
+            cut(Sort::Operator, start + op_len(src, start))
         }
-        (byte, _) => match text(src, start) {
-            Some(Some(end)) => cut(Sort::Text, end),
-            Some(None) if byte == b'"' || byte == b'`' => cut(Sort::Broken, line()),
-            Some(None) => cut(Sort::Broken, src.len()),
-            None if starts_word(byte) => {
-                let end = past(src, start, in_word);
-                // What follows `__EOF__` is not read.
-                if &src[start..end] == b"__EOF__" { cut(Sort::Comment, src.len()) } else { cut(Sort::Word, end) }
-            }
-            None if byte.is_ascii_punctuation() && byte != b'\\' => {
-                cut(Sort::Operator, start + op_len(src, start))
-            }
-            None => cut(Sort::Other, start + 1),
-        },
+        _ => cut(Sort::Other, start + 1),
     }
 }
 
 /// The index of the closer of each opener and the other way round. A bracket
-/// that has none is its own.
-pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
-    let mut mates: Vec<usize> = (0..code.len()).collect();
-    let mut open: Vec<usize> = Vec::with_capacity(64);
-    for (index, token) in code.iter().enumerate().filter(|(_, token)| token.sort == Sort::Operator) {
-        let opener = match src[token.start] {
+/// that has none is its own. Reuses `mates` and `open` scratch buffers.
+pub fn pairs_into(src: &[u8], code: &[Raw], mates: &mut Vec<u32>, open: &mut Vec<u32>) {
+    mates.clear();
+    mates.extend(0..code.len() as u32);
+    open.clear();
+    for (index, token) in code.iter().enumerate() {
+        if token.sort != Sort::Operator {
+            continue;
+        }
+        let opener = match src[token.start as usize] {
             b'(' | b'[' | b'{' => {
-                open.push(index);
+                open.push(index as u32);
                 continue;
             }
             b')' => b'(',
@@ -304,14 +340,15 @@ pub fn pairs(src: &[u8], code: &[Raw]) -> Vec<usize> {
         };
         // A brace closes what was left open in it; another closer only its own.
         let found = match open.last() {
-            Some(last) if src[code[*last].start] == opener => Some(open.len() - 1),
-            _ if opener == b'{' => open.iter().rposition(|index| src[code[*index].start] == opener),
+            Some(&last) if src[code[last as usize].start as usize] == opener => Some(open.len() - 1),
+            _ if opener == b'{' => open.iter().rposition(|&idx| src[code[idx as usize].start as usize] == opener),
             _ => None,
         };
         if let Some(found) = found {
-            (mates[index], mates[open[found]]) = (open[found], index);
+            let open_idx = open[found];
+            mates[index] = open_idx;
+            mates[open_idx as usize] = index as u32;
             open.truncate(found);
         }
     }
-    mates
 }

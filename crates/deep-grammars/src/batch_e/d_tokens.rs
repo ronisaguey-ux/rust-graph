@@ -11,7 +11,8 @@
 //! What the compiler asks about types and never runs is one token: `is(...)`,
 //! `typeof(...)`, `__traits(...)`, `cast(...)`, an attribute with its arguments.
 
-use super::d_scan::{level, next, pairs, Level, Raw, Sort};
+use std::cell::RefCell;
+use super::d_scan::{level, next, pairs_into, Level, Raw, Sort};
 
 /// What a token is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,8 +101,8 @@ pub enum Bracket {
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
     pub class: Class,
-    pub start: usize,
-    pub end: usize,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// What the statement being read has begun with.
@@ -162,16 +163,69 @@ impl Frame {
     }
 }
 
-struct Cutter<'a> {
+const SCRATCH_CAP: usize = 65_536;
+
+struct Scratch {
+    code: Vec<Raw>,
+    gaps: Vec<Raw>,
+    mates: Vec<u32>,
+    open: Vec<u32>,
+    ends: Vec<u32>,
+    frames: Vec<Frame>,
+    found: Vec<Token>,
+}
+
+impl Scratch {
+    const fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            gaps: Vec::new(),
+            mates: Vec::new(),
+            open: Vec::new(),
+            ends: Vec::new(),
+            frames: Vec::new(),
+            found: Vec::new(),
+        }
+    }
+
+    fn trim(&mut self) {
+        if self.code.capacity() > SCRATCH_CAP {
+            self.code.clear();
+            self.code.shrink_to(SCRATCH_CAP);
+        }
+        if self.gaps.capacity() > SCRATCH_CAP {
+            self.gaps.clear();
+            self.gaps.shrink_to(SCRATCH_CAP);
+        }
+        if self.mates.capacity() > SCRATCH_CAP {
+            self.mates.clear();
+            self.mates.shrink_to(SCRATCH_CAP);
+        }
+        if self.ends.capacity() > SCRATCH_CAP {
+            self.ends.clear();
+            self.ends.shrink_to(SCRATCH_CAP);
+        }
+        if self.found.capacity() > SCRATCH_CAP {
+            self.found.clear();
+            self.found.shrink_to(SCRATCH_CAP);
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch::new()) };
+}
+
+struct Cutter<'a, 's> {
     src: &'a [u8],
     /// The tokens that are neither blank nor comments.
-    code: Vec<Raw>,
+    code: &'s [Raw],
     /// The bracket each bracket belongs to.
-    mates: Vec<usize>,
+    mates: &'s [u32],
     /// The first `;` from each token on outside a bracket, or the end of the
     /// bracket around it.
-    ends: Vec<usize>,
-    frames: Vec<Frame>,
+    ends: &'s [u32],
+    frames: &'s mut Vec<Frame>,
     last: Class,
     /// The last token ends a value, so an operator may follow.
     operand: bool,
@@ -181,46 +235,65 @@ struct Cutter<'a> {
     head: Option<Bracket>,
     /// An `in` or an `out` waits for its statements.
     contract: bool,
-    found: Vec<Token>,
+    found: &'s mut Vec<Token>,
 }
 
-/// Classifies the non-trivia tokens of `src`, optionally collecting trivia gaps.
-fn classify(src: &[u8], collect_gaps: bool) -> (Vec<Token>, Vec<Raw>) {
+/// Classifies the non-trivia tokens of `src` into `scratch.found` (and trivia
+/// into `scratch.gaps` when `collect_gaps` is true), reusing scratch buffers.
+fn classify_into(src: &[u8], collect_gaps: bool, scratch: &mut Scratch) {
+    scratch.code.clear();
+    scratch.gaps.clear();
+    scratch.found.clear();
     let est = src.len() / 5 + 16;
-    let mut code = Vec::with_capacity(est);
-    let mut gaps = if collect_gaps { Vec::with_capacity(est) } else { Vec::new() };
+    if scratch.code.capacity() < est {
+        scratch.code.reserve(est - scratch.code.len());
+    }
+    if collect_gaps && scratch.gaps.capacity() < est {
+        scratch.gaps.reserve(est - scratch.gaps.len());
+    }
     let mut start = 0;
-    while start < src.len() {
+    let len = src.len();
+    while start < len {
         let token = next(src, start);
-        start = token.end;
+        start = token.end as usize;
         if matches!(token.sort, Sort::Blank | Sort::Comment) {
             if collect_gaps {
-                gaps.push(token);
+                scratch.gaps.push(token);
             }
         } else {
-            code.push(token);
+            scratch.code.push(token);
         }
     }
-    let mates = pairs(src, &code);
-    let mut ends: Vec<usize> = (0..=code.len()).collect();
-    for index in (0..code.len()).rev() {
-        if !matches!(&src[code[index].start..code[index].end], b";" | b"}" | b")" | b"]") {
-            ends[index] = ends[mates[index].max(index) + 1];
+    pairs_into(src, &scratch.code, &mut scratch.mates, &mut scratch.open);
+    let n = scratch.code.len();
+    scratch.ends.clear();
+    scratch.ends.extend(0..=n as u32);
+    for index in (0..n).rev() {
+        let tok = scratch.code[index];
+        let is_stop = tok.end - tok.start == 1
+            && matches!(src[tok.start as usize], b';' | b'}' | b')' | b']');
+        if !is_stop {
+            let mate = scratch.mates[index] as usize;
+            scratch.ends[index] = scratch.ends[mate.max(index) + 1];
         }
     }
-    let cap = code.len();
+    scratch.frames.clear();
+    scratch.frames.push(Frame::new(Bracket::Block, usize::MAX, false));
+    if scratch.found.capacity() < n {
+        scratch.found.reserve(n - scratch.found.len());
+    }
     let mut cutter = Cutter {
         src,
-        code,
-        mates,
-        ends,
-        frames: vec![Frame::new(Bracket::Block, usize::MAX, false)],
+        code: &scratch.code,
+        mates: &scratch.mates,
+        ends: &scratch.ends,
+        frames: &mut scratch.frames,
         last: Class::Semicolon,
         operand: false,
         trailing: false,
         head: None,
         contract: false,
-        found: Vec::with_capacity(cap),
+        found: &mut scratch.found,
     };
     let mut index = 0;
     while index < cutter.code.len() {
@@ -230,32 +303,51 @@ fn classify(src: &[u8], collect_gaps: bool) -> (Vec<Token>, Vec<Raw>) {
         cutter.follow(class, index, index + count);
         index += count;
     }
-    (cutter.found, gaps)
 }
 
 /// Only the non-blank, non-comment tokens of `src`.
 #[allow(dead_code)]
 pub fn cut_code(src: &[u8]) -> Vec<Token> {
-    classify(src, false).0
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        classify_into(src, false, &mut scratch);
+        let out = scratch.found.clone();
+        scratch.trim();
+        out
+    })
 }
 
-/// All tokens of `src`, one after the other and without gaps.
+/// All tokens of `src`, one after the other and without gaps, written into `out`.
 #[allow(dead_code)]
-pub fn cut(src: &[u8]) -> Vec<Token> {
-    let (found, gaps) = classify(src, true);
-    let mut all = Vec::with_capacity(found.len() + gaps.len());
-    let mut gaps = gaps.into_iter().peekable();
-    for token in found {
-        while let Some(gap) = gaps.next_if(|gap| gap.start < token.end) {
-            // A comment in `cast( /* a */ T)` is part of that token.
-            if gap.start < token.start {
-                all.push(trivia(gap));
-            }
+pub fn cut_into(src: &[u8], out: &mut Vec<Token>) {
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        classify_into(src, true, &mut scratch);
+        out.clear();
+        let total = scratch.found.len() + scratch.gaps.len();
+        if out.capacity() < total {
+            out.reserve(total - out.len());
         }
-        all.push(token);
-    }
-    all.extend(gaps.map(trivia));
-    all
+        let gaps = &scratch.gaps;
+        let mut gi = 0;
+        let glen = gaps.len();
+        for &token in &scratch.found {
+            while gi < glen && gaps[gi].start < token.end {
+                let gap = gaps[gi];
+                gi += 1;
+                // A comment in `cast( /* a */ T)` is part of that token.
+                if gap.start < token.start {
+                    out.push(trivia(gap));
+                }
+            }
+            out.push(token);
+        }
+        while gi < glen {
+            out.push(trivia(gaps[gi]));
+            gi += 1;
+        }
+        scratch.trim();
+    })
 }
 
 #[allow(dead_code)]
@@ -321,23 +413,30 @@ fn is_statement(word: &[u8]) -> bool {
     )
 }
 
-impl<'a> Cutter<'a> {
+impl<'a, 's> Cutter<'a, 's> {
+    #[inline(always)]
     fn text(&self, index: usize) -> &'a [u8] {
-        self.code.get(index).map_or(b"", |token| &self.src[token.start..token.end])
+        self.code.get(index).map_or(b"", |token| &self.src[token.start as usize..token.end as usize])
     }
 
+    #[inline(always)]
     fn top(&mut self) -> &mut Frame {
         // The frame of the file is never popped.
         self.frames.last_mut().expect("the file has a frame")
     }
 
+    #[inline(always)]
     fn is_name(&self, index: usize) -> bool {
         self.code.get(index).is_some_and(|token| token.sort == Sort::Word) && !is_reserved(self.text(index))
     }
 
     /// The index after the bracket at `index`, or `index` if none opens there.
+    #[inline(always)]
     fn past(&self, index: usize) -> usize {
-        self.mates.get(index).map_or(index, |mate| if *mate > index { mate + 1 } else { index })
+        self.mates.get(index).map_or(index, |&mate| {
+            let m = mate as usize;
+            if m > index { m + 1 } else { index }
+        })
     }
 
     /// The index after the arguments at `index`, or `index` if there are none.
@@ -440,8 +539,9 @@ impl<'a> Cutter<'a> {
     }
 
     /// The `;` that ends what stands at `index`, or the end of the block.
+    #[inline(always)]
     fn statement_end(&self, index: usize) -> usize {
-        self.ends.get(index).copied().unwrap_or(index)
+        self.ends.get(index).map_or(index, |&e| e as usize)
     }
 
     /// What the token at `index` is, and how many it takes together.
@@ -526,7 +626,7 @@ impl<'a> Cutter<'a> {
             b"if" if signature || self.top().mode == Mode::Header => self.head = Some(Bracket::Head),
             b"in" | b"out" if signature => {
                 // `out (r) { ... }` checks `r`, `out (r; r > 0)` is all there is.
-                self.contract = after == b"{" || self.mates.get(index + 1) == Some(&(index + 3)) && self.text(index) == b"out";
+                self.contract = after == b"{" || self.mates.get(index + 1).is_some_and(|&m| m as usize == index + 3) && self.text(index) == b"out";
                 self.head = (after == b"(").then_some(Bracket::Head);
             }
             b"do" | b"body" if signature && after == b"{" => return Some((Class::Attribute, 1)),
@@ -760,7 +860,7 @@ impl<'a> Cutter<'a> {
     }
 
     fn close(&mut self, index: usize) -> Class {
-        let open = self.mates[index];
+        let open = self.mates[index] as usize;
         match self.frames.iter().rposition(|frame| frame.open == open && open != index) {
             Some(at) => {
                 let bracket = self.frames[at].bracket;
