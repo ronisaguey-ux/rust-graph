@@ -2058,7 +2058,7 @@ impl<'a> Walker<'a> {
                         format!("[\"m\",[{}]]", parts.join(","))
                     }
                 } else {
-                    "0".to_string()
+                    String::new()
                 };
                 word_forms.push((*wline, None, bform, false));
             } else if w.starts_with('[') && w.ends_with(']') && w.len() >= 2 {
@@ -2370,7 +2370,11 @@ impl<'a> Walker<'a> {
                         .filter(|s| Self::tcl_is_ident(s))
                         .collect();
                     let seg_form = if segs.is_empty() {
-                        "0".to_string()
+                        if w.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                            "0".to_string()
+                        } else {
+                            String::new()
+                        }
                     } else if segs.len() == 1 {
                         let mut n = String::from("[\"n\",");
                         push_string(&mut n, &segs[0]);
@@ -2401,9 +2405,18 @@ impl<'a> Walker<'a> {
                     } else {
                         None
                     };
-                    if !is_flag && tail_ident.as_deref().is_some_and(|t| TCL_NOISE.contains(&t)) {
-                        // Reference lexer skips NOISE words and does not trigger juxtaposed calls on preceding words
-                        word_forms.push((*wline, None, "0".to_string(), false));
+                    const TCL_CONTROL_HEAD: &[&str] = &[
+                        "foreach", "while", "switch", "elseif", "try", "until", "unless",
+                    ];
+                    let at_ctrl_head = word_forms.is_empty()
+                        || word_forms.iter().all(|wf| wf.2.is_empty());
+                    if !is_flag
+                        && tail_ident.as_deref().is_some_and(|t| {
+                            TCL_NOISE.contains(&t) || (at_ctrl_head && TCL_CONTROL_HEAD.contains(&t))
+                        })
+                    {
+                        // Reference lexer skips NOISE words and leading control keywords
+                        word_forms.push((*wline, None, String::new(), false));
                     } else if let Some(ident) = tail_ident {
                         let ident = if ident == "this" { "self".to_string() } else { ident };
                         // A -flag or %d / \n starts with an operator byte so it does NOT trigger a call on the preceding word,
@@ -2463,9 +2476,25 @@ impl<'a> Walker<'a> {
         let mut pending: Vec<String> = Vec::new();
         let mut call_depth = 0usize;
         for idx in (0..word_forms.len()).rev() {
-            let (wline, ref ident_opt, ref form_str, _) = word_forms[idx];
+            let (wline, ref ident_opt, ref form_str, is_val) = word_forms[idx];
+            if form_str.is_empty() {
+                continue;
+            }
             let next_is_val = idx + 1 < word_forms.len() && word_forms[idx + 1].3 && word_forms[idx + 1].0 == wline;
+            let next_is_bracket = idx + 1 < word_forms.len()
+                && word_forms[idx + 1].0 == wline
+                && word_forms[idx + 1].2.starts_with("[\"t\",");
+            if next_is_bracket && (ident_opt.is_some() || form_str.starts_with("[\"c\",")) {
+                if pending.last().is_some_and(|p| p.starts_with("[\"t\",")) {
+                    pending.pop();
+                }
+            }
             if pending.is_empty() {
+                if next_is_bracket {
+                    if let Some(cname) = ident_opt {
+                        let _ = self.push_call(cname.clone(), wline);
+                    }
+                }
                 pending.push(form_str.clone());
             } else if let Some(cname) = ident_opt {
                 if next_is_val {
@@ -2474,22 +2503,20 @@ impl<'a> Walker<'a> {
                         call_depth += 1;
                         let arg = flush_merge(&mut pending);
                         pending.push(format!("[\"c\",{cid},0,[{arg}]]"));
-                        if idx > 0 && form_str != "0" {
+                        if idx > 0 && form_str != "0" && !form_str.starts_with("[\"n\",") {
                             pending.push(form_str.clone());
                         }
                     } else {
                         pending.push(format!("[\"c\",{cid},0,[0]]"));
-                        if form_str != "0" {
+                        if form_str != "0" && !form_str.starts_with("[\"n\",") {
                             pending.push(form_str.clone());
                         }
                     }
                 } else {
-                    let next_is_bracket = idx + 1 < word_forms.len()
-                        && word_forms[idx + 1].0 == wline
-                        && word_forms[idx + 1].2.starts_with("[\"t\",");
                     if next_is_bracket {
                         let _ = self.push_call(cname.clone(), wline);
                     }
+                    let _ = is_val;
                     pending.push(form_str.clone());
                 }
             } else {
