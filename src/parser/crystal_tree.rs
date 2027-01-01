@@ -39,8 +39,8 @@ pub(crate) enum Node {
     /// `f(x) { |a| b }`: the call, the parameters and the body.
     Block(Box<Expr>, Vec<Expr>, Box<Expr>),
     Index(Box<Expr>, Vec<Expr>),
-    /// `x : T`: a declaration names `x` and reads nothing.
-    Typed(Box<Expr>),
+    /// `x : T`: a declaration names `x` and records its unambiguous type name, if any.
+    Typed(Box<Expr>, Option<String>),
     /// The target and the value, and whether the target is also read.
     Assign(Box<Expr>, Box<Expr>, bool),
     /// `->(x : T) { x }`
@@ -103,7 +103,7 @@ impl Node {
             Node::Symbol(_) | Node::Refer(_) => {}
             Node::Written(_, items) | Node::Merge(items) | Node::Sequence(items) | Node::Body(items) => items.iter().for_each(see),
             Node::Tag(_, items) | Node::Choice(items) => items.iter().for_each(see),
-            Node::Member(inner, ..) | Node::Label(_, inner) | Node::Typed(inner) | Node::Return(Some(inner)) => see(inner),
+            Node::Member(inner, ..) | Node::Label(_, inner) | Node::Typed(inner, _) | Node::Return(Some(inner)) => see(inner),
             Node::Call(base, items) | Node::Index(base, items) => {
                 see(base);
                 items.iter().for_each(see);
@@ -398,7 +398,7 @@ pub(crate) struct Definition<'e> {
 /// `f(x) : T`, `self.f`, and the `f = c_name(x) : T` of a C library.
 pub(crate) fn definition(signature: &Expr) -> Option<Definition<'_>> {
     match &signature.node {
-        Node::Typed(inner) => definition(inner),
+        Node::Typed(inner, _) => definition(inner),
         Node::Call(callee, params) => Some(Definition { params, ..definition(callee)? }),
         Node::Assign(name, of, _) => {
             let params = definition(of).map_or(&[][..], |of| of.params);
@@ -420,10 +420,41 @@ pub(crate) fn definition(signature: &Expr) -> Option<Definition<'_>> {
 pub(crate) fn head(of: &Expr) -> Option<String> {
     match &of.node {
         Node::Call(callee, _) => head(callee),
-        Node::Typed(inner) => head(inner),
+        Node::Typed(inner, _) => head(inner),
         Node::Written(name, _) => Some(name.clone()),
         _ => of.path().as_deref().map(last),
     }
+}
+
+/// The unambiguous type name of a Crystal type restriction (`Foo`, `Mod::Foo`,
+/// `Foo(T)`, `Foo?`, `Foo | Nil`). Returns `None` for multi-type unions,
+/// procs, tuples, or non-types.
+pub(crate) fn type_name(of: &Expr) -> Option<String> {
+    let inner = match &of.node {
+        Node::Block(call, ..) => &**call,
+        _ => of,
+    };
+    if let Node::Merge(sides) = &inner.node {
+        let mut found: Option<String> = None;
+        for side in sides {
+            if matches!(&side.node, Node::Name(n) if n == "Nil") {
+                continue;
+            }
+            let name = type_name(side)?;
+            if found.as_ref().is_some_and(|prev| prev != &name) {
+                return None;
+            }
+            found = Some(name);
+        }
+        return found;
+    }
+    let candidate = match &inner.node {
+        Node::Call(callee, _) if callee.is_type() => head(callee),
+        _ if inner.is_type() => head(inner),
+        _ => None,
+    }?;
+    let trimmed = candidate.trim_end_matches(['?', '*']);
+    trimmed.starts_with(|c: char| c.is_ascii_uppercase()).then(|| trimmed.to_string())
 }
 
 fn last(path: &str) -> String {
@@ -452,7 +483,7 @@ pub(crate) fn declared(expr: &Expr, names: &mut Vec<String>) {
     match &expr.node {
         Node::Name(name) if name != "_" && !expr.is_type() => names.push(name.clone()),
         Node::Field(name) => names.push(name.clone()),
-        Node::Typed(inner) | Node::Assign(inner, ..) => declared(inner, names),
+        Node::Typed(inner, _) | Node::Assign(inner, ..) => declared(inner, names),
         Node::Merge(items) | Node::Sequence(items) | Node::Body(items) => items.iter().for_each(|item| declared(item, names)),
         // `def move(to place)`: callers say `to`, the method says `place`.
         Node::Call(_, args) => args.iter().for_each(|arg| declared(arg, names)),

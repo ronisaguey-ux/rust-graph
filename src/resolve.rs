@@ -29,7 +29,7 @@ const MAX_LOOKUPS: usize = 1 << 10;
 /// Searches through the imports whose end is kept.
 const MAX_SEARCHES: usize = 1 << 14;
 const CONSTRUCTORS: [&str; 7] = ["__init__", "__construct", "constructor", "initialize", "init", "new", "this"];
-const EXTENSIONS: [&str; 22] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1", ".awk"];
+const EXTENSIONS: [&str; 23] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".cr", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1", ".awk"];
 
 /// Hidden names of Haskell imports: line -> module -> alias -> names.
 type HiddenImports = HashMap<u32, HashMap<String, HashMap<String, HashSet<String>>>>;
@@ -931,9 +931,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[row.file as usize] == family("PY") {
             return self.row_parts(row).is_some_and(|(_, name)| !name.starts_with('_'));
         }
-        // Ruby classes, modules, and top-level definitions are visible across
-        // `require` / `require_relative` / `load`.
-        if self.index.families[row.file as usize] == family("RB") {
+        // Ruby and Crystal classes, modules, and top-level definitions are
+        // visible across `require` / `require_relative` / `load`.
+        if matches!(self.index.families[row.file as usize], f if f == family("RB") || f == family("CR")) {
             return true;
         }
         let Some((_, here)) = self.rust_module(from) else { return false };
@@ -966,6 +966,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if self.index.families[from as usize] == family("PS1") {
             return self.powershell_file(module, from);
+        }
+        if self.index.families[from as usize] == family("CR") {
+            return self.crystal_file(module, from);
         }
         if module.starts_with("./") || module.starts_with("../") {
             return self.exact(&join(dir, module)?, from);
@@ -1014,6 +1017,53 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let sibling = join(dir, &path).and_then(|target| self.exact(&target, from));
         let far = || self.by_suffix(&path, from).filter(|found| module.contains('.') || self.can_require(*found, from));
         self.exact(&path, from).or(sibling).or_else(far)
+    }
+
+    /// The Crystal file that `require` names in `from`: relative paths check
+    /// `<path>.cr` then `<path>/<basename>.cr`; library paths check ancestor
+    /// `src/` and `lib/<shard>/src/` roots before falling back to suffix match.
+    fn crystal_file(&self, module: &str, from: u32) -> Option<u32> {
+        if module.contains('*') {
+            return None;
+        }
+        let importer = self.index.paths[from as usize].as_str();
+        let dir = parent(importer);
+        let exact_or_dir = |stem: &str| {
+            self.exact(stem, from).or_else(|| {
+                let last = stem.rsplit('/').next()?;
+                self.exact(&format!("{stem}/{last}"), from)
+            })
+        };
+        if module.starts_with("./") || module.starts_with("../") {
+            return join(dir, module).and_then(|path| exact_or_dir(&path));
+        }
+        let mut cursor = dir;
+        loop {
+            let is_src = cursor == "src" || cursor.ends_with("/src");
+            if is_src {
+                if let Some(hit) = exact_or_dir(&format!("{cursor}/{module}")) {
+                    return Some(hit);
+                }
+                let root = parent(cursor);
+                let shard = module.split('/').next().unwrap_or(module);
+                let lib_path = if root.is_empty() {
+                    format!("lib/{shard}/src/{module}")
+                } else {
+                    format!("{root}/lib/{shard}/src/{module}")
+                };
+                if let Some(hit) = exact_or_dir(&lib_path) {
+                    return Some(hit);
+                }
+            }
+            if cursor.is_empty() {
+                break;
+            }
+            cursor = parent(cursor);
+        }
+        if let Some(hit) = join(dir, module).and_then(|path| exact_or_dir(&path)) {
+            return Some(hit);
+        }
+        exact_or_dir(module).or_else(|| self.by_suffix(module, from))
     }
 
     /// The script or module that `path` names in `from`: next to it if the path
@@ -1348,7 +1398,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         if let Some(found) = self.method(file, first, method, depth) {
                             return Some((found, false));
                         }
-                        if method == "new" && rest.len() == 1 && self.index.families[file as usize] == family("RB") {
+                        if method == "new"
+                            && rest.len() == 1
+                            && matches!(self.index.families[file as usize], f if f == family("RB") || f == family("CR"))
+                        {
                             return Some(self.construct(row, file, first));
                         }
                         return None;
@@ -2049,7 +2102,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     return Some(row);
                 }
             }
-            if self.index.families[file as usize] == family("RB") {
+            if matches!(self.index.families[file as usize], f if f == family("RB") || f == family("CR")) {
                 if let Some(row) = self.ruby_base_method(file, &base, name, depth) {
                     return Some(row);
                 }
@@ -2117,7 +2170,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     return Some(row);
                 }
             }
-            if self.index.families[file as usize] == family("RB") {
+            if matches!(self.index.families[file as usize], f if f == family("RB") || f == family("CR")) {
                 if let Some(row) = self.ruby_base_method(file, &base, name, depth) {
                     return Some(row);
                 }
@@ -2519,9 +2572,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
-        // In Ruby, `require` / `require_relative` / `load` / `autoload` bring
-        // classes into scope for variables typed by `x = Foo.new`.
-        if facts.tag == "RB" {
+        // In Ruby and Crystal, `require` brings classes into scope for
+        // variables typed by `x = Foo.new` or Crystal type restrictions.
+        if matches!(facts.tag.as_str(), "RB" | "CR") {
             if let Some(owner) = self.ruby_type_owner(file, class) {
                 let leaf = class.rsplit_once('.').map_or(class, |(_, l)| l);
                 if let Some(row) = self.method(owner, leaf, name, 0) {
@@ -2795,9 +2848,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if let Some(name) = path.strip_prefix('$').filter(|_| facts.tag == "PHP") {
             return self.php_held(name, symbol, file, facts);
         }
-        // In Ruby, `super` / `super(args)` calls the same-named method on a
-        // superclass or mixed-in module.
-        if facts.tag == "RB" && path == "super" {
+        // In Ruby and Crystal, `super` / `super(args)` calls the same-named
+        // method on a superclass or mixed-in module.
+        if matches!(facts.tag.as_str(), "RB" | "CR") && path == "super" {
             if symbol.kind == KIND_FUNCTION && !symbol.owner.is_empty() && !symbol.name.is_empty() {
                 if let Some(row) = self.overridden(file, &symbol.owner, &symbol.name) {
                     return Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "super", constructor: false });
@@ -3586,7 +3639,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-class")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
-                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "M") {
+                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "CR" | "M") {
                         (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
@@ -3643,7 +3696,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     (Tag::Extracted, "same-class")
                 } else if facts.tag == "VB" {
                     (Tag::Inferred, "vb-type")
-                } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "M") {
+                } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "CR" | "M") {
                     (Tag::Inferred, "same-class")
                 } else {
                     (Tag::Inferred, "swift-type")
@@ -3755,7 +3808,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-file")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
-                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "M") {
+                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "CR" | "M") {
                         (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
@@ -3801,7 +3854,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         // for two-part names; check qualified `Mod::Reader.new` and imported types.
         if matches!(facts.tag.as_str(), "CR" | "RB") && parts.last() == Some(&"new") {
             let name = parts.iter().rev().nth(1).copied().filter(|name| *name != "self").unwrap_or(class);
-            if facts.tag == "RB" && parts.len() >= 3 && self.index.class_in(file, hash(name)) {
+            if parts.len() >= 3 && self.index.class_in(file, hash(name)) {
                 if let Some(row) = self.method(file, name, "new", 0) {
                     let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-file") } else { (Tag::Inferred, "same-class") };
                     return bound(row, tag, strategy, false);
@@ -3811,7 +3864,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 let (row, constructor) = self.construct(row, file, name);
                 return bound(row, Tag::Extracted, "same-file", constructor);
             }
-            if facts.tag == "RB" && !name.is_empty() {
+            if !name.is_empty() {
                 if let Some(owner) = self.ruby_type_owner(file, name) {
                     if let Some(row) = self.method(owner, name, "new", 0) {
                         return bound(row, Tag::Extracted, "star-import", false);
@@ -3823,9 +3876,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
-        // Ruby qualified constant calls (`Mod::Cls.method`) and no-paren
-        // chained constructor calls (`Cls.new.method`, `Mod::Cls.new.method`).
-        if facts.tag == "RB" && parts.len() >= 3 {
+        // Ruby and Crystal qualified constant calls (`Mod::Cls.method`) and
+        // no-paren chained constructor calls (`Cls.new.method`, `Mod::Cls.new.method`).
+        if matches!(facts.tag.as_str(), "RB" | "CR") && parts.len() >= 3 {
             let method_name = parts[parts.len() - 1];
             let prev = parts[parts.len() - 2];
             if prev == "new" {
