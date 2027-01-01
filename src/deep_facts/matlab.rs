@@ -13,7 +13,7 @@ impl Walker<'_> {
     pub(crate) fn run_matlab(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let items = self.matlab_items(&self.children(self.stack[0].node), 0);
+            let items = self.matlab_child_items(self.stack[0].node, 0);
             Writer::write(self, &Expr::body(items, 1, line));
         }
         self.facts.lines = line;
@@ -26,31 +26,61 @@ impl Walker<'_> {
         let mut chain = Vec::new();
         let mut at = id;
         while matches!(self.kind(at), "binary" | "assignment" | "postfix" | "member" | "call" | "element_reference") {
-            let children = self.children(at);
-            let Some(first) = children.first().copied() else { break };
-            chain.push((at, children));
+            let first = self.node(at).first_child;
+            if first == NONE {
+                break;
+            }
+            let second = self.node(first).next_sibling;
+            if second == NONE {
+                chain.push((at, NONE, NONE));
+            } else {
+                let mut last = second;
+                loop {
+                    let next = self.node(last).next_sibling;
+                    if next == NONE {
+                        break;
+                    }
+                    last = next;
+                }
+                chain.push((at, second, last));
+            }
             at = first;
         }
         let mut left = self.matlab_operand(at, depth);
-        for (at, children) in chain.into_iter().rev() {
-            left = self.matlab_step(left, at, &children[1..], depth);
+        for (at, first, last) in chain.into_iter().rev() {
+            left = self.matlab_step(left, at, first, last, depth);
         }
         left
     }
 
     /// `left` and what an operator or a bracket after it adds.
-    fn matlab_step(&self, left: Expr, id: u32, rest: &[u32], depth: u32) -> Expr {
+    fn matlab_step(&self, left: Expr, id: u32, first: u32, last: u32, depth: u32) -> Expr {
+        if first == NONE {
+            return left;
+        }
         let (line, end) = (left.line, self.end_line(id));
-        let (Some(first), Some(last)) = (rest.first().copied(), rest.last().copied()) else { return left };
+        let many = first != last;
         match self.kind(id) {
-            "binary" if rest.len() > 1 => Expr::infix(left, self.matlab_nested(last, depth)),
-            "assignment" if rest.len() > 1 => Expr::assign(self.text(first), left, self.matlab_nested(last, depth)),
+            "binary" if many => Expr::infix(left, self.matlab_nested(last, depth)),
+            "assignment" if many => Expr::assign(self.text(first), left, self.matlab_nested(last, depth)),
             "postfix" => marked(self.text(last), left, line, end),
-            "member" if rest.len() > 1 => Expr::member(left, self.text(last), self.line(last)),
-            "call" => call(left, self.matlab_items(&self.children(last), depth), end),
-            "element_reference" => element(left, self.matlab_items(&self.children(last), depth), end),
+            "member" if many => Expr::member(left, self.text(last), self.line(last)),
+            "call" => call(left, self.matlab_child_items(last, depth), end),
+            "element_reference" => element(left, self.matlab_child_items(last, depth), end),
             _ => left,
         }
+    }
+
+    fn matlab_child_items(&self, id: u32, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.matlab_is_value(child) {
+                out.push(self.matlab_nested(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
     }
 
     fn matlab_nested(&self, id: u32, depth: u32) -> Expr {
@@ -72,7 +102,7 @@ impl Walker<'_> {
             "identifier" | "constant" | "string" | "bad_string" | "function_handle" | "inherited_method" => true,
             "block" | "outputs" | "parameters" | "elseif_clause" | "else_clause" | "case_clause" | "otherwise_clause" | "catch_clause"
             | "cleanup_clause" => false,
-            _ => !self.children(id).is_empty(),
+            _ => self.node(id).first_child != NONE,
         }
     }
 
@@ -88,7 +118,7 @@ impl Walker<'_> {
     /// and not with the empty lines after it.
     fn matlab_block(&self, parts: &[u32], depth: u32) -> Expr {
         let line = parts.first().map_or(1, |first| self.line(*first));
-        let items = self.matlab_find(parts, "block").map_or_else(Vec::new, |block| self.matlab_items(&self.children(block), depth));
+        let items = self.matlab_find(parts, "block").map_or_else(Vec::new, |block| self.matlab_child_items(block, depth));
         let end = items.last().map_or(line, |last| last.end);
         Expr::body(items, line, end)
     }
@@ -136,13 +166,23 @@ impl Walker<'_> {
     }
 
     fn matlab_operand(&self, id: u32, depth: u32) -> Expr {
-        let (line, end) = (self.line(id), self.end_line(id));
+        let kind = self.kind(id);
+        let line = self.line(id);
+        match kind {
+            "identifier" => return named(self.text(id), line),
+            "function_handle" | "inherited_method" => return handle(self.text(id), line),
+            "constant" | "string" | "bad_string" => return Expr::new(Node::Constant, line, self.end_line(id)),
+            "return_statement" => return Expr::new(Node::Return(None), line, self.end_line(id)),
+            "parenthesized_expression" | "matrix" | "cell" => {
+                return Expr::list(self.matlab_child_items(id, depth), false, line, self.end_line(id));
+            }
+            _ => {}
+        }
+        let end = self.end_line(id);
         let parts = self.children(id);
         let block = || self.matlab_block(&parts, depth);
         let value = || self.matlab_value(&parts, depth);
-        let node = match self.kind(id) {
-            "identifier" => return named(self.text(id), line),
-            "function_handle" | "inherited_method" => return handle(self.text(id), line),
+        let node = match kind {
             "unary" => {
                 let op = parts.first().map_or(&b""[..], |op| self.text(*op));
                 return marked(op, self.matlab_value(parts.get(1..).unwrap_or_default(), depth), line, end);

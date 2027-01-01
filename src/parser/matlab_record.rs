@@ -160,13 +160,13 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     /// `name`, or `self` for the object of the method.
-    fn own(&self, name: &str) -> String {
-        if self.is_receiver(name) { "self".to_string() } else { name.to_string() }
+    fn own<'a>(&self, name: &'a str) -> &'a str {
+        if self.is_receiver(name) { "self" } else { name }
     }
 
     fn path(&self, expr: &Expr) -> Option<String> {
         match &expr.node {
-            Node::Name(name) | Node::Declared(_, name) => Some(self.own(name)),
+            Node::Name(name) | Node::Declared(_, name) => Some(self.own(name).to_string()),
             Node::Member(base, name, _) => Some(format!("{}.{name}", self.path(base)?)),
             _ => None,
         }
@@ -219,7 +219,7 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     /// What the outputs hold where a function ends.
     fn hand_on(&mut self, line: u32) {
-        let atoms = self.outputs.iter().map(|name| atom(&self.own(name))).collect();
+        let atoms = self.outputs.iter().map(|name| atom(self.own(name))).collect();
         self.sink.event(&format!("[\"r\",{line},{}]", merged(atoms)));
     }
 
@@ -230,11 +230,14 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn bind(&mut self, names: &[String], value: &str, line: u32, weak: bool) {
-        if names.is_empty() {
-            return self.effect(value, line);
+        match names {
+            [] => self.effect(value, line),
+            [one] => self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(one), u8::from(weak))),
+            _ => {
+                let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+                self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+            }
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -251,7 +254,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Name(name) if self.names.functions.contains(name) && !self.is_variable(name) => self.called(expr, &[], atoms),
             // `obj.area`, where `area` is a method.
             Node::Member(_, name, _) if self.names.methods.contains(name) && !self.names.fields.contains(name) => self.called(expr, &[], atoms),
-            Node::Name(name) | Node::Declared(_, name) => atoms.push(atom(&self.own(name))),
+            Node::Name(name) | Node::Declared(_, name) => atoms.push(atom(self.own(name))),
             Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
             Node::Member(base, ..) => match self.path(expr) {
                 Some(path) => atoms.push(atom(&path)),
@@ -278,6 +281,11 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn calls_in(&mut self, expr: &Expr, atoms: &mut Vec<String>) {
+        match &expr.node {
+            Node::Constant | Node::Text(_) => return,
+            Node::Name(name) if !self.names.functions.contains(name) || self.is_variable(name) => return,
+            _ => {}
+        }
         let mut inner = Vec::new();
         self.value(expr, &mut inner);
         atoms.extend(inner.into_iter().filter(|atom| atom.starts_with("[\"c\"")));
@@ -353,7 +361,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         let outputs = std::mem::replace(&mut self.outputs, results);
         self.scopes.push(scope);
         self.within += 1;
-        let params = params.iter().map(|param| self.own(param)).collect();
+        let params = params.iter().map(|param| self.own(param).to_string()).collect();
         let owner = self.sink.owner();
         self.sink.open_in(name, owner, params, expr.line);
         routine.params.iter().chain(&routine.body[1..]).for_each(|item| self.statement(item));
