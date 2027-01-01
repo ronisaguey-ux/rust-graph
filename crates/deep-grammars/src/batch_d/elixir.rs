@@ -59,6 +59,7 @@ rust_graph_deep::grammar! { ELIXIR {
         PLUS = "+",
         MINUS = "-",
         STAR = "*",
+        POW = "**",
         SLASH = "/",
         CONCAT = "<>",
         /// `<<` and `>>`: a bitstring's delimiters, distinct from `<` and `>` so
@@ -285,6 +286,7 @@ rust_graph_deep::grammar! { ELIXIR {
         right "|" => cons,
         left "+" | "-" => arithmetic,
         left "*" | "/" => arithmetic,
+        left "**" => arithmetic,
         left "|||" => bitwise_or,
         left "&&&" => bitwise_and,
         left "^^^" => bitwise_xor,
@@ -314,7 +316,7 @@ rust_graph_deep::grammar! { ELIXIR {
     /// Members include quoted names (`:erlang."=:="(a, b)`) and operator functions.
     _member_name:
         NAME | VARIABLE | keyword_name | STRING
-        | "++" | "--" | "+" | "-" | "*" | "/" | "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "<>" | "|>"
+        | "++" | "--" | "+" | "-" | "*" | "**" | "/" | "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "<>" | "|>"
         | "||" | "&&" | "!" | "^" | "&" | "=~" | "<-" | "->" | "::" | "//" | "<<<" | ">>>" | "~~~" | "|" | "=",
 
     _primary:
@@ -405,21 +407,8 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'#' => { lex::line_comment(c); COMMENT }
         b'"' => {
             if c.peek_at(1) == b'"' && c.peek_at(2) == b'"' {
-                c.bump_n(3);
-                loop {
-                    if c.at_end() { return BAD_STRING; }
-                    // An escaped quote does not close the heredoc: a script
-                    // inside one may end a line with `\"""`.
-                    if c.peek() == b'\\' {
-                        c.bump();
-                        c.bump_char();
-                        continue;
-                    }
-                    if c.starts_with(b"\"\"\"") { c.bump_n(3); return STRING; }
-                    c.bump_char();
-                }
-            }
-            if quoted_interpolated(c) {
+                if heredoc_interpolated(c, b"\"\"\"", true, 0) { STRING } else { BAD_STRING }
+            } else if quoted_interpolated(c, b'"', 0) {
                 if eat_kw_colon(c) { KEYWORD_KEY } else { STRING }
             } else {
                 BAD_STRING
@@ -427,19 +416,8 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'\'' => {
             if c.peek_at(1) == b'\'' && c.peek_at(2) == b'\'' {
-                c.bump_n(3);
-                loop {
-                    if c.at_end() { return BAD_STRING; }
-                    if c.peek() == b'\\' {
-                        c.bump();
-                        c.bump_char();
-                        continue;
-                    }
-                    if c.starts_with(b"'''") { c.bump_n(3); return STRING; }
-                    c.bump_char();
-                }
-            }
-            if lex::quoted(c, b'\'') {
+                if heredoc_interpolated(c, b"'''", true, 0) { STRING } else { BAD_STRING }
+            } else if quoted_interpolated(c, b'\'', 0) {
                 if eat_kw_colon(c) { KEYWORD_KEY } else { STRING }
             } else {
                 BAD_STRING
@@ -451,55 +429,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'~' => {
             // `~r/.../iu`, `~w[a b]a`, `~S"""..."""`: the sigil letter opens a
-            // literal whose body is opaque. A paired delimiter nests, any other
-            // delimiter closes on itself, a backslash escapes the next byte, and
-            // the modifiers are the letters just after the close.
+            // literal whose body is opaque. Lowercase sigils interpolate `#{...}`;
+            // paired delimiters do not nest (only `\` escapes the close).
             if !c.peek_at(1).is_ascii_alphabetic() {
                 c.bump();
                 return UNKNOWN;
             }
-            // A sigil name is every letter after the `~` (`~r`, `~MAT`), then
-            // the delimiter.
-            c.bump();
-            c.eat_while(|byte| byte.is_ascii_alphabetic());
-            let heredoc: Option<&[u8]> = if c.starts_with(b"\"\"\"") {
-                Some(b"\"\"\"")
-            } else if c.starts_with(b"'''") {
-                Some(b"'''")
-            } else {
-                None
-            };
-            if let Some(triple) = heredoc {
-                c.bump_n(3);
-                loop {
-                    if c.at_end() { return BAD_STRING; }
-                    if c.peek() == b'\\' {
-                        c.bump();
-                        c.bump_char();
-                        continue;
-                    }
-                    if c.starts_with(triple) { c.bump_n(3); break; }
-                    c.bump_char();
-                }
-            } else {
-                let open = c.peek();
-                let close = match open { b'(' => b')', b'[' => b']', b'{' => b'}', b'<' => b'>', other => other };
-                c.bump();
-                let mut depth = 1u32;
-                loop {
-                    if c.at_end() { return BAD_STRING; }
-                    let byte = c.peek();
-                    if byte == b'\\' { c.bump(); c.bump_char(); continue; }
-                    c.bump_char();
-                    if open != close && byte == open { depth += 1; }
-                    if byte == close {
-                        depth -= 1;
-                        if depth == 0 { break; }
-                    }
-                }
-            }
-            c.eat_while(|byte| byte.is_ascii_alphabetic());
-            SIGIL
+            if scan_sigil(c, 0) { SIGIL } else { BAD_STRING }
         }
         b':' => {
             if c.peek_at(1) == b':' { c.bump_n(2); return COLONCOLON; }
@@ -507,21 +443,19 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             // `:"a b"`, `:'a b'`: a quoted atom is one token.
             if matches!(c.peek(), b'"' | b'\'') {
                 let quote = c.peek();
-                c.bump();
-                while !c.at_end() {
-                    match c.peek() {
-                        b'\\' => { c.bump(); c.bump_char(); }
-                        byte if byte == quote => { c.bump(); break; }
-                        _ => c.bump_char(),
-                    }
-                }
+                let _ = quoted_interpolated(c, quote, 0);
                 return ATOM;
             }
-            // Non-ASCII bytes too: `:olá` is one atom.
-            let named = c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte >= 0x80 || matches!(byte, b'_' | b'@' | b'?' | b'!'));
+            // Non-ASCII bytes too: `:olá` is one atom. Must start with an
+            // identifier byte so `:!=` and `:!==` stay operator atoms.
+            let named = if matches!(c.peek(), b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80..=0xFF) {
+                c.eat_while(|byte| byte.is_ascii_alphanumeric() || byte >= 0x80 || matches!(byte, b'_' | b'@' | b'?' | b'!'))
+            } else {
+                0
+            };
             if named == 0 {
-                // `:==`, `:{}`, `:%{}`: an atom named by punctuation or a
-                // balanced bracket group is one token.
+                // `:==`, `:\\`, `:!=`, `:{}`, `:%{}`: an atom named by punctuation
+                // or a balanced bracket group is one token.
                 let mut close = 0u8;
                 let mut depth = 0u32;
                 while !c.at_end() {
@@ -541,7 +475,7 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
                         b'{' => { close = b'}'; depth = 1; c.bump(); }
                         b'[' => { close = b']'; depth = 1; c.bump(); }
                         b'(' => { close = b')'; depth = 1; c.bump(); }
-                        b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^' | b'%' | b'?' | b'@' | b'.' => c.bump(),
+                        b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'!' | b'~' | b'^' | b'%' | b'?' | b'@' | b'.' | b'\\' => c.bump(),
                         _ => break,
                     }
                 }
@@ -704,6 +638,10 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             c.bump();
             if eat_kw_colon(c) { KEYWORD_KEY } else { MINUS }
         }
+        b'*' if c.peek_at(1) == b'*' => {
+            c.bump_n(2);
+            if eat_kw_colon(c) { KEYWORD_KEY } else { POW }
+        }
         b'*' => {
             c.bump();
             if eat_kw_colon(c) { KEYWORD_KEY } else { STAR }
@@ -752,7 +690,17 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             c.bump();
             if eat_kw_colon(c) { KEYWORD_KEY } else { CARET }
         }
-        b'%' => { c.bump(); PERCENT }
+        b'%' if c.starts_with(b"%{}")
+            && c.peek_at(3) == b':'
+            && matches!(c.peek_at(4), b' ' | b'\t' | b'\r' | b'\n') =>
+        {
+            c.bump_n(4);
+            KEYWORD_KEY
+        }
+        b'%' => {
+            c.bump();
+            if eat_kw_colon(c) { KEYWORD_KEY } else { PERCENT }
+        }
         b'?' if !matches!(c.peek_at(1), b' ' | b'\t' | b'\r' | b'\n' | 0) => {
             // `?a`, `?\n`, `?\x41`: a character literal is one number.
             c.bump();
@@ -776,60 +724,182 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             NUMBER
         }
         b'?' => { c.bump(); QUESTION }
-        b'@' => { c.bump(); AT }
+        b'@' => {
+            c.bump();
+            if eat_kw_colon(c) { KEYWORD_KEY } else { AT }
+        }
         _ => UNKNOWN,
     }
 }
 
-/// A double-quoted literal, with `#{...}` interpolation read as part of it:
-/// the interpolated expression may hold strings of its own
-/// (`"#{foo("x")}"`), and a plain scan would end the literal at the first
-/// inner quote.
-fn quoted_interpolated(c: &mut Cursor) -> bool {
+/// A double- or single-quoted literal (which may span multiple lines in Elixir),
+/// with `#{...}` interpolation read as part of it.
+fn quoted_interpolated(c: &mut Cursor, quote: u8, nest: u32) -> bool {
     c.bump();
     loop {
         if c.at_end() {
             return false;
         }
-        match c.peek() {
-            b'\n' | b'\r' => return false,
-            b'\\' => {
+        let byte = c.peek();
+        if byte == b'\\' {
+            c.bump();
+            c.bump_char();
+        } else if byte == quote {
+            c.bump();
+            return true;
+        } else if byte == b'#' && c.peek_at(1) == b'{' && nest < 32 {
+            if !eat_interpolation(c, nest + 1) {
+                return false;
+            }
+        } else {
+            c.bump_char();
+        }
+    }
+}
+
+/// A `"""..."""` or `'''...'''` heredoc, optionally handling `#{...}` interpolation
+/// (which may itself contain nested heredocs, strings, or sigils).
+fn heredoc_interpolated(c: &mut Cursor, delim: &[u8], interp: bool, nest: u32) -> bool {
+    c.bump_n(3);
+    loop {
+        if c.at_end() {
+            return false;
+        }
+        if c.peek() == b'\\' {
+            c.bump();
+            c.bump_char();
+            continue;
+        }
+        if interp && c.peek() == b'#' && c.peek_at(1) == b'{' && nest < 32 {
+            if !eat_interpolation(c, nest + 1) {
+                return false;
+            }
+            continue;
+        }
+        if c.starts_with(delim) {
+            c.bump_n(3);
+            return true;
+        }
+        c.bump_char();
+    }
+}
+
+/// Scan a sigil starting at `~`: lowercase sigils interpolate `#{...}`,
+/// uppercase sigils are raw, and paired delimiters do not nest.
+fn scan_sigil(c: &mut Cursor, nest: u32) -> bool {
+    let interp = c.peek_at(1).is_ascii_lowercase();
+    c.bump();
+    c.eat_while(|byte| byte.is_ascii_alphabetic());
+    let heredoc: Option<&[u8]> = if c.starts_with(b"\"\"\"") {
+        Some(b"\"\"\"")
+    } else if c.starts_with(b"'''") {
+        Some(b"'''")
+    } else {
+        None
+    };
+    if let Some(triple) = heredoc {
+        if !heredoc_interpolated(c, triple, interp, nest) {
+            return false;
+        }
+    } else {
+        if c.at_end() {
+            return false;
+        }
+        let open = c.peek();
+        let close = match open {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            b'<' => b'>',
+            other => other,
+        };
+        c.bump();
+        loop {
+            if c.at_end() {
+                return false;
+            }
+            let byte = c.peek();
+            if byte == b'\\' {
                 c.bump();
                 c.bump_char();
+                continue;
             }
-            b'"' => {
+            if interp && byte == b'#' && c.peek_at(1) == b'{' && nest < 32 {
+                if !eat_interpolation(c, nest + 1) {
+                    return false;
+                }
+                continue;
+            }
+            c.bump_char();
+            if byte == close {
+                break;
+            }
+        }
+    }
+    c.eat_while(|byte| byte.is_ascii_alphabetic());
+    true
+}
+
+/// Consume `#{...}` interpolation body, handling nested braces, strings,
+/// heredocs, sigils, char literals, and `#` line comments.
+fn eat_interpolation(c: &mut Cursor, nest: u32) -> bool {
+    c.bump_n(2);
+    let mut depth = 1u32;
+    while !c.at_end() && depth > 0 {
+        match c.peek() {
+            b'{' => {
+                depth += 1;
                 c.bump();
-                return true;
+            }
+            b'}' => {
+                depth -= 1;
+                c.bump();
             }
             b'#' if c.peek_at(1) == b'{' => {
+                depth += 1;
                 c.bump_n(2);
-                let mut depth = 1u32;
-                while !c.at_end() && depth > 0 {
-                    match c.peek() {
-                        b'{' => {
-                            depth += 1;
-                            c.bump();
-                        }
-                        b'}' => {
-                            depth -= 1;
-                            c.bump();
-                        }
-                        b'#' if c.peek_at(1) == b'{' => {
-                            depth += 1;
-                            c.bump_n(2);
-                        }
-                        b'"' => {
-                            if !quoted_interpolated(c) {
-                                return false;
-                            }
-                        }
-                        _ => c.bump_char(),
-                    }
+            }
+            b'#' => {
+                while !c.at_end() && c.peek() != b'\n' {
+                    c.bump_char();
                 }
+            }
+            b'"' if c.starts_with(b"\"\"\"") => {
+                if !heredoc_interpolated(c, b"\"\"\"", true, nest) {
+                    return false;
+                }
+            }
+            b'\'' if c.starts_with(b"'''") => {
+                if !heredoc_interpolated(c, b"'''", true, nest) {
+                    return false;
+                }
+            }
+            b'"' => {
+                if !quoted_interpolated(c, b'"', nest) {
+                    return false;
+                }
+            }
+            b'\'' => {
+                if !quoted_interpolated(c, b'\'', nest) {
+                    return false;
+                }
+            }
+            b'~' if c.peek_at(1).is_ascii_alphabetic() => {
+                if !scan_sigil(c, nest) {
+                    return false;
+                }
+            }
+            b'?' if !matches!(c.peek_at(1), b' ' | b'\t' | b'\r' | b'\n' | 0) => {
+                c.bump();
+                if c.peek() == b'\\' {
+                    c.bump();
+                }
+                c.bump_char();
             }
             _ => c.bump_char(),
         }
     }
+    depth == 0
 }
 
 fn keyword(text: &[u8]) -> Kind {
@@ -1102,6 +1172,41 @@ defmodule FormsAndGuards do
   end
 end
 "#;
+        assert_eq!(error_count(src), 0);
+    }
+
+    #[test]
+    fn heredoc_sigil_interp_op_atoms_pow_and_special_kw_keys() {
+        let src = r##"
+defmodule LexerForms do
+  for verb <- [:get, :head] do
+    @doc """
+    Route for #{verb}.
+    #{if verb == :head do
+      """
+      By default, `Plug.Head` is included,
+      which converts HEAD requests.
+      """
+    end}
+    """
+    def route(unquote(verb)), do: :ok
+  end
+
+  @spec pow(integer, non_neg_integer) :: integer
+  def pow(base, exponent), do: base ** exponent
+
+  def literals(schema, route_base) do
+    ops = [:\\, :!=, :!==, :===, :==, :<-]
+    kws = [@: 1, %: :%{}, %{}: :%, **: 2]
+    r1 = ~r{\n1{1\}23}
+    r2 = ~r((1\)(2\)3)
+    s1 = ~s|live "#{route_base}/:#{schema.opts[:primary_key] || :id}", Show|
+    m1 = capture("line1
+      line2")
+    {ops, kws, r1, r2, s1, m1}
+  end
+end
+"##;
         assert_eq!(error_count(src), 0);
     }
 }
