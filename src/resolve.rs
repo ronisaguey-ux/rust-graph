@@ -510,6 +510,9 @@ pub struct Resolver<'a, S: ImportSource> {
     /// Per (importing file, MATLAB package path) the file that the package
     /// folder names, or `None` when no unique file matches.
     matlab_packages: HashMap<(u32, String), Option<u32>>,
+    /// Per (importing Dart file, hash(class_ref)) the file that declares that
+    /// class/typedef via open or prefixed imports, avoiding repeated barrel walks.
+    dart_type_owners: HashMap<(u32, u64), Option<u32>, BuildHasherDefault<Mixer>>,
 }
 
 /// The bases a JavaScript prototype assignment states:
@@ -660,6 +663,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             in_file_cache: HashMap::new(),
             through_cache: HashMap::new(),
             matlab_packages: HashMap::new(),
+            dart_type_owners: HashMap::default(),
         }
     }
 
@@ -1032,6 +1036,104 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             self.exact(&join(root, &format!("lib/{path}"))?, from)
         };
         self.exact(&named, from).or_else(|| self.by_suffix(&named, from)).or_else(own)
+    }
+
+    fn dart_hides(imports: &[Import], import: &Import, name: &str) -> bool {
+        imports.iter().any(|hide| {
+            hide.kind == IMPORT_HIDE
+                && hide.line == import.line
+                && hide.module == import.module
+                && hide.alias == import.alias
+                && hide.name == name
+        })
+    }
+
+    /// Resolve a Dart class/typedef reference `class` (either `prefix.Type` via
+    /// an `as` import or bare `Type` via an open/star import) to the file that
+    /// declares it, caching per `(file, hash(class))`.
+    fn dart_type_owner(&mut self, file: u32, class: &str) -> Option<u32> {
+        let leaf = class.split_once('.').map_or(class, |(_, l)| l);
+        self.index.holders(hash(leaf))?;
+        let key = (file, hash(class));
+        if let Some(&cached) = self.dart_type_owners.get(&key) {
+            return cached;
+        }
+        let imports = self.source.imports_of(file);
+        let has_hides = imports.iter().any(|imp| imp.kind == IMPORT_HIDE);
+        let found = if let Some((prefix, leaf)) = class.split_once('.') {
+            let mut hit = None;
+            for import in imports.iter().filter(|import| import.kind == IMPORT_MODULE && import.alias == prefix) {
+                if has_hides && Self::dart_hides(&imports, import, leaf) {
+                    continue;
+                }
+                if let Some(target) = self.module_file(&import.module, file) {
+                    if let Some((row, _)) = self.in_file(target, &[leaf], 0, Some(file)) {
+                        if row.kind == KIND_CLASS {
+                            hit = Some(row.file);
+                            break;
+                        }
+                    }
+                }
+            }
+            hit
+        } else {
+            let mut hit = None;
+            for import in imports.iter().filter(|import| import.kind == IMPORT_STAR) {
+                if has_hides && Self::dart_hides(&imports, import, class) {
+                    continue;
+                }
+                if let Some(target) = self.module_file(&import.module, file) {
+                    if let Some((row, _)) = self.in_file(target, &[class], 0, Some(file)) {
+                        if row.kind == KIND_CLASS {
+                            hit = Some(row.file);
+                            break;
+                        }
+                    }
+                }
+            }
+            hit
+        };
+        if self.dart_type_owners.len() >= 16_384 {
+            self.dart_type_owners.clear();
+        }
+        self.dart_type_owners.insert(key, found);
+        found
+    }
+
+    /// Resolve a method `name` on an imported Dart base/mixin/typedef target `base`
+    /// (either `prefix.Type` via an `as` import or bare `Type` via an open import).
+    fn dart_base_method(&mut self, file: u32, base: &str, name: &str, depth: usize) -> Option<Row> {
+        let owner = self.dart_type_owner(file, base)?;
+        let leaf = base.split_once('.').map_or(base, |(_, l)| l);
+        self.method(owner, leaf, name, depth + 1)
+    }
+
+    /// Resolve `super(...)` in a Dart constructor to the default constructor of
+    /// the class's first base.
+    fn dart_super_ctor(&mut self, file: u32, class: &str) -> Option<Row> {
+        let base = self.source.bases_of(file, class).into_iter().next()?;
+        if self.index.class_in(file, hash(&base)) {
+            if let Some(row) = self.index.top_level(file, hash(&base)) {
+                return Some(self.construct(row, file, &base).0);
+            }
+        }
+        let leaf = base.split_once('.').map_or(base.as_str(), |(_, l)| l);
+        if let Some(owner) = self.dart_type_owner(file, &base) {
+            if let Some(row) = self.index.top_level(owner, hash(leaf)) {
+                return Some(self.construct(row, owner, leaf).0);
+            }
+        }
+        if !base.contains('.') {
+            let imports = self.source.imports_of(file);
+            for import in imports.iter().filter(|import| import.alias == base) {
+                if let Some((owner_file, class_name)) = self.class_through(import, file) {
+                    if let Some(row) = self.index.top_level(owner_file, hash(&class_name)) {
+                        return Some(self.construct(row, owner_file, &class_name).0);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Whether the Lua file `found` is what one word names in `from`. The word
@@ -1632,6 +1734,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     }
                 }
             }
+            if self.index.families[file as usize] == family("DART") {
+                if let Some(row) = self.dart_base_method(file, &base, name, depth) {
+                    return Some(row);
+                }
+            }
         }
         self.dead_methods.record(key, depth);
         None
@@ -1683,6 +1790,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     if let Some(row) = self.method(owner_file, &class_name, name, depth + 1) {
                         return Some(row);
                     }
+                }
+            }
+            if self.index.families[file as usize] == family("DART") {
+                if let Some(row) = self.dart_base_method(file, &base, name, depth) {
+                    return Some(row);
                 }
             }
         }
@@ -2077,6 +2189,17 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if facts.tag == "D" {
             for import in facts.imports.iter().filter(|import| import.kind == IMPORT_STAR) {
                 if let Some((row, _)) = self.through(import, &[class, name], file, 0) {
+                    return Some((row, "typed-variable"));
+                }
+            }
+        }
+        // In Dart, open imports (`import 'a.dart';`, `part`, `export`) and
+        // prefixed imports (`import 'a.dart' as p;`) bring classes into scope
+        // for typed variables (`WidgetTester tester`, `p.Box box`).
+        if facts.tag == "DART" {
+            if let Some(owner) = self.dart_type_owner(file, class) {
+                let leaf = class.split_once('.').map_or(class, |(_, l)| l);
+                if let Some(row) = self.method(owner, leaf, name, 0) {
                     return Some((row, "typed-variable"));
                 }
             }
@@ -2929,8 +3052,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             return Outcome::Unknown;
         }
-        if parts[0] == "super" && facts.tag == "SOL" {
-            let found = parts.get(1).filter(|_| parts.len() == 2).and_then(|name| self.overridden(file, class, name));
+        if parts[0] == "super" && matches!(facts.tag.as_str(), "SOL" | "DART") {
+            let found = if parts.len() == 2 && !class.is_empty() {
+                self.overridden(file, class, parts[1])
+            } else if facts.tag == "DART" && parts.len() == 1 && !class.is_empty() {
+                self.dart_super_ctor(file, class)
+            } else {
+                None
+            };
             return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "super", false));
         }
         if parts[0] == "mybase" && facts.tag == "VB" && parts.len() == 2 && !class.is_empty() {
@@ -2973,6 +3102,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-class")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
+                    } else if facts.tag == "DART" {
+                        (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
                     };
@@ -3020,6 +3151,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     (Tag::Extracted, "same-class")
                 } else if facts.tag == "VB" {
                     (Tag::Inferred, "vb-type")
+                } else if facts.tag == "DART" {
+                    (Tag::Inferred, "same-class")
                 } else {
                     (Tag::Inferred, "swift-type")
                 };
@@ -3111,6 +3244,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-file")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
+                    } else if facts.tag == "DART" {
+                        (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
                     };
