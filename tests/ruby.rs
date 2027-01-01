@@ -371,3 +371,157 @@ end
     assert!(!json.contains(r#""id":"attrs_reflect.rb:Service.instance_writer""#), "keyword option became a method: {json}");
     assert!(!json.contains(r#"".top_helper""#), "top-level module_function got a leading dot: {json}");
 }
+
+/// The symbols, imports, edges and flows one reader writes for a multi-file tree.
+fn build_tree(name: &str, files: &[(&str, &str)], reader: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("rg-ruby-tree-{}-{name}{reader}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (rel, body) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("a temporary directory");
+        }
+        std::fs::write(&path, body).expect("the sample is written");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", reader, "--stdout"])
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{reader} ends with {}", out.status);
+    let graph = String::from_utf8(out.stdout).expect("UTF-8 output");
+    let rows = ["\"id\":", "\"module\":", "\"caller\":", "\"events\":"];
+    let kept: Vec<&str> = graph.lines().filter(|line| rows.iter().any(|row| line.contains(row))).collect();
+    kept.join("\n")
+}
+
+#[track_caller]
+fn record_tree(name: &str, files: &[(&str, &str)]) -> String {
+    let mut records: Vec<String> = readers().iter().map(|reader| build_tree(name, files, reader)).collect();
+    assert!(records.windows(2).all(|pair| pair[0] == pair[1]), "the readers differ:\n{}", records.join("\n\n"));
+    records.swap_remove(0)
+}
+
+/// Cross-file inheritance, mixins (`include`/`prepend`/`extend`), `override` edges,
+/// and `super` / `super(args)` calls resolve through `require_relative` and `autoload`.
+#[test]
+fn cross_file_inheritance_mixins_and_super() {
+    let json = record_tree(
+        "inherit_super",
+        &[
+            (
+                "base.rb",
+                r#"module Core
+  class Base
+    def initialize(name)
+      @name = name
+    end
+    def greet
+      @name
+    end
+    def inherited_only
+      42
+    end
+  end
+end
+"#,
+            ),
+            (
+                "helper.rb",
+                r#"module Helper
+  def assist
+    1
+  end
+end
+"#,
+            ),
+            (
+                "child.rb",
+                r#"require_relative "base"
+autoload :Helper, "helper"
+
+class Child < Core::Base
+  include Helper
+
+  def initialize(name)
+    super(name)
+  end
+
+  def greet
+    super
+    inherited_only
+    self.assist
+  end
+end
+"#,
+            ),
+        ],
+    );
+    holds(&json, &[
+        r#""caller":"child.rb:Child.initialize","callee":"base.rb:Base.initialize","line":8,"kind":"call","tag":"EXTRACTED","strategy":"super""#,
+        r#""caller":"child.rb:Child.greet","callee":"base.rb:Base.greet","line":12,"kind":"call","tag":"EXTRACTED","strategy":"super""#,
+        r#""caller":"child.rb:Child.greet","callee":"base.rb:Base.inherited_only","line":13,"kind":"call","tag":"INFERRED","strategy":"same-class""#,
+        r#""caller":"child.rb:Child.greet","callee":"helper.rb:Helper.assist","line":14,"kind":"call","tag":"INFERRED","strategy":"same-class""#,
+        r#""caller":"child.rb:Child.greet","callee":"base.rb:Base.greet","line":11,"kind":"inherit","tag":"EXTRACTED","strategy":"override""#,
+    ]);
+    assert!(!json.contains("swift-type"), "Ruby cross-file call was tagged swift-type:\n{json}");
+}
+
+/// Cross-file `Class.new`, qualified `Mod::Cls.new` / `Mod::Cls.method`, no-paren
+/// chained `Cls.new.run`, and cross-file typed variables (`x = Cls.new; x.run`).
+#[test]
+fn cross_file_constructors_qualified_constants_and_typed_vars() {
+    let json = record_tree(
+        "ctors_qualified",
+        &[
+            (
+                "worker.rb",
+                r#"module Jobs
+  class Worker
+    def initialize(id)
+      @id = id
+    end
+    def self.build
+      new(0)
+    end
+    def run
+      @id
+    end
+  end
+
+  class Custom
+    def self.new
+      allocate
+    end
+    def work
+      1
+    end
+  end
+end
+"#,
+            ),
+            (
+                "main.rb",
+                r#"require_relative "worker"
+
+def driver
+  w = Jobs::Worker.new(1)
+  w.run
+  Jobs::Worker.build
+  Jobs::Worker.new.run
+  Jobs::Worker.new(2).run
+  Jobs::Custom.new
+end
+"#,
+            ),
+        ],
+    );
+    holds(&json, &[
+        r#""caller":"main.rb:driver","callee":"worker.rb:Worker.initialize","line":4,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#,
+        r#""caller":"main.rb:driver","callee":"worker.rb:Worker.run","line":5,"kind":"call","tag":"INFERRED","strategy":"typed-variable""#,
+        r#""caller":"main.rb:driver","callee":"worker.rb:Worker.build","line":6,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#,
+        r#""caller":"main.rb:driver","callee":"worker.rb:Worker.run","line":7,"kind":"call","tag":"INFERRED","strategy":"receiver-call""#,
+        r#""caller":"main.rb:driver","callee":"worker.rb:Worker.run","line":8,"kind":"call","tag":"INFERRED","strategy":"receiver-call""#,
+        r#""caller":"main.rb:driver","callee":"worker.rb:Custom.new","line":9,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#,
+    ]);
+}
