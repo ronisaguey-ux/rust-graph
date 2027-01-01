@@ -9,8 +9,10 @@ use super::d_tree::{Expr, Module, Node, Routine, Try, Type};
 use super::dart_tree::{is_class, made};
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
-use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
+use crate::facts::{Import, IMPORT_HIDE, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
@@ -76,16 +78,16 @@ fn callee_path(callee: &Expr) -> Option<String> {
 }
 
 /// The path that the calls before a dot start from: `a` for `a.b().c(d)`.
-fn origin(callee: &Expr) -> String {
+fn origin(callee: &Expr) -> Cow<'static, str> {
     let mut at = callee;
     loop {
         at = match &at.node {
             Node::Member(base, ..) => match base.path() {
-                Some(path) => return read(&path).unwrap_or_else(|| "0".to_string()),
+                Some(path) => return read(&path).map_or(Cow::Borrowed("0"), Cow::Owned),
                 None => base,
             },
             Node::Call(base, _) | Node::Index(base, _) | Node::Instance(base, _) => base,
-            _ => return "0".to_string(),
+            _ => return Cow::Borrowed("0"),
         };
     }
 }
@@ -100,11 +102,13 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn typed(&mut self, name: &str, class: Option<String>) {
         let Some(class) = class else { return };
-        let class = class.rsplit('.').next().unwrap_or_default();
-        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.to_string()));
-        if known.as_deref() != Some(class) {
-            *known = None;
+        if let Some(known) = self.types.get_mut(name) {
+            if known.as_deref() != Some(class.as_str()) {
+                *known = None;
+            }
+            return;
         }
+        self.types.insert(name.to_string(), Some(class));
     }
 
     /// Reads an expression for its events.
@@ -129,14 +133,16 @@ impl<'s, S: Sink> Writer<'s, S> {
                 let imports = modules.iter().map(|Module { path, alias, name, open, shown }| {
                     // Only what is handed on has no name.
                     let file = path.rsplit('/').next().unwrap_or_default();
-                    Import {
-                        line: expr.line,
-                        module: path.clone(),
-                        name: name.clone(),
-                        alias: if *open && !shown { file.to_string() } else { alias.clone() },
-                        kind: if *open { IMPORT_STAR } else { IMPORT_MODULE },
-                        ..Import::default()
-                    }
+                    let hidden = *open && !name.is_empty();
+                    let kind = if hidden {
+                        IMPORT_HIDE
+                    } else if *open {
+                        IMPORT_STAR
+                    } else {
+                        IMPORT_MODULE
+                    };
+                    let alias = if *open && alias.is_empty() && !shown { file.to_string() } else { alias.clone() };
+                    Import { line: expr.line, module: path.clone(), name: name.clone(), alias, kind }
                 });
                 self.sink.facts().imports.extend(imports);
             }
@@ -148,11 +154,18 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     /// `return value`
     fn hand_on(&mut self, value: Option<&Expr>, line: u32) {
-        let value = value.map_or_else(|| "0".to_string(), |value| self.merge(value));
+        let value: Cow<'static, str> = match value {
+            Some(value) => Cow::Owned(self.merge(value)),
+            None => Cow::Borrowed("0"),
+        };
         match &mut self.handed {
-            Some(handed) if value != "0" => handed.push(value),
+            Some(handed) if value != "0" => handed.push(value.into_owned()),
             Some(_) => {}
-            None => self.sink.event(&format!("[\"r\",{line},{value}]")),
+            None => {
+                let mut buf = String::with_capacity(16 + value.len());
+                let _ = write!(buf, "[\"r\",{line},{value}]");
+                self.sink.event(&buf);
+            }
         }
     }
 
@@ -191,9 +204,21 @@ impl<'s, S: Sink> Writer<'s, S> {
             return self.effect(value, line);
         }
         // `[var a] || {"b": var a}` binds `a` once.
-        let first = |(at, name): &(usize, &String)| !names[..*at].contains(*name);
-        let names: Vec<String> = names.iter().enumerate().filter(first).map(|(_, name)| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        let mut buf = String::with_capacity(24 + value.len() + names.len() * 12);
+        let _ = write!(buf, "[\"a\",{line},[");
+        let mut wrote = false;
+        for (at, name) in names.iter().enumerate() {
+            if names[..at].contains(name) {
+                continue;
+            }
+            if wrote {
+                buf.push(',');
+            }
+            buf.push_str(&quoted(name));
+            wrote = true;
+        }
+        let _ = write!(buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -339,7 +364,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         let around = self.handed.take();
         let owner = self.sink.owner();
         // The body of a constructor whose parameters stand after the type.
-        let name = if name == "this" { self.class() } else { name };
+        let name = if name == "this" { self.class().to_string() } else { name };
         self.sink.open_in(name.clone(), owner, params_of(routine), expr.line);
         self.expose(&name);
         self.params(&routine.params);
@@ -349,8 +374,8 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     /// The type around what is read.
-    fn class(&self) -> String {
-        self.owners.last().cloned().unwrap_or_default()
+    fn class(&self) -> &str {
+        self.owners.last().map_or("", String::as_str)
     }
 
     fn run(&mut self, body: &[Expr], silent: bool) {
@@ -400,14 +425,16 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     /// `callee(args)`
     fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
-        let (path, receiver, line) = match &callee.node {
+        let (path, receiver, line): (String, Cow<'static, str>, u32) = match &callee.node {
             // `this(a)`: another constructor of the type.
-            Node::Name(name) if name == "self" => (self.class(), "0".to_string(), callee.line),
-            Node::Name(name) => (name.trim_start_matches('.').to_string(), "0".to_string(), callee.line),
-            Node::Member(base, name, line) => {
-                (callee_path(callee).unwrap_or_else(|| format!(".{name}")), self.merge(base), *line)
-            }
-            _ => (String::new(), String::new(), callee.line),
+            Node::Name(name) if name == "self" => (self.class().to_string(), Cow::Borrowed("0"), callee.line),
+            Node::Name(name) => (name.trim_start_matches('.').to_string(), Cow::Borrowed("0"), callee.line),
+            Node::Member(base, name, line) => (
+                callee_path(callee).unwrap_or_else(|| format!(".{name}")),
+                Cow::Owned(self.merge(base)),
+                *line,
+            ),
+            _ => (String::new(), Cow::Borrowed(""), callee.line),
         };
         // `f(x)(y)`: what is called has no name to follow.
         if path.is_empty() {
@@ -417,8 +444,17 @@ impl<'s, S: Sink> Writer<'s, S> {
         }
         let index = self.sink.call(path, line);
         let from = origin(callee);
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg, &from)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        let mut buf = String::with_capacity(18 + receiver.len() + args.len() * 12);
+        let _ = write!(buf, "[\"c\",{index},{receiver},[");
+        for (at, arg) in args.iter().enumerate() {
+            if at > 0 {
+                buf.push(',');
+            }
+            let value = self.argument(arg, &from);
+            buf.push_str(&value);
+        }
+        buf.push_str("]]");
+        atoms.push(buf);
     }
 
     /// `value`, `name: value`, `() { ... }`

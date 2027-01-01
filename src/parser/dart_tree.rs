@@ -28,7 +28,7 @@ pub(crate) fn reference(word: &[u8], line: u32) -> Expr {
 /// The path of a type: `a.B` for `a.B<C>?`. A record, a function and a basic
 /// type have none.
 fn path_of(of: &[u8]) -> Option<String> {
-    let of = text(of);
+    let of = String::from_utf8_lossy(of);
     let (path, rest) = of.split_at(of.find(['<', '?', '(', ' ', '\n']).unwrap_or(of.len()));
     let function = rest.rsplit_once('(').is_some_and(|(before, _)| before.contains("Function"));
     (is_class(path) && path != "Function" && !function).then(|| path.to_string())
@@ -42,7 +42,7 @@ pub(crate) fn kind(of: &[u8], line: u32) -> Expr {
 /// as a type whose base is `b.C` (or `Map`). Function and record typedefs
 /// have no class base and are ignored.
 pub(crate) fn alias(source: &[u8], line: u32) -> Option<Node> {
-    let source = text(source);
+    let source = String::from_utf8_lossy(source);
     let rest = source.strip_prefix("typedef")?;
     if !rest.starts_with(char::is_whitespace) {
         return None;
@@ -181,11 +181,16 @@ pub(crate) enum Code {
 
 /// The name a function has: `b` for `A.b`, `operator==` for `operator ==`.
 fn routine_name(word: &[u8]) -> String {
-    let word: Vec<u8> = word.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect();
+    let compact: std::borrow::Cow<'_, [u8]> = if word.iter().any(u8::is_ascii_whitespace) {
+        std::borrow::Cow::Owned(word.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(word)
+    };
+    let word = compact.as_ref();
     if word.strip_prefix(b"operator").is_some_and(|sign| sign.first().is_some_and(u8::is_ascii_punctuation)) {
-        return text(&word);
+        return text(word);
     }
-    text(word.strip_suffix(b".new").unwrap_or(&word).rsplit(|byte| *byte == b'.').next().unwrap_or(&word))
+    text(word.strip_suffix(b".new").unwrap_or(word).rsplit(|byte| *byte == b'.').next().unwrap_or(word))
 }
 
 /// `of name(params) : before { ... }`
@@ -260,12 +265,12 @@ pub(crate) fn annotation(word: &[u8], args: Option<Vec<Expr>>, line: u32, end: u
 
 /// `import 'a.dart' if (b) 'c.dart' as d`. What a file exports, and what its
 /// parts declare, can be used by who imports it. `show e` names all that is
-/// taken from the file.
+/// taken from the file, and `hide f` leaves `f` out.
 pub(crate) fn directive(source: &[u8]) -> Node {
-    let source = text(source);
+    let source = String::from_utf8_lossy(source);
     let word = source.split(|byte: char| !byte.is_alphabetic()).next().unwrap_or_default();
     let (mut paths, mut alias, mut depth, mut rest) = (Vec::new(), String::new(), 0, &source[word.len()..]);
-    let (mut names, mut list) = (Vec::new(), "");
+    let (mut names, mut hidden, mut list) = (Vec::new(), Vec::new(), "");
     while let Some(first) = rest.chars().next() {
         let quote = &rest[..first.len_utf8()];
         let mut length = quote.len();
@@ -288,6 +293,7 @@ pub(crate) fn directive(source: &[u8]) -> Node {
                     (of @ ("as" | "show" | "hide"), _) => list = of,
                     (name, "as") => (alias, list) = (name.to_string(), ""),
                     (name, "show") => names.push(name.to_string()),
+                    (name, "hide") => hidden.push(name.to_string()),
                     _ => {}
                 }
             }
@@ -298,11 +304,24 @@ pub(crate) fn directive(source: &[u8]) -> Node {
     let shown = word != "import";
     let paths = if word == "library" { Vec::new() } else { paths };
     if !names.is_empty() && alias.is_empty() {
-        let named = |path: &String| names.iter().map(|name| Module { path: path.clone(), alias: name.clone(), name: name.clone(), open: false, shown }).collect();
-        return Node::Import(paths.iter().flat_map(|path| -> Vec<Module> { named(path) }).collect());
+        let mut out = Vec::with_capacity(paths.len() * names.len());
+        for path in &paths {
+            for name in &names {
+                if !hidden.iter().any(|h| h == name) {
+                    out.push(Module { path: path.clone(), alias: name.clone(), name: name.clone(), open: false, shown });
+                }
+            }
+        }
+        return Node::Import(out);
     }
-    let module = |path: String| Module { path, alias: alias.clone(), open: alias.is_empty(), shown, ..Module::default() };
-    Node::Import(paths.into_iter().map(module).collect())
+    let mut out = Vec::with_capacity(paths.len() * (1 + hidden.len()));
+    for path in paths {
+        for name in &hidden {
+            out.push(Module { path: path.clone(), alias: alias.clone(), name: name.clone(), open: true, shown });
+        }
+        out.push(Module { path, alias: alias.clone(), open: alias.is_empty(), shown, ..Module::default() });
+    }
+    Node::Import(out)
 }
 
 /// `target = value` where a pattern stores a part of what is matched.
