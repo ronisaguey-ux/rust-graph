@@ -69,6 +69,7 @@ impl Parser<'_> {
             let (class, end) = cutter.next(self.src, start);
             let end_line = match class {
                 Class::Newline => line + 1,
+                Class::Name if self.src[start] != b'v' => line,
                 Class::Blank | Class::Comment | Class::Text | Class::Broken | Class::StringOpen | Class::StringText
                 | Class::StringClose | Class::Name | Class::Symbol => {
                     line + self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32

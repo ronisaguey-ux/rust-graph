@@ -57,18 +57,31 @@ impl Walker<'_> {
         if !Self::julia_is_chain(self.kind(id)) {
             return self.julia_operand(id, depth);
         }
-        let mut chain = Vec::with_capacity(4);
+        let mut stack = [0u32; 8];
+        let mut len = 0usize;
+        let mut overflow: Vec<u32> = Vec::new();
         let mut at = id;
-        while Self::julia_is_chain(self.kind(at)) {
+        loop {
             let first = self.node(at).first_child;
             if first == NONE {
                 break;
             }
-            chain.push(at);
+            if len < stack.len() {
+                stack[len] = at;
+                len += 1;
+            } else {
+                overflow.push(at);
+            }
             at = first;
+            if !Self::julia_is_chain(self.kind(at)) {
+                break;
+            }
         }
         let mut left = self.julia_operand(at, depth);
-        for at in chain.into_iter().rev() {
+        for &at in overflow.iter().rev() {
+            left = self.julia_step(left, at, depth);
+        }
+        for &at in stack[..len].iter().rev() {
             left = self.julia_step(left, at, depth);
         }
         left
