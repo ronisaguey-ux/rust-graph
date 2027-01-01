@@ -491,6 +491,8 @@ pub struct Resolver<'a, S: ImportSource> {
     import_index: Option<(u32, usize, HashMap<String, Vec<usize>>, Vec<usize>)>,
     /// Per file, names that its Haskell imports leave out, by import line, module and alias.
     hidden_imports: Option<(u32, usize, HiddenImports)>,
+    /// Per file, leaf type names from VB `Imports Ns.Type` that exist in the tree.
+    vb_import_types: Option<(u32, usize, Vec<String>)>,
     /// The call being resolved writes its target: prefer the setter of an
     /// accessor pair over the getter.
     prefer_setter: bool,
@@ -656,6 +658,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             var_types: None,
             import_index: None,
             hidden_imports: None,
+            vb_import_types: None,
             prefer_setter: false,
             in_function: false,
             tables: HashMap::new(),
@@ -1587,10 +1590,146 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         None
     }
 
-    /// Cross-file bare name lookup for Visual Basic: resolves unique types
-    /// (binding `New` via `construct` when present) and unique `New` when a
-    /// `Partial` class is split across sibling files.
-    fn vb_global(&self, file: u32, name: &str) -> Outcome {
+    /// Bare call resolved through a Visual Basic type import such as
+    /// `Imports Microsoft.VisualBasic.CompilerServices.ExceptionUtils`.
+    fn vb_imported_member(&mut self, file: u32, facts: &Facts, name: &str) -> Outcome {
+        let cached = self
+            .vb_import_types
+            .as_ref()
+            .is_some_and(|(f, len, _)| *f == file && *len == facts.imports.len());
+        if !cached {
+            let mut leaves = Vec::new();
+            for import in &facts.imports {
+                if import.kind != IMPORT_STAR {
+                    continue;
+                }
+                let leaf = import.module.rsplit('.').next().unwrap_or("");
+                if leaf.is_empty() || leaves.iter().any(|seen: &String| seen == leaf) {
+                    continue;
+                }
+                let leaf_hash = hash(leaf);
+                if self.index.class_in(file, leaf_hash) || self.vb_type_files(leaf_hash).is_some() {
+                    leaves.push(leaf.to_string());
+                }
+            }
+            self.vb_import_types = Some((file, facts.imports.len(), leaves));
+        }
+        let Some((_, _, leaves)) = self.vb_import_types.take() else {
+            return Outcome::Unknown;
+        };
+        if leaves.is_empty() {
+            self.vb_import_types = Some((file, facts.imports.len(), leaves));
+            return Outcome::Unknown;
+        }
+        let mut hit: Option<Row> = None;
+        for leaf in &leaves {
+            let Some(row) = self.method(file, leaf, name, 0) else {
+                continue;
+            };
+            if row.file != file && row.visibility != VIS_PUBLIC {
+                continue;
+            }
+            match hit {
+                None => hit = Some(row),
+                Some(prev) if prev.file == row.file && prev.owner == row.owner && prev.key_at == row.key_at => {}
+                Some(_) => {
+                    self.vb_import_types = Some((file, facts.imports.len(), leaves));
+                    return Outcome::Ambiguous;
+                }
+            }
+        }
+        self.vb_import_types = Some((file, facts.imports.len(), leaves));
+        match hit {
+            Some(row) => {
+                let (tag, strategy) = if row.file == file { (Tag::Extracted, "same-file") } else { (Tag::Inferred, "vb-import") };
+                Outcome::Bound(Bound { row, tag, strategy, constructor: false })
+            }
+            None => Outcome::Unknown,
+        }
+    }
+
+    /// Bare call resolved to a public member of a Visual Basic `Module`
+    /// (`Module M ... Sub F() ... End Module` is callable bare across files).
+    /// Prefers a unique match in the same file, then the same directory, then
+    /// across all VB files; returns `Ambiguous` when multiple distinct modules
+    /// define the same member name.
+    fn vb_module_member(&self, file: u32, name_hash: u64) -> Outcome {
+        if !self.index.has_vb_modules() {
+            return Outcome::Unknown;
+        }
+        let vb = family("VB");
+        let dir = parent(&self.index.paths[file as usize]);
+        let mut same_hit: Option<Row> = None;
+        let mut same_count = 0u32;
+        let mut near_hit: Option<Row> = None;
+        let mut near_count = 0u32;
+        let mut any_hit: Option<Row> = None;
+        let mut any_count = 0u32;
+        let mut last_owner: Option<(u32, u64)> = None;
+        for row in self.index.members_named(name_hash) {
+            if row.kind != KIND_FUNCTION
+                || row.owner == 0
+                || self.index.families[row.file as usize] != vb
+                || (row.file != file && row.visibility != VIS_PUBLIC)
+                || !self.index.is_vb_module(row.file, row.owner)
+            {
+                continue;
+            }
+            // Overloads in the same `(file, module)` count as one module target.
+            let key = (row.file, row.owner);
+            if last_owner == Some(key) {
+                continue;
+            }
+            last_owner = Some(key);
+            any_count += 1;
+            if any_count == 1 {
+                any_hit = Some(row);
+            }
+            if row.file == file {
+                same_count += 1;
+                if same_count == 1 {
+                    same_hit = Some(row);
+                }
+            }
+            if parent(&self.index.paths[row.file as usize]) == dir {
+                near_count += 1;
+                if near_count == 1 {
+                    near_hit = Some(row);
+                }
+            }
+        }
+        if same_count == 1 {
+            return Outcome::Bound(Bound { row: same_hit.unwrap(), tag: Tag::Extracted, strategy: "same-file", constructor: false });
+        }
+        if same_count > 1 {
+            return Outcome::Ambiguous;
+        }
+        if near_count == 1 {
+            return Outcome::Bound(Bound { row: near_hit.unwrap(), tag: Tag::Inferred, strategy: "vb-module", constructor: false });
+        }
+        if near_count > 1 {
+            return Outcome::Ambiguous;
+        }
+        if any_count == 1 {
+            return Outcome::Bound(Bound { row: any_hit.unwrap(), tag: Tag::Inferred, strategy: "vb-module", constructor: false });
+        }
+        if any_count > 1 {
+            return Outcome::Ambiguous;
+        }
+        Outcome::Unknown
+    }
+
+    /// Cross-file bare name lookup for Visual Basic: resolves type-imported
+    /// members (`Imports Ns.Type`), unique types (binding `New` via `construct`
+    /// when present), unique `New` when a `Partial` class is split across
+    /// sibling files, and unique public members of VB `Module` declarations.
+    fn vb_global(&mut self, file: u32, facts: &Facts, name: &str) -> Outcome {
+        if !facts.imports.is_empty() {
+            match self.vb_imported_member(file, facts, name) {
+                Outcome::Unknown => {}
+                found => return found,
+            }
+        }
         match self.global(file, name, true) {
             Outcome::Bound(mut bound) => {
                 if bound.row.kind == KIND_CLASS {
@@ -1606,6 +1745,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 Outcome::Ambiguous
             }
+            Outcome::Unknown => self.vb_module_member(file, hash(name)),
             other => other,
         }
     }
@@ -3223,6 +3363,25 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     return bound(row, Tag::Inferred, "jvm-type", false);
                 }
             }
+            if facts.tag == "VB" {
+                let leaf = import.module.rsplit('.').next().unwrap_or("");
+                if !leaf.is_empty() {
+                    let leaf_hash = hash(leaf);
+                    if self.index.class_in(file, leaf_hash) || self.vb_type_files(leaf_hash).is_some() {
+                        if parts.len() == width + 1 {
+                            if let Some(row) = self.method(file, leaf, parts[width], 0) {
+                                if row.file == file || row.visibility == VIS_PUBLIC {
+                                    return self.accessor(file, row, Tag::Inferred, "vb-import", parts[width] == "new");
+                                }
+                            }
+                        } else if parts.len() == width {
+                            if let Outcome::Bound(found) = self.vb_global(file, facts, leaf) {
+                                return Outcome::Bound(found);
+                            }
+                        }
+                    }
+                }
+            }
             let mut canonical = import.module.trim_start_matches("./").replace('/', ".").replace("::", ".");
             if !import.name.is_empty() {
                 canonical.push('.');
@@ -3351,12 +3510,12 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
+        if parts.len() == 1 && facts.tag == "VB" {
+            return self.vb_global(file, facts, parts[0]);
+        }
         if parts.len() == 1 && scope.globals {
             if facts.tag == "SWIFT" {
                 return self.swift_global(file, parts[0]);
-            }
-            if facts.tag == "VB" {
-                return self.vb_global(file, parts[0]);
             }
             return self.global(file, parts[0], facts.tag == "M");
         }

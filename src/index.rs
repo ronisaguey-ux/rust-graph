@@ -88,6 +88,9 @@ pub struct Index {
     /// File ids sorted by path, so asking which file a path is costs a binary
     /// search instead of a scan of every path for every file.
     by_path: Vec<u32>,
+    /// `(file, owner_hash)` for Visual Basic `Module` declarations whose public
+    /// members are callable bare across VB files, sorted for binary search.
+    vb_modules: Vec<(u32, u64)>,
 }
 
 fn stem_of(path: &str) -> &str {
@@ -114,6 +117,13 @@ impl Index {
         self.file_start.push(self.rows.len() as u32);
         let named = facts.imports.iter().filter(|import| import.kind == IMPORT_MODULE);
         self.bound.extend(named.map(|import| (hash(&import.alias) as u32, file)));
+        if facts.tag == "VB" {
+            for (var, _) in &facts.vars {
+                if let Some(module) = var.strip_prefix("module ") {
+                    self.vb_modules.push((file, hash(module)));
+                }
+            }
+        }
         for symbol in &facts.symbols {
             if symbol.kind == KIND_MODULE {
                 continue;
@@ -151,6 +161,31 @@ impl Index {
         self.bound.sort_unstable();
         self.bound.dedup();
         self.bound.shrink_to_fit();
+        self.vb_modules.sort_unstable();
+        self.vb_modules.dedup();
+        self.vb_modules.shrink_to_fit();
+    }
+
+    /// Whether any Visual Basic `Module` was indexed in the tree.
+    pub fn has_vb_modules(&self) -> bool {
+        !self.vb_modules.is_empty()
+    }
+
+    /// Whether `owner` in `file` was declared as a public Visual Basic `Module`.
+    pub fn is_vb_module(&self, file: u32, owner: u64) -> bool {
+        self.vb_modules.binary_search(&(file, owner)).is_ok()
+    }
+
+    /// Owned rows (`owner != 0`) with `name`, in row order.
+    pub fn members_named(&self, name: u64) -> impl Iterator<Item = Row> + '_ {
+        let start = self.by_name.partition_point(|row| {
+            let r = &self.rows[*row as usize];
+            (r.name, r.owner != 0) < (name, true)
+        });
+        self.by_name[start..]
+            .iter()
+            .map(|row| self.rows[*row as usize])
+            .take_while(move |row| row.name == name && row.owner != 0)
     }
 
     pub fn key(&self, row: &Row) -> &str {
