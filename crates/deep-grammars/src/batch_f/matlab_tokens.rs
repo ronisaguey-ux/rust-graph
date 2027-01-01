@@ -133,31 +133,43 @@ struct Blocks {
     ends: bool,
 }
 
+#[inline]
+fn raw_text<'a>(src: &'a [u8], code: &[Raw], index: usize) -> &'a [u8] {
+    code.get(index).map_or(&b""[..], |token| &src[token.start..token.end])
+}
+
 impl Blocks {
     /// Pairs the words of the blocks. If no function has an `end`, each goes on
     /// to the next one.
     fn find(src: &[u8], code: &[Raw], mates: &[usize]) -> Blocks {
-        let text = |index: usize| code.get(index).map_or(&b""[..], |token| &src[token.start..token.end]);
-        let whole = code.iter().any(|token| token.sort == Sort::Keyword && &src[token.start..token.end] == b"classdef");
-        let found = Blocks::pair(&text, code, mates, whole);
-        if found.ends && !whole { Blocks::pair(&text, code, mates, true) } else { found }
+        let whole = code.iter().any(|token| {
+            token.sort == Sort::Keyword && matches!(&src[token.start..token.end], b"classdef" | b"endfunction")
+        });
+        let found = Blocks::pair(src, code, mates, whole);
+        if found.ends && !whole { Blocks::pair(src, code, mates, true) } else { found }
     }
 
-    fn pair<'a>(text: &dyn Fn(usize) -> &'a [u8], code: &[Raw], mates: &[usize], ends: bool) -> Blocks {
+    fn pair(src: &[u8], code: &[Raw], mates: &[usize], ends: bool) -> Blocks {
         let mut found = Blocks { mates: mates.to_vec(), inside: Vec::with_capacity(code.len()), ends };
-        let mut open: Vec<usize> = Vec::new();
+        let mut open: Vec<usize> = Vec::with_capacity(16);
         for (index, token) in code.iter().enumerate() {
             found.inside.push(open.last().copied());
-            let word = text(index);
-            let around = open.last().map_or(&b""[..], |open| text(*open));
+            let word = &src[token.start..token.end];
+            let around = open.last().map_or(&b""[..], |open| raw_text(src, code, *open));
             match token.sort {
-                Sort::Word if is_members(text, code, mates, index, around) => open.push(index),
+                Sort::Word if is_members(src, code, mates, index, around) => open.push(index),
                 Sort::Keyword => match opener(word) {
                     Some(openers) => {
                         let belongs = |of: &[u8]| if openers.is_empty() { of != b"do" } else { openers.contains(&of) };
                         // A block of a function ends in it.
-                        let known = open.iter().rposition(|open| belongs(text(*open)) || text(*open) == b"function");
-                        let known = known.filter(|known| belongs(text(open[*known])) && (ends || text(open[*known]) != b"function"));
+                        let known = open.iter().rposition(|open| {
+                            let of = raw_text(src, code, *open);
+                            belongs(of) || of == b"function"
+                        });
+                        let known = known.filter(|known| {
+                            let of = raw_text(src, code, open[*known]);
+                            belongs(of) && (ends || of != b"function")
+                        });
                         match known {
                             Some(known) => {
                                 found.mates[index] = open[known];
@@ -167,7 +179,7 @@ impl Blocks {
                                     open.pop();
                                 }
                             }
-                            None => found.ends |= is_end(word) && open.iter().any(|open| text(*open) == b"function"),
+                            None => found.ends |= is_end(word) && open.iter().any(|open| raw_text(src, code, *open) == b"function"),
                         }
                     }
                     None if matches!(word, b"break" | b"continue" | b"return" | b"global" | b"persistent") => {}
@@ -188,17 +200,22 @@ impl Blocks {
 
 /// True for the word that begins a block only where it stands: `methods` in a
 /// class, `arguments` in a function.
-fn is_members<'a>(text: &dyn Fn(usize) -> &'a [u8], code: &[Raw], mates: &[usize], index: usize, around: &[u8]) -> bool {
-    let begins = index == 0 || code[index - 1].sort == Sort::Newline || matches!(text(index - 1), b";" | b",");
-    let after = if text(index + 1) == b"(" { mates[index + 1] } else { index };
-    let alone = code.get(after + 1).is_none_or(|token| token.sort == Sort::Newline || text(after + 1) == b";");
-    begins
-        && alone
-        && match around {
-            b"classdef" => matches!(text(index), b"properties" | b"methods" | b"events" | b"enumeration"),
-            b"function" => text(index) == b"arguments",
-            _ => false,
-        }
+fn is_members(src: &[u8], code: &[Raw], mates: &[usize], index: usize, around: &[u8]) -> bool {
+    let word = raw_text(src, code, index);
+    let matches_around = match around {
+        b"classdef" => matches!(word, b"properties" | b"methods" | b"events" | b"enumeration"),
+        b"function" => word == b"arguments",
+        _ => false,
+    };
+    if !matches_around {
+        return false;
+    }
+    let begins = index == 0 || code[index - 1].sort == Sort::Newline || matches!(raw_text(src, code, index - 1), b";" | b",");
+    if !begins {
+        return false;
+    }
+    let after = if raw_text(src, code, index + 1) == b"(" { mates[index + 1] } else { index };
+    code.get(after + 1).is_none_or(|token| token.sort == Sort::Newline || raw_text(src, code, after + 1) == b";")
 }
 
 /// What the line that is read declares.
@@ -392,7 +409,7 @@ impl<'a> Cutter<'a> {
 
     /// The word at `index` begins a block.
     fn is_opener(&self, index: usize) -> bool {
-        self.blocks.mates[index] > index || is_members(&|index| self.text(index), &self.code, &self.blocks.mates, index, self.inside(index))
+        self.blocks.mates[index] > index || is_members(self.src, &self.code, &self.blocks.mates, index, self.inside(index))
     }
 
     fn operator(&mut self, index: usize) -> (Class, usize) {

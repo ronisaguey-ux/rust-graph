@@ -81,8 +81,15 @@ impl<'a> Reader<'a> {
 
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some((token, line)) = self.toks.get(self.at) {
+            let extra = match token.class {
+                Class::Name | Class::Key | Class::Constant | Class::Keyword | Class::Header | Class::Members
+                | Class::Jump | Class::Open(_) | Class::Close(_) | Class::Comma | Class::Semicolon | Class::Pair
+                | Class::Assign | Class::Infix(_) | Class::Prefix | Class::Postfix | Class::Dot | Class::Closure
+                | Class::Command | Class::Type | Class::Inherits => 0,
+                _ => text.iter().filter(|byte| **byte == b'\n').count() as u32,
+            };
+            self.line = line + extra;
             self.at += 1;
         }
         text
