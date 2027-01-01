@@ -29,16 +29,28 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_haskell(&mut self) {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::with_capacity(self.src.len() / 6));
-        let (mut start, mut line) = (0, 1);
-        while start < self.src.len() || cutter.owes() > 0 {
-            let (class, end) = cutter.next(self.src, start);
-            if !matches!(class, Class::Blank | Class::Comment) {
-                toks.push(Token { class, start, end, line });
-            }
-            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
-            start = end;
+        thread_local! {
+            static HASKELL_CUTTER: std::cell::RefCell<Cutter> =
+                std::cell::RefCell::new(Cutter::default());
         }
+        let mut toks = Vec::with_capacity((self.src.len() / 6).max(16));
+        let mut line = 1u32;
+        HASKELL_CUTTER.with(|cell| {
+            let mut cutter = cell.borrow_mut();
+            cutter.reset();
+            let mut start = 0;
+            while start < self.src.len() || cutter.owes() > 0 {
+                let (class, end) = cutter.next(self.src, start);
+                let multiline = matches!(class, Class::Blank | Class::Comment | Class::Constant);
+                if !matches!(class, Class::Blank | Class::Comment) {
+                    toks.push(Token { class, start, end, line });
+                }
+                if multiline {
+                    line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+                }
+                start = end;
+            }
+        });
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
         while reader.at < reader.toks.len() {
@@ -67,7 +79,11 @@ impl<'a> Reader<'a> {
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+            self.line = if matches!(token.class, Class::Constant) {
+                token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32
+            } else {
+                token.line
+            };
             self.at += 1;
         }
         text
