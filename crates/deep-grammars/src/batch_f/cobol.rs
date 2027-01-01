@@ -21,6 +21,7 @@
 //!   not read here, and neither are the texts that `REPLACE` puts in place.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use super::cobol_tokens::{cut, Class, Token};
 use crate::deep::lexer::Cursor;
@@ -146,20 +147,55 @@ rust_graph_deep::grammar! { COBOL {
     group: LPAREN _operands RPAREN,
 } }
 
+struct LexCache {
+    tokens: Vec<Token>,
+    at: usize,
+    src_ptr: usize,
+    src_len: usize,
+    joined: Option<BTreeMap<usize, Vec<u8>>>,
+}
+
+impl LexCache {
+    const fn new() -> Self {
+        Self { tokens: Vec::new(), at: 0, src_ptr: 0, src_len: 0, joined: None }
+    }
+}
+
 thread_local! {
-    /// The tokens of the file being lexed, and how many have been handed out. A
-    /// file is lexed in one pass from its first byte, where it is cut anew.
-    static TOKENS: RefCell<(Vec<Token>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+    /// The tokens (and continued-token map) of the file being lexed, and how
+    /// many have been handed out. A file is lexed in one pass from its first
+    /// byte, where it is cut anew.
+    static TOKENS: RefCell<LexCache> = const { RefCell::new(LexCache::new()) };
+}
+
+/// Takes the continued-token map computed during `lex_cobol` for `src`, if it
+/// matches the last lexed slice on this thread.
+pub fn take_joined_for(src: &[u8]) -> Option<BTreeMap<usize, Vec<u8>>> {
+    let (ptr, len) = (src.as_ptr() as usize, src.len());
+    TOKENS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.src_ptr == ptr && cache.src_len == len {
+            cache.joined.take()
+        } else {
+            None
+        }
+    })
 }
 
 pub fn lex_cobol(c: &mut Cursor) -> Kind {
-    let token = TOKENS.with(|tokens| {
-        let (tokens, at) = &mut *tokens.borrow_mut();
+    let token = TOKENS.with(|cache| {
+        let mut cache = cache.borrow_mut();
         if c.pos() == 0 {
-            (*tokens, *at) = (cut(c.source()).tokens, 0);
+            let src = c.source();
+            let found = cut(src);
+            cache.tokens = found.tokens;
+            cache.at = 0;
+            cache.src_ptr = src.as_ptr() as usize;
+            cache.src_len = src.len();
+            cache.joined = Some(found.joined);
         }
-        *at += 1;
-        tokens.get(*at - 1).copied()
+        cache.at += 1;
+        cache.tokens.get(cache.at - 1).copied()
     });
     let Some(Token { class, start, end }) = token else { return UNKNOWN };
     c.bump_n(end - start);

@@ -826,4 +826,33 @@ mod tests {
         assert!(out.contains("Verb‹STOP› Word‹RUN›"), "{out}");
         assert!(joined(src.as_bytes()).is_empty());
     }
+
+    #[test]
+    fn a_decimal_number_continues_across_lines() {
+        let src = "000100 PROCEDURE DIVISION.                                              T1
+000200 MAIN.                                                            T2
+000300     MOVE 99                                                      T3
+000400-         .                                                       T4
+000500-         75 TO CONT-B.                                           T5
+";
+        let out = read(src);
+        assert!(!out.contains("Stray"), "{out}");
+        assert_eq!(out.matches("Constant‹").count(), 1, "{out}");
+        assert!(out.ends_with("Word‹TO› Name‹CONT-B› Period‹.›"), "{out}");
+        let map = joined(src.as_bytes());
+        assert!(map.values().any(|v| v == b"99.75"), "{map:?}");
+    }
+
+    #[test]
+    fn a_digit_prefixed_word_still_continues_across_lines() {
+        let src = "000100 PROCEDURE DIVISION.                                              T1
+000200 MAIN.                                                            T2
+000300     PERFORM 100                                                  T3
+000400-           -WORK.                                                T4
+";
+        let out = read(src);
+        assert!(out.contains("Perform‹PERFORM› Name‹100"), "{out}");
+        let map = joined(src.as_bytes());
+        assert!(map.values().any(|v| v == b"100-WORK"), "{map:?}");
+    }
 }
