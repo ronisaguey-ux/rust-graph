@@ -13,6 +13,7 @@ use super::{Frame, FrameKind, Head, Kind, Parser, Token};
 use crate::facts::{Call, Import, IMPORT_MODULE, IMPORT_STAR, KIND_FUNCTION, KIND_MODULE};
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 /// A block that is open, and what closes it.
 enum Open {
@@ -31,6 +32,9 @@ struct Reader {
     open: Vec<Open>,
     /// The arrays declared so far, one set per open procedure.
     arrays: Vec<HashSet<String>>,
+    /// Whether an executable statement has been seen in each open unit.
+    /// Statement functions are only valid before the first executable statement.
+    executable: Vec<bool>,
     /// Inside `INTERFACE` or a `TYPE` definition, which declare and run
     /// nothing: the word after the `END` that closes it.
     declaring: Option<&'static str>,
@@ -58,25 +62,94 @@ const TYPES: &[&str] = &[
 
 /// One value out of what an expression names: constants name nothing, and a
 /// name written twice is one name.
-pub(crate) fn merged(atoms: Vec<String>) -> String {
-    let mut seen = HashSet::with_capacity(atoms.len());
-    let kept: Vec<&str> = atoms.iter().map(String::as_str).filter(|atom| seen.insert(*atom)).collect();
-    match kept[..] {
-        [] => "0".to_string(),
-        [atom] => atom.to_string(),
-        _ => format!("[\"m\",[{}]]", kept.join(",")),
+pub(crate) fn merged(mut atoms: Vec<String>) -> String {
+    match atoms.len() {
+        0 => "0".to_string(),
+        1 => atoms.swap_remove(0),
+        2..=6 => {
+            let mut kept: Vec<&str> = Vec::with_capacity(atoms.len());
+            for atom in &atoms {
+                let s = atom.as_str();
+                if !kept.contains(&s) {
+                    kept.push(s);
+                }
+            }
+            if kept.len() == 1 {
+                atoms.swap_remove(0)
+            } else {
+                let cap = 7 + kept.iter().map(|s| s.len() + 1).sum::<usize>();
+                let mut out = String::with_capacity(cap);
+                out.push_str("[\"m\",[");
+                for (i, s) in kept.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(s);
+                }
+                out.push_str("]]");
+                out
+            }
+        }
+        _ => {
+            let mut seen = HashSet::with_capacity(atoms.len());
+            let mut kept: Vec<&str> = Vec::with_capacity(atoms.len());
+            for atom in &atoms {
+                let s = atom.as_str();
+                if seen.insert(s) {
+                    kept.push(s);
+                }
+            }
+            if kept.len() == 1 {
+                atoms.swap_remove(0)
+            } else {
+                let cap = 7 + kept.iter().map(|s| s.len() + 1).sum::<usize>();
+                let mut out = String::with_capacity(cap);
+                out.push_str("[\"m\",[");
+                for (i, s) in kept.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(s);
+                }
+                out.push_str("]]");
+                out
+            }
+        }
     }
 }
 
 /// `["c",index,receiver,[arguments]]`; the receiver of `a%b( x )` is `a`.
 pub(crate) fn call_value(index: usize, path: &str, args: &[String]) -> String {
-    let receiver = path.rsplit_once('.').map_or("0".to_string(), |(owner, _)| format!("[\"n\",\"{owner}\"]"));
-    format!("[\"c\",{index},{receiver},[{}]]", args.join(","))
+    let args_len: usize = args.iter().map(|a| a.len() + 1).sum();
+    let owner = path.rsplit_once('.').map(|(o, _)| o);
+    let mut out = String::with_capacity(18 + owner.map_or(1, |o| o.len() + 8) + args_len);
+    out.push_str("[\"c\",");
+    let _ = write!(out, "{index},");
+    match owner {
+        Some(o) => {
+            out.push_str("[\"n\",\"");
+            out.push_str(o);
+            out.push_str("\"],[");
+        }
+        None => out.push_str("0,["),
+    }
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(arg);
+    }
+    out.push_str("]]");
+    out
 }
 
 impl<'a> Parser<'a> {
     pub(super) fn run_fortran(&mut self) {
-        let mut reader = Reader { arrays: vec![HashSet::new()], ..Reader::default() };
+        let mut reader = Reader {
+            arrays: vec![HashSet::new()],
+            executable: vec![false],
+            ..Reader::default()
+        };
         let mut stmt: Vec<Token> = Vec::new();
         loop {
             let token = self.next_token();
@@ -119,6 +192,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn fortran_mark_executable(reader: &mut Reader) {
+        if let Some(flag) = reader.executable.last_mut() {
+            *flag = true;
+        }
+    }
+
     fn fortran_statement(&mut self, stmt: &[Token], reader: &mut Reader) {
         let Some(word) = self.word_at(stmt, 0) else { return };
         let line = stmt[0].line;
@@ -129,11 +208,20 @@ impl<'a> Parser<'a> {
             return;
         }
         if let Some(equal) = self.fortran_target(stmt) {
+            let in_exec = reader.executable.last().copied().unwrap_or(false);
+            if !in_exec
+                && self.is_op(&stmt[equal], b"=")
+                && self.fortran_statement_function(&stmt[..equal], &stmt[equal + 1..], line, reader)
+            {
+                return;
+            }
+            Self::fortran_mark_executable(reader);
             return self.fortran_assignment(&stmt[..equal], &stmt[equal + 1..], line, reader);
         }
         if let Some(head) = self.fortran_head(stmt) {
             reader.open.clear();
             reader.arrays.push(HashSet::new());
+            reader.executable.push(false);
             self.last_line = line;
             self.push_function(head, stmt[0].col, None);
             return;
@@ -141,6 +229,7 @@ impl<'a> Parser<'a> {
         let paren = self.fortran_group(stmt).filter(|(first, _)| *first == 2);
         match word.as_str() {
             "if" | "where" | "forall" => {
+                Self::fortran_mark_executable(reader);
                 let Some((first, close)) = paren else { return };
                 self.fortran_value(&stmt[first..close], line, reader);
                 let body = &stmt[close + 1..];
@@ -168,8 +257,12 @@ impl<'a> Parser<'a> {
                     None => self.event("[\"f\"]"),
                 }
             }
-            "do" => self.fortran_loop(&stmt[1..], line, reader),
+            "do" => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_loop(&stmt[1..], line, reader);
+            }
             "select" | "selectcase" => {
+                Self::fortran_mark_executable(reader);
                 if let Some((first, close)) = self.fortran_group(stmt) {
                     self.fortran_value(&stmt[first..close], line, reader);
                 }
@@ -186,17 +279,27 @@ impl<'a> Parser<'a> {
             }
             "parameter" | "associate" => {
                 let (first, close) = paren.unwrap_or((stmt.len(), stmt.len()));
-                self.fortran_bindings(&stmt[first..close], line, reader);
                 if word == "associate" {
+                    Self::fortran_mark_executable(reader);
                     reader.open.push(Open::Plain);
                 }
+                self.fortran_bindings(&stmt[first..close], line, reader);
             }
-            "block" if stmt.len() == 1 => reader.open.push(Open::Plain),
+            "block" if stmt.len() == 1 => {
+                Self::fortran_mark_executable(reader);
+                reader.open.push(Open::Plain);
+            }
             "interface" => reader.declaring = Some("interface"),
             "abstract" if self.word_at(stmt, 1).as_deref() == Some("interface") => reader.declaring = Some("interface"),
             "type" if paren.is_none() => reader.declaring = Some("type"),
-            "call" => self.fortran_call(&stmt[1..], line, reader),
-            "read" | "write" | "print" => self.fortran_transfer(stmt, &word, line, reader),
+            "call" => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_call(&stmt[1..], line, reader);
+            }
+            "read" | "write" | "print" => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_transfer(stmt, &word, line, reader);
+            }
             "use" => self.fortran_use(&stmt[1..], line),
             "include" => {
                 if let Some(file) = stmt.get(1).filter(|token| token.kind == Kind::Str) {
@@ -213,6 +316,7 @@ impl<'a> Parser<'a> {
                     let index = self.add_symbol(name, String::new(), KIND_MODULE, line, Vec::new());
                     reader.open.clear();
                     reader.arrays.push(HashSet::new());
+                    reader.executable.push(false);
                     self.last_line = line;
                     self.frames.push(Frame {
                         kind: FrameKind::Module,
@@ -237,12 +341,62 @@ impl<'a> Parser<'a> {
             _ if word.starts_with("end") && self.fortran_end(stmt, &word, reader) => {}
             _ if TYPES.contains(&word.as_str()) => self.fortran_declaration(stmt, line, reader),
             _ if SILENT.contains(&word.as_str()) => {
-                if matches!(word.as_str(), "dimension" | "common" | "allocatable" | "pointer" | "target") {
+                if matches!(
+                    word.as_str(),
+                    "backspace" | "continue" | "cycle" | "endfile" | "error" | "exit" | "go" | "goto" | "return" | "rewind" | "stop"
+                ) {
+                    Self::fortran_mark_executable(reader);
+                } else if matches!(word.as_str(), "dimension" | "common" | "allocatable" | "pointer" | "target") {
                     self.fortran_bounds(&stmt[1..], paren.is_some(), reader);
                 }
             }
-            _ => self.fortran_value(stmt, line, reader),
+            _ => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_value(stmt, line, reader);
+            }
         }
+    }
+
+    /// `CABS1( ZDUM ) = ABS( REAL( ZDUM ) ) + ABS( AIMAG( ZDUM ) )`: a
+    /// statement function in the specification part of a program unit.
+    fn fortran_statement_function(&mut self, target: &[Token], value: &[Token], line: u32, reader: &Reader) -> bool {
+        if target.len() < 3 || target[0].kind != Kind::Ident || !self.is_op(&target[1], b"(") {
+            return false;
+        }
+        let Some((first, close)) = self.group_at(target, 1) else { return false };
+        if close + 1 != target.len() {
+            return false;
+        }
+        let name = self.text(&target[0]);
+        if reader.arrays.iter().any(|arrays| arrays.contains(&name)) {
+            return false;
+        }
+        let mut params = Vec::new();
+        for item in self.fortran_items(&target[first..close]) {
+            if item.len() != 1 || item[0].kind != Kind::Ident {
+                return false;
+            }
+            params.push(self.text(&item[0]));
+        }
+        let end_line = self.last_line;
+        let index = self.add_symbol(name, String::new(), KIND_FUNCTION, line, params);
+        self.frames.push(Frame {
+            kind: FrameKind::Function,
+            symbol: index,
+            class: String::new(),
+            receiver: String::new(),
+            col: target[0].col,
+            saved: None,
+            defines: Some(index),
+            type_only: false,
+            initialiser: false,
+            enumerators: false,
+        });
+        let rhs = self.fortran_merge(value, reader);
+        self.event(&format!("[\"r\",{line},{rhs}]"));
+        self.last_line = end_line;
+        self.pop_frame();
+        true
     }
 
     /// The `=` or `=>` of an assignment: a name, its subscripts and components,
@@ -417,6 +571,7 @@ impl<'a> Parser<'a> {
                 if self.frames.len() > 1 {
                     reader.open.clear();
                     reader.arrays.pop();
+                    reader.executable.pop();
                     self.pop_frame();
                 }
             }

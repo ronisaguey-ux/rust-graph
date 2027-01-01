@@ -13,6 +13,9 @@ use std::collections::HashSet;
 pub(crate) struct Reader {
     /// The arrays declared so far, one set per open procedure.
     arrays: Vec<HashSet<String>>,
+    /// Whether an executable statement has been seen in each open unit.
+    /// Statement functions are only valid before the first executable statement.
+    executable: Vec<bool>,
     /// The labels of the loops that are open (`DO 10 ...`), innermost last.
     loops: Vec<String>,
     /// Inside `INTERFACE` or a `TYPE` definition, which declare and run
@@ -31,7 +34,11 @@ enum Part {
 impl<'a> Walker<'a> {
     pub(crate) fn run_fortran(&mut self) {
         if !self.nodes.is_empty() {
-            let mut reader = Reader { arrays: vec![HashSet::new()], ..Reader::default() };
+            let mut reader = Reader {
+                arrays: vec![HashSet::new()],
+                executable: vec![false],
+                ..Reader::default()
+            };
             let root = self.stack[0].node;
             self.fortran_body(root, &mut reader);
         }
@@ -48,7 +55,9 @@ impl<'a> Walker<'a> {
     fn fortran_body(&mut self, id: u32, reader: &mut Reader) {
         let outer = reader.loops.len();
         let mut label = None;
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            let next = self.node(child).next_sibling;
             match self.kind(child) {
                 "label" => label = Some(self.text_string(child)),
                 "newline" | "construct_name" => {}
@@ -61,6 +70,7 @@ impl<'a> Walker<'a> {
                     label = None;
                 }
             }
+            child = next;
         }
         if self.kind(id) != "program" {
             while reader.loops.len() > outer {
@@ -70,11 +80,17 @@ impl<'a> Walker<'a> {
         }
     }
 
+    fn fortran_mark_executable(reader: &mut Reader) {
+        if let Some(flag) = reader.executable.last_mut() {
+            *flag = true;
+        }
+    }
+
     fn fortran_statement(&mut self, id: u32, reader: &mut Reader) {
         let line = self.line(id);
         let kind = self.kind(id);
         if let Some(what) = reader.declaring {
-            if kind == "end_statement" && self.fortran_end_word(id) == what {
+            if kind == "end_statement" && self.fortran_end_word_eq(id, what.as_bytes()) {
                 reader.declaring = None;
             }
             return;
@@ -85,6 +101,7 @@ impl<'a> Walker<'a> {
                 let index = self.add_symbol(name, String::new(), KIND_MODULE, line, Vec::new());
                 reader.loops.clear();
                 reader.arrays.push(HashSet::new());
+                reader.executable.push(false);
                 let (class, receiver) = (String::new(), String::new());
                 self.stack.push(Frame { node: id, symbol: index, class, receiver, container: true, defines: Some(index) });
             }
@@ -95,15 +112,16 @@ impl<'a> Walker<'a> {
                 if kind != "entry_statement" {
                     reader.loops.clear();
                     reader.arrays.push(HashSet::new());
+                    reader.executable.push(false);
                     let (class, receiver) = (String::new(), String::new());
                     self.stack.push(Frame { node: id, symbol: index, class, receiver, container: false, defines: Some(index) });
                 }
             }
             "end_statement" => {
-                let what = self.fortran_end_word(id);
-                if matches!(&what[..], "" | "subroutine" | "function" | "procedure" | "module" | "program") && self.stack.len() > 1 {
+                if self.fortran_end_closes_unit(id) && self.stack.len() > 1 {
                     reader.loops.clear();
                     reader.arrays.pop();
+                    reader.executable.pop();
                     self.fortran_close(self.end_line(id));
                 }
             }
@@ -116,18 +134,31 @@ impl<'a> Walker<'a> {
                 }
             }
             "associate_statement" => {
+                Self::fortran_mark_executable(reader);
                 if let Some(list) = self.child_of_kind(id, "argument_list") {
                     self.fortran_bindings(list, line, reader);
                 }
                 self.fortran_body(id, reader);
             }
-            "block_statement" => self.fortran_body(id, reader),
-            "if_statement" | "where_statement" => self.fortran_branch(id, line, reader),
-            "do_statement" | "labeled_do_statement" => self.fortran_loop(id, line, reader),
+            "block_statement" => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_body(id, reader);
+            }
+            "if_statement" | "where_statement" => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_branch(id, line, reader);
+            }
+            "do_statement" | "labeled_do_statement" => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_loop(id, line, reader);
+            }
             "select_statement" => {
+                Self::fortran_mark_executable(reader);
                 self.fortran_condition(id, line, reader);
                 let mut mark = "[\"b\"]";
-                for case in self.children(id) {
+                let mut case = self.node(id).first_child;
+                while case != NONE {
+                    let next = self.node(case).next_sibling;
                     if self.kind(case) == "case_clause" {
                         self.event(mark);
                         mark = "[\"e\"]";
@@ -136,10 +167,12 @@ impl<'a> Walker<'a> {
                         }
                         self.fortran_body(case, reader);
                     }
+                    case = next;
                 }
                 self.event("[\"j\"]");
             }
             "call_statement" => {
+                Self::fortran_mark_executable(reader);
                 let Some(callee) = self.fortran_operand(id) else { return };
                 let mut parts = self.fortran_parts(callee);
                 let args = match parts.last() {
@@ -152,7 +185,14 @@ impl<'a> Walker<'a> {
                 let value = self.fortran_called(self.fortran_path(&parts), self.line(callee), args, reader);
                 self.event(&format!("[\"x\",{line},{value}]"));
             }
-            "io_statement" => self.fortran_transfer(id, line, reader),
+            "io_statement" => {
+                Self::fortran_mark_executable(reader);
+                self.fortran_transfer(id, line, reader);
+            }
+            "rewind_statement" | "return_statement" | "stop_statement" | "continue_statement" | "cycle_statement"
+            | "exit_statement" | "go_statement" => {
+                Self::fortran_mark_executable(reader);
+            }
             "use_statement" => self.fortran_use(id, line),
             "include_statement" => {
                 if let Some(file) = self.child_of_kind(id, "string") {
@@ -162,12 +202,51 @@ impl<'a> Walker<'a> {
             }
             "assignment_statement" => {
                 let Some(expression) = self.fortran_operand(id) else { return };
+                let in_exec = reader.executable.last().copied().unwrap_or(false);
+                if !in_exec && self.fortran_statement_function(id, expression, line, reader) {
+                    return;
+                }
+                Self::fortran_mark_executable(reader);
                 if !self.fortran_binding(expression, line, reader) {
                     self.fortran_value(expression, line, reader);
                 }
             }
             _ => {}
         }
+    }
+
+    /// `CABS1( ZDUM ) = ABS( REAL( ZDUM ) ) + ABS( AIMAG( ZDUM ) )`: a
+    /// statement function in the specification part of a program unit.
+    fn fortran_statement_function(&mut self, stmt_id: u32, expr_id: u32, line: u32, reader: &Reader) -> bool {
+        let Some((target, op, value)) = self.fortran_sides_with_op(expr_id) else { return false };
+        if self.kind(op) != "=" {
+            return false;
+        }
+        let parts = self.fortran_parts(target);
+        let [Part::Name(name, _), Part::Args(list)] = &parts[..] else { return false };
+        if reader.arrays.iter().any(|arrays| arrays.contains(name)) {
+            return false;
+        }
+        let mut params = Vec::new();
+        for item in self.fortran_items(*list) {
+            if item.len() != 1 || self.kind(item[0]) != "identifier" {
+                return false;
+            }
+            params.push(self.fortran_name(item[0]));
+        }
+        let index = self.add_symbol(name.clone(), String::new(), KIND_FUNCTION, line, params);
+        self.stack.push(Frame {
+            node: stmt_id,
+            symbol: index,
+            class: String::new(),
+            receiver: String::new(),
+            container: false,
+            defines: Some(index),
+        });
+        let rhs = self.fortran_merge(&[value], reader);
+        self.event(&format!("[\"r\",{line},{rhs}]"));
+        self.fortran_close(self.end_line(stmt_id));
+        true
     }
 
     /// Ends the open procedure at `line`.
@@ -177,25 +256,55 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// The word after `END`, empty when it stands alone.
-    fn fortran_end_word(&self, id: u32) -> String {
-        self.child_of_kind(id, "end_kind").map_or_else(String::new, |kind| self.fortran_name(kind))
+    fn fortran_end_word_eq(&self, id: u32, expected: &[u8]) -> bool {
+        self.child_of_kind(id, "end_kind")
+            .is_some_and(|kind| self.text(kind).eq_ignore_ascii_case(expected))
+    }
+
+    fn fortran_end_closes_unit(&self, id: u32) -> bool {
+        let Some(kind) = self.child_of_kind(id, "end_kind") else { return true };
+        let text = self.text(kind);
+        text.eq_ignore_ascii_case(b"subroutine")
+            || text.eq_ignore_ascii_case(b"function")
+            || text.eq_ignore_ascii_case(b"procedure")
+            || text.eq_ignore_ascii_case(b"module")
+            || text.eq_ignore_ascii_case(b"program")
     }
 
     fn fortran_name(&self, id: u32) -> String {
-        self.text_string(id).to_ascii_lowercase()
+        let bytes = self.text(id);
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_ascii_lowercase(),
+            Err(_) => {
+                let mut out = self.text_string(id);
+                out.make_ascii_lowercase();
+                out
+            }
+        }
     }
 
     fn fortran_names(&self, id: u32) -> Vec<String> {
-        let children = self.children(id).into_iter();
-        children.filter(|child| self.kind(*child) == "identifier").map(|child| self.fortran_name(child)).collect()
+        let mut names = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.kind(child) == "identifier" {
+                names.push(self.fortran_name(child));
+            }
+            child = self.node(child).next_sibling;
+        }
+        names
     }
 
     /// The first child that is an expression: a node, a name or a constant.
     fn fortran_operand(&self, id: u32) -> Option<u32> {
-        self.children(id).into_iter().find(|child| {
-            self.node(*child).first_child != NONE || matches!(self.kind(*child), "identifier" | "number" | "string")
-        })
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.node(child).first_child != NONE || matches!(self.kind(child), "identifier" | "number" | "string") {
+                return Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
     }
 
     fn fortran_condition(&mut self, id: u32, line: u32, reader: &Reader) {
@@ -213,18 +322,20 @@ impl<'a> Walker<'a> {
         }
         self.event("[\"b\"]");
         self.fortran_body(id, reader);
-        for arm in self.children(id) {
-            if !matches!(self.kind(arm), "else_clause" | "elsewhere_clause") {
-                continue;
+        let mut arm = self.node(id).first_child;
+        while arm != NONE {
+            let next = self.node(arm).next_sibling;
+            if matches!(self.kind(arm), "else_clause" | "elsewhere_clause") {
+                self.event("[\"e\"]");
+                let test = self.child_of_kind(arm, "if_then").unwrap_or(arm);
+                if self.child_of_kind(test, "paren_expression").is_some() {
+                    self.fortran_condition(test, self.line(arm), reader);
+                } else {
+                    self.event("[\"f\"]");
+                }
+                self.fortran_body(arm, reader);
             }
-            self.event("[\"e\"]");
-            let test = self.child_of_kind(arm, "if_then").unwrap_or(arm);
-            if self.child_of_kind(test, "paren_expression").is_some() {
-                self.fortran_condition(test, self.line(arm), reader);
-            } else {
-                self.event("[\"f\"]");
-            }
-            self.fortran_body(arm, reader);
+            arm = next;
         }
         self.event("[\"j\"]");
     }
@@ -257,41 +368,79 @@ impl<'a> Walker<'a> {
         self.fortran_body(id, reader);
         self.event("[\"j\"]");
     }
+
     fn fortran_declaration(&mut self, id: u32, line: u32, reader: &mut Reader) {
         // `DIMENSION( 3 ) :: A` bounds every name, as a statement or an attribute.
-        let clause = self.child_of_kind(id, "attribute_clause");
-        let mut all = clause.is_some_and(|clause| {
-            self.children(clause).into_iter().any(|attribute| self.fortran_name(attribute).starts_with("dimension"))
-        });
+        let mut all = false;
+        if let Some(clause) = self.child_of_kind(id, "attribute_clause") {
+            let mut attr = self.node(clause).first_child;
+            while attr != NONE {
+                let text = self.text(attr);
+                if text.len() >= 9 && text[..9].eq_ignore_ascii_case(b"dimension") {
+                    all = true;
+                    break;
+                }
+                attr = self.node(attr).next_sibling;
+            }
+        }
         if self.kind(id) == "attribute_statement" {
-            let name = self.child_of_kind(id, "attribute_name").map_or_else(String::new, |name| self.fortran_name(name));
-            if !matches!(&name[..], "dimension" | "allocatable" | "pointer" | "target") {
+            let Some(name_id) = self.child_of_kind(id, "attribute_name") else { return };
+            let text = self.text(name_id);
+            if !(text.eq_ignore_ascii_case(b"dimension")
+                || text.eq_ignore_ascii_case(b"allocatable")
+                || text.eq_ignore_ascii_case(b"pointer")
+                || text.eq_ignore_ascii_case(b"target"))
+            {
                 return;
             }
             all = self.child_of_kind(id, "paren_expression").is_some();
         }
         let list = self.child_of_kind(id, "entity_list").unwrap_or(id);
-        for entity in self.children(list) {
-            let Some(name) = self.child_of_kind(entity, "identifier").filter(|_| self.kind(entity) == "entity") else { continue };
-            let name = self.fortran_name(name);
-            if all || self.child_of_kind(entity, "paren_expression").is_some() {
-                if let Some(arrays) = reader.arrays.last_mut() {
-                    arrays.insert(name.clone());
+        let mut entity = self.node(list).first_child;
+        while entity != NONE {
+            let next = self.node(entity).next_sibling;
+            if self.kind(entity) == "entity" {
+                if let Some(name_id) = self.child_of_kind(entity, "identifier") {
+                    let name = self.fortran_name(name_id);
+                    let has_paren = self.child_of_kind(entity, "paren_expression").is_some();
+                    if all || has_paren {
+                        if let Some(arrays) = reader.arrays.last_mut() {
+                            arrays.insert(name.clone());
+                        }
+                    }
+                    let mut eq_after = NONE;
+                    let mut part = self.node(entity).first_child;
+                    while part != NONE {
+                        if matches!(self.kind(part), "=" | "=>") {
+                            eq_after = self.node(part).next_sibling;
+                            break;
+                        }
+                        part = self.node(part).next_sibling;
+                    }
+                    if eq_after != NONE {
+                        let mut rhs = Vec::new();
+                        let mut cur = eq_after;
+                        while cur != NONE {
+                            rhs.push(cur);
+                            cur = self.node(cur).next_sibling;
+                        }
+                        let value = self.fortran_merge(&rhs, reader);
+                        let weak = u8::from(has_paren);
+                        self.event(&format!("[\"a\",{line},[\"{name}\"],{value},{weak}]"));
+                    }
                 }
             }
-            let parts = self.children(entity);
-            if let Some(equal) = parts.iter().position(|part| matches!(self.kind(*part), "=" | "=>")) {
-                let value = self.fortran_merge(&parts[equal + 1..], reader);
-                let weak = u8::from(self.child_of_kind(entity, "paren_expression").is_some());
-                self.event(&format!("[\"a\",{line},[\"{name}\"],{value},{weak}]"));
-            }
+            entity = next;
         }
     }
 
     /// `ONE = 1.0, TWO = 2.0`: each item binds its name.
     fn fortran_bindings(&mut self, list: u32, line: u32, reader: &Reader) {
-        for item in self.children(list) {
+        let mut item = self.node(list).first_child;
+        while item != NONE {
+            let next = self.node(item).next_sibling;
             self.fortran_binding(item, line, reader);
+            item = next;
         }
     }
 
@@ -320,12 +469,29 @@ impl<'a> Walker<'a> {
         true
     }
 
+    /// Both sides and operator of an `=` or `=>` node.
+    fn fortran_sides_with_op(&self, id: u32) -> Option<(u32, u32, u32)> {
+        if self.kind(id) != "assignment" {
+            return None;
+        }
+        let first = self.node(id).first_child;
+        if first == NONE {
+            return None;
+        }
+        let second = self.node(first).next_sibling;
+        if second == NONE {
+            return None;
+        }
+        let third = self.node(second).next_sibling;
+        if third == NONE || self.node(third).next_sibling != NONE {
+            return None;
+        }
+        Some((first, second, third))
+    }
+
     /// Both sides of an `=` or `=>` node.
     fn fortran_sides(&self, id: u32) -> Option<(u32, u32)> {
-        match (self.kind(id), &self.children(id)[..]) {
-            ("assignment", [target, _, value]) => Some((*target, *value)),
-            _ => None,
-        }
+        self.fortran_sides_with_op(id).map(|(target, _, value)| (target, value))
     }
 
     /// The steps of a name with its subscripts and components, empty when the
@@ -334,18 +500,38 @@ impl<'a> Walker<'a> {
         let mut parts = Vec::new();
         let mut at = id;
         loop {
-            match (self.kind(at), &self.children(at)[..]) {
-                ("identifier", _) => {
+            match self.kind(at) {
+                "identifier" => {
                     parts.push(Part::Name(self.fortran_name(at), self.line(at)));
                     break;
                 }
-                ("call", [base, list]) => {
-                    parts.push(Part::Args(*list));
-                    at = *base;
+                "call" => {
+                    let base = self.node(at).first_child;
+                    if base == NONE {
+                        return Vec::new();
+                    }
+                    let list = self.node(base).next_sibling;
+                    if list == NONE || self.node(list).next_sibling != NONE {
+                        return Vec::new();
+                    }
+                    parts.push(Part::Args(list));
+                    at = base;
                 }
-                ("member_access", [base, _, name]) => {
-                    parts.push(Part::Name(self.fortran_name(*name), self.line(*name)));
-                    at = *base;
+                "member_access" => {
+                    let base = self.node(at).first_child;
+                    if base == NONE {
+                        return Vec::new();
+                    }
+                    let pct = self.node(base).next_sibling;
+                    if pct == NONE {
+                        return Vec::new();
+                    }
+                    let name = self.node(pct).next_sibling;
+                    if name == NONE || self.node(name).next_sibling != NONE {
+                        return Vec::new();
+                    }
+                    parts.push(Part::Name(self.fortran_name(name), self.line(name)));
+                    at = base;
                 }
                 _ => return Vec::new(),
             }
@@ -355,14 +541,16 @@ impl<'a> Walker<'a> {
     }
 
     fn fortran_path(&self, parts: &[Part]) -> String {
-        let names: Vec<&str> = parts
-            .iter()
-            .filter_map(|part| match part {
-                Part::Name(name, _) => Some(&name[..]),
-                Part::Args(_) => None,
-            })
-            .collect();
-        names.join(".")
+        let mut out = String::new();
+        for part in parts {
+            if let Part::Name(name, _) = part {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+        }
+        out
     }
 
     fn fortran_value(&mut self, id: u32, line: u32, reader: &Reader) {
@@ -383,24 +571,43 @@ impl<'a> Walker<'a> {
     fn fortran_atoms(&mut self, ids: &[u32], reader: &Reader, atoms: &mut Vec<String>) {
         let mut pending: Vec<u32> = ids.iter().rev().copied().collect();
         while let Some(id) = pending.pop() {
-            let parts = self.fortran_parts(id);
-            if !parts.is_empty() {
-                self.fortran_reference(parts, reader, atoms);
+            let kind = self.kind(id);
+            if matches!(kind, "identifier" | "call" | "member_access") {
+                let parts = self.fortran_parts(id);
+                if !parts.is_empty() {
+                    self.fortran_reference(parts, reader, atoms);
+                    continue;
+                }
+            }
+            let first = self.node(id).first_child;
+            if first == NONE {
                 continue;
             }
-            let mut children = self.children(id);
-            let kind = self.kind(id);
             if kind.starts_with("paren") || kind.ends_with("_constructor") {
                 // `[ REAL :: 1, 2 ]` is typed, and `( A( I ), I = 1, N )` runs
                 // over its last items.
-                if let Some(colon) = children.iter().position(|child| self.kind(*child) == "::") {
-                    children.drain(..=colon);
+                let base = pending.len();
+                let mut child = first;
+                while child != NONE {
+                    if self.kind(child) == "::" {
+                        pending.truncate(base);
+                    } else if self.fortran_sides(child).is_some() {
+                        break;
+                    } else {
+                        pending.push(child);
+                    }
+                    child = self.node(child).next_sibling;
                 }
-                if let Some(index) = children.iter().position(|child| self.fortran_sides(*child).is_some()) {
-                    children.truncate(index);
+                pending[base..].reverse();
+            } else {
+                let base = pending.len();
+                let mut child = first;
+                while child != NONE {
+                    pending.push(child);
+                    child = self.node(child).next_sibling;
                 }
+                pending[base..].reverse();
             }
-            pending.extend(children.into_iter().rev());
         }
     }
 
@@ -462,12 +669,14 @@ impl<'a> Walker<'a> {
     /// The items of a list between its commas, brackets left out.
     fn fortran_items(&self, list: u32) -> Vec<Vec<u32>> {
         let mut items = vec![Vec::new()];
-        for child in self.children(list) {
+        let mut child = self.node(list).first_child;
+        while child != NONE {
             match self.kind(child) {
                 "(" | ")" => {}
                 "," => items.push(Vec::new()),
                 _ => items.last_mut().expect("a list has a last item").push(child),
             }
+            child = self.node(child).next_sibling;
         }
         items.retain(|item| !item.is_empty());
         items
@@ -495,9 +704,19 @@ impl<'a> Walker<'a> {
 
     /// `WRITE( 6, * ) A` passes what it writes; `READ( 5, * ) A` assigns it.
     fn fortran_transfer(&mut self, id: u32, line: u32, reader: &Reader) {
-        let children = self.children(id);
-        let word = self.fortran_name(children[0]);
-        let mut items: Vec<u32> = children[1..].iter().copied().filter(|child| self.kind(*child) != ",").collect();
+        let first = self.node(id).first_child;
+        if first == NONE {
+            return;
+        }
+        let word = self.fortran_name(first);
+        let mut items = Vec::new();
+        let mut child = self.node(first).next_sibling;
+        while child != NONE {
+            if self.kind(child) != "," {
+                items.push(child);
+            }
+            child = self.node(child).next_sibling;
+        }
         let control = if items.is_empty() { None } else { Some(items.remove(0)) };
         let index = self.push_call(word.clone(), line);
         let mut args = match control {
@@ -525,10 +744,19 @@ impl<'a> Walker<'a> {
 
     /// `USE [, INTRINSIC ::] M [, ONLY: A, B => C]`.
     fn fortran_use(&mut self, id: u32, line: u32) {
-        let mut names = self.children(id);
-        names.retain(|child| matches!(self.kind(*child), "identifier" | "use_rename"));
+        let mut names = Vec::new();
+        let mut has_only = false;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            match self.kind(child) {
+                "identifier" | "use_rename" => names.push(child),
+                "only" => has_only = true,
+                _ => {}
+            }
+            child = self.node(child).next_sibling;
+        }
         let Some(module) = names.first().map(|name| self.fortran_name(*name)) else { return };
-        if self.child_of_kind(id, "only").is_none() {
+        if !has_only {
             let alias = module.clone();
             self.facts.imports.push(Import { line, module: module.clone(), alias, kind: IMPORT_MODULE, ..Import::default() });
         }
