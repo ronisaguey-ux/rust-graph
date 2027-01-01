@@ -146,6 +146,21 @@ impl<'a> Walker<'a> {
                     in_sq = true;
                     in_sq_e = k >= 1 && fb[k - 1] == b'e' && (k < 2 || !is_id_cont(fb[k - 2]));
                     cleaned.extend_from_slice(b"''");
+                } else if b == b'$' {
+                    // Collapse single-line tagged dollar-quoted strings (`$re$...$re$`)
+                    // to match `Lexer::next` so unbalanced parens inside regex literals
+                    // never leak into `pdelta`.
+                    let mut tag_end = k + 1;
+                    while tag_end < fb.len() && is_id_cont(fb[tag_end]) { tag_end += 1; }
+                    if tag_end > k + 1 && fb.get(tag_end) == Some(&b'$') {
+                        let tag = &fb[k..=tag_end];
+                        if let Some(rel) = fb[tag_end + 1..].windows(tag.len()).position(|w| w == tag) {
+                            cleaned.extend_from_slice(b"''");
+                            k = tag_end + 1 + rel + tag.len();
+                            continue;
+                        }
+                    }
+                    cleaned.push(b);
                 } else {
                     if b == b'(' { pdelta += 1; } else if b == b')' { pdelta -= 1; } else if b == b';' { semis += 1; }
                     cleaned.push(b);
@@ -191,7 +206,12 @@ impl<'a> Walker<'a> {
                         b']' | b'}' => depth = (depth - 1).max(0),
                         b if depth > 0 && b.is_ascii_digit() => {
                             k += 1;
-                            while k < cb.len() && (cb[k].is_ascii_alphanumeric() || cb[k] == b'.') { k += 1; }
+                            while k < cb.len()
+                                && (cb[k].is_ascii_alphanumeric()
+                                    || (cb[k] == b'.' && cb.get(k + 1).is_some_and(u8::is_ascii_digit)))
+                            {
+                                k += 1;
+                            }
                             if zc < 512 { parts.push("0".to_string()); zc += 1; }
                             continue;
                         }
@@ -255,13 +275,33 @@ impl<'a> Walker<'a> {
             let mut j = 0usize;
             while j < cb.len() {
                 if cb[j].is_ascii_digit() {
-                    while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'.') { j += 1; }
+                    while j < cb.len()
+                        && (cb[j].is_ascii_alphanumeric()
+                            || (cb[j] == b'.' && cb.get(j + 1).is_some_and(u8::is_ascii_digit)))
+                    {
+                        j += 1;
+                    }
                     toks.push("0".to_string());
                     continue;
                 }
                 if cb[j] == b'\'' {
                     toks.push("0".to_string());
                     j += if j + 1 < cb.len() && cb[j + 1] == b'\'' { 2 } else { 1 };
+                    let mut kf = j;
+                    while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
+                    if kf < cb.len() && cb[kf] == b'(' {
+                        let (args_s, _, _) = scan_sql_call(&per_line_code, ln, kf, 4);
+                        toks.push(format!(r#"["c",0,0,{args_s}]"#));
+                    }
+                    continue;
+                }
+                if cb[j] == b',' {
+                    let mut kf = j + 1;
+                    while kf < cb.len() && matches!(cb[kf], b' ' | b'\t' | b'\\') { kf += 1; }
+                    if kf < cb.len() && cb[kf] == b',' {
+                        toks.push("0".to_string());
+                    }
+                    j += 1;
                     continue;
                 }
                 if is_id_start(cb[j]) {
@@ -428,6 +468,8 @@ impl<'a> Walker<'a> {
                 && !low.starts_with('.')
                 && !low.ends_with('.')
                 && !line_code.starts_with("create ")
+                && !line_code.starts_with("drop ")
+                && !line_code.starts_with("alter ")
                 && !line_code.contains('=')
                 && !line_code.ends_with("),")
                 && !matches!(
@@ -494,7 +536,7 @@ impl<'a> Walker<'a> {
             let mut cur = ln + 1;
             let max_cur = (ln + 250).min(n_lines);
             let mut prev_ended = code.ends_with(';');
-            while cur <= max_cur && (!prev_ended || pdepth > 0) {
+            while cur <= n_lines && (pdepth > 0 || (cur <= max_cur && !prev_ended)) {
                 let c_line = per_line_code[cur].as_str();
                 for t in &per_line_tokens[cur] {
                     if t == "0" { if zc < 1024 { vals.push("0".to_string()); zc += 1; } }
@@ -545,7 +587,7 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            let x_copies = per_line_semis[ln].max(1).min(8);
+            let x_copies = (per_line_semis[ln] + usize::from(!code.ends_with(';'))).max(1).min(8);
             let ev_x = format!(r#"["x",{ln32},{val_json},0]"#);
             for &tsi in &target_syms {
                 let sidx = safe_call_idx[tsi];
@@ -905,5 +947,66 @@ mod tests {
         let facts = extract(source.as_bytes(), &tree, Lang::Sql);
         let top = &facts.symbols[0];
         assert!(top.calls.iter().any(|c| c.path == "sqrt"), "missing sqrt call: {:?}", top.calls);
+    }
+
+    #[test]
+    fn sql_grammar_covers_psql_vars_ddl_operators_copy_json_and_xml() {
+        let source = concat!(
+            "LOAD :'regresslib';\n",
+            "CREATE TABLE t_time (f1 time(2), f2 text COMPRESSION pglz, f3 int UNIQUE NULLS NOT DISTINCT);\n",
+            "CREATE TABLE t_nn (a int, CONSTRAINT nn NOT NULL a NO INHERIT);\n",
+            "ALTER TABLE t_nn DROP CONSTRAINT nn;\n",
+            "CREATE SEQUENCE s_neg INCREMENT BY -1 START -10;\n",
+            "ALTER SEQUENCE s_neg AS smallint MINVALUE -20000;\n",
+            "SET LOCAL custom.my_guc TO 42;\n",
+            "SHOW custom.my_guc;\n",
+            "RESET custom.my_guc;\n",
+            "SET CONSTRAINTS ALL DEFERRED;\n",
+            "SET XML OPTION DOCUMENT;\n",
+            "LOCK TABLE t_time IN ROW EXCLUSIVE MODE;\n",
+            "CALL app.do_work(1);\n",
+            "SECURITY LABEL ON TABLE t_time IS 'classified';\n",
+            "REASSIGN OWNED BY r1 TO r2;\n",
+            "DROP OWNED BY r1;\n",
+            "DROP FUNCTION IF EXISTS app.fn(x anyelement, y int[]);\n",
+            "CREATE OPERATOR === (PROCEDURE = int8eq, LEFTARG = bigint, RIGHTARG = bigint, COMMUTATOR = ===);\n",
+            "DROP OPERATOR ===(bigint, bigint);\n",
+            "SELECT (fn(1)).*, a IS DISTINCT FROM b, a::json IS JSON WITH UNIQUE KEYS;\n",
+            "SELECT JSON('{ \"a\": 1 }' FORMAT JSON ENCODING UTF8 WITH UNIQUE KEYS);\n",
+            "SELECT JSON_VALUE(jsonb '1', '$' PASSING 1 AS x RETURNING int DEFAULT 0 ON EMPTY ERROR ON ERROR);\n",
+            "SELECT * FROM JSON_TABLE(jsonb '[]', '$' COLUMNS (id FOR ORDINALITY, v int PATH '$') ERROR ON ERROR);\n",
+            "SELECT xmlelement(NAME qux, xmlattributes(1 AS one), xmlserialize(DOCUMENT '<a/>' AS text INDENT));\n",
+            "COPY t_time FROM stdin;\n",
+            "12:00:00\tpglz\t1\n",
+            "\\.\n",
+        );
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::Sql).expect("a tree");
+        assert_eq!(tree.errors, 0, "new SQL grammar shapes produced CST errors");
+    }
+
+    #[test]
+    fn sql_augment_handles_range_calls_dollar_strings_and_psql_binds() {
+        let source = concat!(
+            "CREATE FUNCTION f_range(a int[]) RETURNS int AS $$\n",
+            "BEGIN\n",
+            "  FOR i IN array_lower(a, 1)+1..array_upper(a, 1) LOOP\n",
+            "    PERFORM f_range(a);\n",
+            "  END LOOP;\n",
+            "  RETURN 0;\n",
+            "END$$ LANGUAGE plpgsql;\n",
+            "SELECT f_range(ARRAY[1,2]);\n",
+            "DROP FUNCTION f_range(int[]);\n",
+            "SELECT regexp_matches('abc', $re$(abc$re$);\n",
+            "UPDATE :clt SET relname = 'ok';\n",
+            "COPY t FROM :'file' (freeze);\n",
+            "SELECT 1 \\; SELECT 2 \\bind \\g\n",
+        );
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::Sql).expect("a tree");
+        assert_eq!(tree.errors, 0);
+        let facts = extract(source.as_bytes(), &tree, Lang::Sql);
+        let f_sym = facts.symbols.iter().find(|s| s.name == "f_range").expect("f_range symbol");
+        assert!(f_sym.calls.iter().any(|c| c.path == "array_upper" && c.line == 3), "missing array_upper: {:?}", f_sym.calls);
+        let top = &facts.symbols[0];
+        assert!(top.events.contains(r#"["n","freeze"]"#), "missing copy option call atom: {}", top.events);
     }
 }
