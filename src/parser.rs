@@ -282,6 +282,9 @@ struct Head {
     name: String,
     owner: String,
     params: Vec<String>,
+    /// Local variables introduced by the function signature itself (e.g. Go
+    /// named result parameters `(out []byte, err error)`).
+    locals: Vec<String>,
     receiver: String,
     /// Tokens after this index are the body (`def f(x) = x + 1`).
     body: Option<usize>,
@@ -1363,7 +1366,7 @@ impl<'a> Parser<'a> {
             match self.raw(token) {
                 b"func" if token.kind == Kind::Ident => return Some(at),
                 b")" | b"]" | b"}" => at = self.go_group_open(toks, at)?,
-                b"." | b"*" => {}
+                b"." | b"*" | b"<-" => {}
                 _ if token.kind == Kind::Ident => {}
                 _ => return None,
             }
@@ -2593,16 +2596,11 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "CPP" && self.stmt.last().is_some_and(|last| self.is_op(last, b"&&") || self.is_op(last, b"&")) {
             return true;
         }
-        // Go `return struct{}{}, nil`: the brace after a `struct{…}` or
-        // `interface{…}` type is the composite literal's body, a value of the
-        // statement. Read as a block, its `}` ended the statement and the
-        // elements after it were written as statements of their own (the
-        // `nil` of `nopEndpoint`, token_bucket_test.go:15).
-        if self.lang.tag == "GO" && self.go_type_literal_tail() {
-            return false;
-        }
         // `if e, a := []string{"x"}, f(); e != a {`, `map[string]func(g *gen){`:
         // the brace behind a literal type opens its elements, in a header too.
+        // Checked before `go_type_literal_tail` so a function whose return type
+        // ends in `interface{}` or `struct{}` (`func f() interface{} {`,
+        // `func (c *C) Done() <-chan struct{} {`) still opens its body.
         if self.lang.tag == "GO" {
             let signature = self.go_signature_start(&self.stmt).is_some();
             if (signature || self.go_header_open()) && self.go_literal_type_ends() {
@@ -2612,6 +2610,14 @@ impl<'a> Parser<'a> {
             // result opens the body, on the same line too.
             if signature && !self.go_type_word_ends() {
                 return true;
+            }
+            // Go `return struct{}{}, nil`: the brace after a `struct{…}` or
+            // `interface{…}` type is the composite literal's body, a value of the
+            // statement. Read as a block, its `}` ended the statement and the
+            // elements after it were written as statements of their own (the
+            // `nil` of `nopEndpoint`, token_bucket_test.go:15).
+            if self.go_type_literal_tail() {
+                return false;
             }
         }
         // `if let Some(x) = e {`: the statement holds a `=` and the old test
@@ -4082,15 +4088,19 @@ impl<'a> Parser<'a> {
             // `if err := f(); err != nil {`: the statement in a Go header runs
             // before the condition is read, and each is an event of its own.
             if self.go_header(stmt) {
+                let first = if self.word_at(stmt, 0).as_deref() == Some("else") { 2 } else { 1 };
                 if let Some(cut) = self.go_header_cut(stmt) {
-                    let first = if self.word_at(stmt, 0).as_deref() == Some("else") { 2 } else { 1 };
                     if first < cut {
                         self.statement(&stmt[first..cut]);
                     }
                     if cut + 1 < stmt.len() {
+                        self.go_note_short_decl(&stmt[cut + 1..]);
                         self.expression_event("x", &stmt[cut + 1..]);
                     }
                     return;
+                }
+                if first < stmt.len() {
+                    self.go_note_short_decl(&stmt[first..]);
                 }
             }
             self.expression_event("x", &stmt[1..]);
@@ -4371,6 +4381,9 @@ impl<'a> Parser<'a> {
         initialiser: false,
         enumerators: false,
         });
+        for local in head.locals {
+            self.go_note_local(&local);
+        }
     }
 
     fn define(&mut self, name: String, owner: String, mut params: Vec<String>, line: u32) -> usize {
@@ -4623,7 +4636,84 @@ impl<'a> Parser<'a> {
             return;
         }
         let symbol = self.top().symbol;
+        if symbol == 0 {
+            return;
+        }
         self.go_locals.entry(symbol).or_default().insert(name.to_string());
+    }
+
+    /// Record local variable names bound by a Go short declaration (`:=`) in a
+    /// control header (`for i := 0; ...`, `switch v := x.(type)`, `case v := <-ch:`).
+    fn go_note_short_decl(&mut self, toks: &[Token]) {
+        if self.lang.tag != "GO" || self.top().symbol == 0 {
+            return;
+        }
+        let mut depth = 0i32;
+        let mut define = None;
+        for (at, token) in toks.iter().enumerate() {
+            if token.kind != Kind::Op {
+                continue;
+            }
+            match self.raw(token) {
+                b"(" | b"[" | b"{" => depth += 1,
+                b")" | b"]" | b"}" => depth -= 1,
+                b";" if depth == 0 => break,
+                b":=" if depth == 0 => {
+                    define = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(eq) = define else { return };
+        let mut expect = true;
+        let mut names = Vec::new();
+        for token in &toks[..eq] {
+            if token.kind == Kind::Newline {
+                continue;
+            }
+            if token.kind == Kind::Op && self.raw(token) == b"," {
+                expect = true;
+            } else if expect && token.kind == Kind::Ident {
+                names.push(self.text(token));
+                expect = false;
+            }
+        }
+        for name in names {
+            self.go_note_local(&name);
+        }
+    }
+
+    /// Record local variable names declared by a Go `var a, b T` statement
+    /// without an initializer.
+    fn go_note_var_decl(&mut self, stmt: &[Token]) {
+        if self.lang.tag != "GO" || self.top().symbol == 0 {
+            return;
+        }
+        let mut at = 1usize;
+        let mut names = Vec::new();
+        while at < stmt.len() {
+            if stmt[at].kind == Kind::Newline {
+                at += 1;
+                continue;
+            }
+            if stmt[at].kind != Kind::Ident {
+                break;
+            }
+            names.push(self.text(&stmt[at]));
+            at += 1;
+            while at < stmt.len() && stmt[at].kind == Kind::Newline {
+                at += 1;
+            }
+            if at < stmt.len() && self.is_op(&stmt[at], b",") {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        for name in names {
+            self.go_note_local(&name);
+        }
     }
 
     /// A Go function literal assigned to a local (g := func() { ... }) is a
@@ -4648,10 +4738,12 @@ impl<'a> Parser<'a> {
     }
 
     fn go_is_local(&self, name: &str) -> bool {
-        let symbol = self.top().symbol;
-        self.facts.symbols[symbol].params.iter().any(|param| param == name)
-            || self.top().receiver == name
-            || self.go_locals.get(&symbol).is_some_and(|names| names.contains(name))
+        self.frames.iter().rev().any(|frame| {
+            frame.symbol != 0
+                && (self.facts.symbols[frame.symbol].params.iter().any(|param| param == name)
+                    || frame.receiver == name
+                    || self.go_locals.get(&frame.symbol).is_some_and(|names| names.contains(name)))
+        })
     }
 
     fn go_next_sig(toks: &[Token], mut at: usize, end: usize) -> Option<usize> {
@@ -5375,6 +5467,7 @@ impl<'a> Parser<'a> {
             if let Some(colon) = self.case_label_end(stmt) {
                 if self.lang.tag == "GO" && word.as_deref() == Some("case") && colon > 1 {
                     let label = &stmt[1..colon];
+                    self.go_note_short_decl(label);
                     if let Some(first) = label.iter().find(|token| token.kind != Kind::Newline) {
                         self.expression_event_at("x", label, first.line);
                     }
@@ -7310,8 +7403,74 @@ impl<'a> Parser<'a> {
             }
         }
         let names = toks[..end].iter().filter(|token| token.kind == Kind::Ident);
-        let word = if typed || self.lang.type_first { names.last() } else { names.into_iter().find(|token| !matches!(self.raw(token), b"mut" | b"ref" | b"var" | b"val" | b"in" | b"out")) };
+        let word = if typed || self.lang.type_first {
+            names.last()
+        } else if self.lang.tag == "GO" {
+            names.into_iter().next()
+        } else {
+            names.into_iter().find(|token| !matches!(self.raw(token), b"mut" | b"ref" | b"var" | b"val" | b"in" | b"out"))
+        };
         word.map(|token| self.text(token)).filter(|name| name != "void")
+    }
+
+    /// Return the local variable names of a Go named result list (`(err error)`,
+    /// `(a, b int)`), or empty if the result list is unnamed (`(int, error)`).
+    fn go_named_results(&self, toks: &[Token]) -> Vec<String> {
+        let mut items: Vec<&[Token]> = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        for (index, token) in toks.iter().enumerate() {
+            if token.kind == Kind::Op {
+                match self.raw(token) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" => depth -= 1,
+                    b"," if depth == 0 => {
+                        items.push(&toks[start..index]);
+                        start = index + 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        items.push(&toks[start..]);
+        let has_named = items.iter().any(|part| {
+            let sig: Vec<&Token> = part.iter().filter(|t| t.kind != Kind::Newline).collect();
+            if sig.len() < 2 || sig[0].kind != Kind::Ident {
+                return false;
+            }
+            if matches!(self.raw(sig[0]), b"func" | b"struct" | b"interface" | b"map" | b"chan") {
+                return false;
+            }
+            if self.is_op(sig[1], b".") {
+                return false;
+            }
+            if self.is_op(sig[1], b"[") {
+                // `T[K]` is an unnamed generic type; `x []int` or `x [2]int` has a type after `]`.
+                let mut d = 0i32;
+                let mut close = None;
+                for (i, t) in sig.iter().enumerate().skip(1) {
+                    if t.kind == Kind::Op {
+                        match self.raw(t) {
+                            b"[" => d += 1,
+                            b"]" => {
+                                d -= 1;
+                                if d == 0 {
+                                    close = Some(i);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return close.is_some_and(|c| c + 1 < sig.len());
+            }
+            true
+        });
+        if !has_named {
+            return Vec::new();
+        }
+        items.into_iter().filter_map(|part| self.param(part)).collect()
     }
 
     fn name_chain(&self, toks: &[Token], mut at: usize) -> (String, String, usize) {
@@ -7487,10 +7646,21 @@ impl<'a> Parser<'a> {
             at = next;
         }
         at = self.skip_generics(toks, at);
+        if self.lang.tag == "GO" && toks.get(at).is_some_and(|token| self.is_op(token, b"[")) {
+            if let Some((_, close)) = self.group_at(toks, at) {
+                at = close + 1;
+            }
+        }
         if toks.get(at).is_some_and(|token| self.is_op(token, b"(") || (self.lang.tag == "TCL" && self.is_op(token, b"{"))) {
             let (inner, close) = self.group_at(toks, at)?;
             head.params = self.params(&toks[inner..close]);
             at = close + 1;
+            if self.lang.tag == "GO" && toks.get(at).is_some_and(|token| self.is_op(token, b"(")) {
+                if let Some((r_inner, r_close)) = self.group_at(toks, at) {
+                    head.locals = self.go_named_results(&toks[r_inner..r_close]);
+                    at = r_close + 1;
+                }
+            }
         }
         if let Some(equal) = toks[at.min(toks.len())..].iter().position(|token| self.is_op(token, b"=")) {
             head.body = Some(at + equal + 1);
@@ -8706,6 +8876,9 @@ impl<'a> Parser<'a> {
             } else {
                 stmt
             };
+            if self.lang.tag == "GO" && self.word_at(stmt, 0).as_deref() == Some("var") {
+                self.go_note_var_decl(stmt);
+            }
             self.expression_event("x", expr);
         }
     }

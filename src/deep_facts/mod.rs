@@ -1682,6 +1682,14 @@ impl<'a> Walker<'a> {
     /// Whether `name` is bound in the current symbol as a parameter, a receiver
     /// or a local.
     pub(crate) fn is_local(&self, name: &str) -> bool {
+        if self.facts.tag == "GO" {
+            return self.stack.iter().rev().any(|frame| {
+                frame.symbol != 0
+                    && (self.facts.symbols[frame.symbol].params.iter().any(|param| param == name)
+                        || frame.receiver == name
+                        || self.local_names.get(&frame.symbol).is_some_and(|names| names.contains(name)))
+            });
+        }
         let symbol = self.frame().symbol;
         self.facts.symbols[symbol].params.iter().any(|param| param == name)
             || self.frame().receiver == name
@@ -5609,6 +5617,18 @@ impl<'a> Walker<'a> {
         self.facts.symbols[index].visibility = visibility;
         self.facts.symbols[index].annotations = annotations;
         self.stack.push(Frame { node: id, symbol: index, class: owner, receiver, container: false, defines: Some(index) });
+        if self.facts.tag == "GO" {
+            if let Some(results) = def
+                .params
+                .and_then(|kind| self.nth_child_of_kind(id, kind, def.params_nth as usize + 1))
+            {
+                if self.children(results).into_iter().any(|child| self.kind(child) == "parameter_declaration") {
+                    for local in self.params(id, results) {
+                        self.note_local(&local);
+                    }
+                }
+            }
+        }
         // A binding whose body is a lambda (`x = lambda k: f(k)`) is a
         // definition the grammar writes as one node: nothing else in the walk
         // reads that lambda, so its body is read here, as this symbol's return.
