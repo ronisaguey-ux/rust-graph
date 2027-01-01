@@ -362,3 +362,68 @@ PROCEDURE DIVISION.\n\
     ];
     both("acudbg", body, &facts, &[]);
 }
+
+#[test]
+fn read_and_return_populate_fd_and_sd_records() {
+    let body = r##"       IDENTIFICATION DIVISION.
+       PROGRAM-ID. READFD.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  IN-FILE.
+       01  IN-REC.
+           05  IN-NAME PIC X(20).
+       01  IN-ALT PIC X(20).
+       SD  SORT-FILE.
+       01  SORT-REC.
+           05  SORT-KEY PIC X(8).
+       WORKING-STORAGE SECTION.
+       01  WS-DEST PIC X(20).
+       01  WS-KEY  PIC X(8).
+       PROCEDURE DIVISION.
+       MAIN.
+           READ IN-FILE.
+           READ IN-FILE INTO WS-DEST.
+           READ IN-FILE KEY IS WS-KEY.
+           RETURN SORT-FILE.
+           STOP RUN.
+"##;
+    let facts = [
+        r#"["a",17,["in-rec","in-name","in-alt"],["n","in-file"],0]"#,
+        r#"["a",18,["in-rec","in-name","in-alt","ws-dest"],["n","in-file"],0]"#,
+        r#"["a",19,["in-rec","in-name","in-alt"],["m",[["n","in-file"],["n","ws-key"]]],0]"#,
+        r#"["a",20,["sort-rec","sort-key"],["n","sort-file"],0]"#,
+    ];
+    both("read-fd", body, &facts, &[r#"["x",17,"#, r#"["x",20,"#]);
+}
+
+#[test]
+fn call_using_tracks_by_reference_mutations() {
+    let body = program(
+        "CALL 'SUB' USING A BY CONTENT B BY VALUE C BY REFERENCE D.
+CALL 'SUB2' USING LENGTH OF E F RETURNING R.",
+    );
+    let facts = [
+        r#"["a",4,["a","d"],["c",0,0,[["n","a"],["n","b"],["n","c"],["n","d"]]],1]"#,
+        r#"["a",5,["r"],["c",1,0,[["n","e"],["n","f"]]],0]"#,
+        r#"["a",5,["f"],0,1]"#,
+    ];
+    both("call-by-ref", &body, &facts, &[r#"["a",4,["a","b""#, r#"["a",5,["e""#]);
+}
+
+#[test]
+fn continued_decimal_number_parses_without_recovery() {
+    let body = "000100 IDENTIFICATION DIVISION.                                         NC01
+000200 PROGRAM-ID. NUMCONT.                                             NC02
+000300 PROCEDURE DIVISION.                                              NC03
+000400 MAIN.                                                            NC04
+000500     MOVE 99                                                      NC05
+000600-         .                                                       NC06
+000700-         75 TO CONT-B.                                           NC07
+000800     STOP RUN.                                                    NC08
+";
+    let facts = [
+        r#""recoveries":0"#,
+        r#"["a",5,["cont-b"],0,0]"#,
+    ];
+    both("num-cont", body, &facts, &[]);
+}
