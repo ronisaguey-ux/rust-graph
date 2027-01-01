@@ -3,7 +3,7 @@
 //! `Point = Struct.new(:x)` is a class. The rest of what Ruby records is in
 //! `crystal_record.rs`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::crystal_record::Writer;
@@ -20,10 +20,10 @@ pub(super) struct Script {
     /// Bare stems of declared setter methods (`size` for `size=`).
     setters: HashSet<String>,
     types: HashSet<String>,
-    /// `A.f` for the methods of a type.
-    members: HashSet<String>,
-    /// `M.f` for what is called on a constant.
-    called: HashSet<String>,
+    /// `A -> {f, ...}` for the methods of a type.
+    members: HashMap<String, HashSet<String>>,
+    /// `M -> {f, ...}` for what is called on a constant.
+    called: HashMap<String, HashSet<String>>,
 }
 
 /// A class that code makes: `Struct.new(:x, :y)`, `Class.new(Base)`.
@@ -109,7 +109,13 @@ impl Script {
                 self.setters.insert(stem.to_string());
             }
             if !owner.is_empty() {
-                self.members.insert(format!("{owner}.{name}"));
+                if let Some(set) = self.members.get_mut(owner) {
+                    set.insert(name.clone());
+                } else {
+                    let mut set = HashSet::new();
+                    set.insert(name.clone());
+                    self.members.insert(owner.to_string(), set);
+                }
             }
             self.methods.insert(name);
         }
@@ -141,7 +147,9 @@ impl Script {
                 }
             }
             Node::Member(base, name, _) if base.is_type() => {
-                self.called.extend(head(base).map(|base| format!("{base}.{name}")));
+                if let Some(base) = head(base) {
+                    self.called.entry(base).or_default().insert(name.clone());
+                }
             }
             _ => {}
         }
@@ -152,7 +160,7 @@ impl Script {
 
 /// The class of each variable that only ever holds a `Class.new`.
 pub(super) fn typed(program: &Expr) -> Vec<(String, String)> {
-    fn see(expr: &Expr, found: &mut BTreeMap<String, Option<String>>) {
+    fn see(expr: &Expr, found: &mut HashMap<String, Option<String>>) {
         if let Node::Assign(target, value, _) = &expr.node {
             let made = match &value.node {
                 Node::Call(callee, _) => &**callee,
@@ -168,9 +176,11 @@ pub(super) fn typed(program: &Expr) -> Vec<(String, String)> {
         }
         expr.node.each(&mut |inner| see(inner, found));
     }
-    let mut found = BTreeMap::new();
+    let mut found = HashMap::new();
     see(program, &mut found);
-    found.into_iter().filter_map(|(path, class)| Some((path, class?))).collect()
+    let mut out: Vec<(String, String)> = found.into_iter().filter_map(|(path, class)| Some((path, class?))).collect();
+    out.sort_unstable();
+    out
 }
 
 impl<S: Sink> Writer<'_, S> {
@@ -207,8 +217,7 @@ impl<S: Sink> Writer<'_, S> {
         if owner.is_empty() {
             return None;
         }
-        let path = format!("{owner}.{name}");
-        script.members.contains(&path).then_some(path)
+        script.members.get(&owner).is_some_and(|set| set.contains(name)).then(|| format!("{owner}.{name}"))
     }
 
     /// The method a symbol names, when the file has one.
@@ -305,9 +314,8 @@ impl<S: Sink> Writer<'_, S> {
         let Some(script) = self.script.as_ref().filter(|script| !script.called.is_empty()) else {
             return;
         };
-        let path = format!("{owner}.{name}");
-        if script.called.contains(&path) {
-            self.refers(path, line, &mut Vec::new());
+        if script.called.get(owner).is_some_and(|set| set.contains(name)) {
+            self.refers(format!("{owner}.{name}"), line, &mut Vec::new());
         }
     }
 

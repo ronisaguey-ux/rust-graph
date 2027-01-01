@@ -70,8 +70,15 @@ impl Parser<'_> {
     }
 
     pub(super) fn run_ruby(&mut self) {
-        let mut cutter = ruby_tokens::Cutter::default();
-        let program = self.crystal_program(true, |src, start| cutter.next(src, start));
+        thread_local! {
+            static RUBY_CUTTER: std::cell::RefCell<ruby_tokens::Cutter> =
+                std::cell::RefCell::new(ruby_tokens::Cutter::default());
+        }
+        let program = RUBY_CUTTER.with(|cell| {
+            let mut cutter = cell.borrow_mut();
+            cutter.reset();
+            self.crystal_program(true, |src, start| cutter.next(src, start))
+        });
         Writer::ruby(self, &program);
     }
 
