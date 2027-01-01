@@ -186,8 +186,12 @@ impl<'a> Expr<'a> {
     }
 
     pub(crate) fn call(callee: Expr<'a>, pieces: Vec<Piece<'a>>, end: u32) -> Expr<'a> {
+        Self::call_args(callee, listed(pieces), end)
+    }
+
+    pub(crate) fn call_args(callee: Expr<'a>, args: Vec<Expr<'a>>, end: u32) -> Expr<'a> {
         let line = callee.line;
-        Expr::new(Node::Call(Box::new(callee), listed(pieces)), line, end)
+        Expr::new(Node::Call(Box::new(callee), args), line, end)
     }
 
     /// `#name{...}`, `#{K => V || ...}`, or `#name.field` after `base`.
@@ -205,18 +209,29 @@ impl<'a> Expr<'a> {
                 let parts = fields.split_off(bars);
                 Node::Comprehension(listed(fields), listed(parts))
             }
-            (Some(fields), _, base) => {
-                let fields = listed(fields).into_iter().map(|field| match field.node {
-                    Node::Match(name, value) => Expr { node: Node::Pair(name, value), ..field },
-                    node => Expr { node, ..field },
-                });
-                Node::Record(base, fields.collect())
-            }
+            (Some(fields), _, base) => return Self::record_items(base, listed(fields), line, end),
             (None, Some(field), Some(base)) => Node::Field(base, field),
             (None, None, Some(base)) => return *base,
             _ => Node::Constant,
         };
         Expr::new(node, line, end)
+    }
+
+    pub(crate) fn record_items(
+        base: Option<Box<Expr<'a>>>,
+        mut fields: Vec<Expr<'a>>,
+        line: u32,
+        end: u32,
+    ) -> Expr<'a> {
+        for field in &mut fields {
+            if let Node::Match(_, _) = field.node {
+                let old = std::mem::replace(&mut field.node, Node::Constant);
+                if let Node::Match(name, value) = old {
+                    field.node = Node::Pair(name, value);
+                }
+            }
+        }
+        Expr::new(Node::Record(base, fields), line, end)
     }
 
     /// `?line f(x)`: a macro without arguments is part of the text it stands
@@ -238,12 +253,15 @@ impl<'a> Expr<'a> {
 
     /// `-name(a, b).`, `-name a.`: `text` is the `-` and the name.
     pub(crate) fn attribute(text: &'a [u8], pieces: Vec<Piece<'a>>, line: u32, end: u32) -> Expr<'a> {
+        Self::attribute_items(text, listed(pieces), line, end)
+    }
+
+    pub(crate) fn attribute_items(text: &'a [u8], mut items: Vec<Expr<'a>>, line: u32, end: u32) -> Expr<'a> {
         let trimmed = match text.iter().position(|&b| b != b'-' && b > b' ') {
             Some(at) => &text[at..],
             None => b"",
         };
         let name = String::from_utf8_lossy(trimmed);
-        let mut items = listed(pieces);
         if let [Expr { node: Node::Group(inner), .. }] = &mut items[..] {
             items = std::mem::take(inner);
         }
@@ -284,11 +302,20 @@ impl<'a> Expr<'a> {
         }
     }
 
-    fn sized(&self) -> &Expr<'a> {
+    pub(crate) fn sized(&self) -> &Expr<'a> {
         match &self.node {
             Node::Merge(items) => items[0].sized(),
             Node::Remote(value, _) => value,
             _ => self,
+        }
+    }
+
+    /// The size expression of a binary segment (`<<Name:Size/binary>>`).
+    pub(crate) fn size_expr(&self) -> Option<&Expr<'a>> {
+        match &self.node {
+            Node::Merge(items) => items.first().and_then(Expr::size_expr),
+            Node::Remote(_, size) => Some(size),
+            _ => None,
         }
     }
 }
@@ -301,7 +328,10 @@ impl<'a> Node<'a> {
             let parts = results.split_off(bars);
             return Node::Comprehension(listed(results), listed(parts));
         }
-        let items = listed(pieces);
+        Self::bracket_items(open, listed(pieces))
+    }
+
+    pub(crate) fn bracket_items(open: &[u8], items: Vec<Expr<'a>>) -> Node<'a> {
         match open {
             b"(" => Node::Group(items),
             b"<<" => Node::Binary(items),

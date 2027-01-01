@@ -71,7 +71,13 @@ impl Parser<'_> {
                     || (class == Class::Atom && src[start] == b'\'')
                     || (class == Class::Constant && src[start] == b'$');
                 let end_line = if may_span {
-                    line + src[start..end].iter().filter(|&&byte| byte == b'\n').count() as u32
+                    let mut nl = 0u32;
+                    for &byte in &src[start..end] {
+                        if byte == b'\n' {
+                            nl += 1;
+                        }
+                    }
+                    line + nl
                 } else {
                     line
                 };
@@ -98,18 +104,22 @@ impl Parser<'_> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     fn class(&self) -> Option<Class> {
         self.toks.get(self.at).map(|token| token.class)
     }
 
+    #[inline]
     fn text(&self) -> &'a [u8] {
         self.toks.get(self.at).map_or(b"", |token| &self.src[token.start..token.end])
     }
 
+    #[inline]
     fn here(&self) -> u32 {
         self.toks.get(self.at).map_or(self.line, |token| token.line)
     }
 
+    #[inline]
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
         if let Some(token) = self.toks.get(self.at) {
@@ -119,6 +129,7 @@ impl<'a> Reader<'a> {
         text
     }
 
+    #[inline]
     fn accept(&mut self, class: Class) -> bool {
         let found = self.class() == Some(class);
         if found {
@@ -127,6 +138,7 @@ impl<'a> Reader<'a> {
         found
     }
 
+    #[inline]
     fn accept_word(&mut self, word: &[u8]) -> bool {
         let found = self.class() == Some(Class::Keyword) && self.text() == word;
         if found {
@@ -135,11 +147,13 @@ impl<'a> Reader<'a> {
         found
     }
 
+    #[inline]
     fn expr(&self, node: Node<'a>, line: u32) -> Expr<'a> {
         Expr::new(node, line, self.line)
     }
 
     /// True when the next token starts an expression.
+    #[inline]
     fn starts(&self) -> bool {
         match self.class() {
             Some(Class::Keyword) => !matches!(self.text(), b"of" | b"when" | b"after" | b"else" | b"end"),
