@@ -29,7 +29,7 @@ const MAX_LOOKUPS: usize = 1 << 10;
 /// Searches through the imports whose end is kept.
 const MAX_SEARCHES: usize = 1 << 14;
 const CONSTRUCTORS: [&str; 7] = ["__init__", "__construct", "constructor", "initialize", "init", "new", "this"];
-const EXTENSIONS: [&str; 23] = ["", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".cr", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1", ".awk"];
+const EXTENSIONS: [&str; 25] = ["", ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".cr", ".lua", ".php", ".pm", ".go", ".rs", ".ex", ".exs", ".nim", ".erl", ".d", ".psm1", ".ps1", ".awk"];
 
 /// Hidden names of Haskell imports: line -> module -> alias -> names.
 type HiddenImports = HashMap<u32, HashMap<String, HashMap<String, HashSet<String>>>>;
@@ -1022,37 +1022,143 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         self.exact(&path, from).or(sibling).or_else(far)
     }
 
+    /// TypeScript ESM (`Node16`/`NodeNext`/`Bundler`) maps JS output
+    /// extensions in import specifiers to their corresponding TS source
+    /// extensions when no literal JS file exists at that path.
+    fn ts_source_exts(path: &str) -> Option<(&str, &'static [&'static str])> {
+        if let Some(stem) = path.strip_suffix(".js") {
+            Some((stem, &[".ts", ".tsx", ".d.ts"]))
+        } else if let Some(stem) = path.strip_suffix(".jsx") {
+            Some((stem, &[".tsx", ".ts", ".d.ts"]))
+        } else if let Some(stem) = path.strip_suffix(".mjs") {
+            Some((stem, &[".mts", ".d.mts"]))
+        } else if let Some(stem) = path.strip_suffix(".cjs") {
+            Some((stem, &[".cts", ".d.cts"]))
+        } else {
+            None
+        }
+    }
+
+    /// Exact JS/TS module lookup: prefers an exact match (preserving literal
+    /// `.js`/`.jsx`/`.mjs`/`.cjs` files), then falls back to TypeScript source
+    /// extension remapping (`.js` -> `.ts`/`.tsx`/`.d.ts`, etc.).
+    fn js_exact(&self, path: &str, from: u32) -> Option<u32> {
+        if let Some(hit) = self.exact(path, from) {
+            return Some(hit);
+        }
+        let (stem, exts) = Self::ts_source_exts(path)?;
+        let last = stem.rsplit('/').next()?;
+        let key = last.split('.').next().unwrap_or(last);
+        let family = self.index.families[from as usize];
+        let mut best: Option<(usize, u32)> = None;
+        for &candidate in self.index.candidates(key) {
+            if self.index.families[candidate as usize] != family {
+                continue;
+            }
+            let cpath = self.index.paths[candidate as usize].as_str();
+            let Some(rest) = cpath.strip_prefix(stem) else {
+                continue;
+            };
+            let Some(rank) = exts.iter().position(|&ext| rest == ext) else {
+                continue;
+            };
+            if rank == 0 {
+                return Some(candidate);
+            }
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                best = Some((rank, candidate));
+            }
+        }
+        best.map(|(_, candidate)| candidate)
+    }
+
     /// The JS/TS file that `import` or `require` names in `from`: relative
-    /// paths resolve from `from`'s directory; bare and `node:`-prefixed
-    /// specifiers check ancestor `lib/`, `src/`, and `node_modules/` roots
-    /// before falling back to sibling, root-exact, and unique suffix matches.
+    /// paths resolve from `from`'s directory (including TypeScript ESM
+    /// `.js`/`.jsx`/`.mjs`/`.cjs` -> `.ts`/`.tsx`/`.mts`/`.cts` remapping);
+    /// bare, scoped monorepo (`@scope/pkg` -> ancestor `packages/<pkg>[/src]`),
+    /// and `node:`-prefixed specifiers check ancestor `node_modules/`, `lib/`,
+    /// `src/`, and `packages/` roots before falling back to sibling,
+    /// root-exact, and unique suffix matches.
     fn js_file(&self, module: &str, from: u32) -> Option<u32> {
         let importer = self.index.paths[from as usize].as_str();
         let dir = parent(importer);
         if module.starts_with("./") || module.starts_with("../") {
-            return self.exact(&join(dir, module)?, from);
+            return self.js_exact(&join(dir, module)?, from);
         }
         let spec = module.strip_prefix("node:").unwrap_or(module);
         if spec.is_empty() || spec.starts_with('.') {
             return None;
         }
+        let scoped_pkg = spec
+            .starts_with('@')
+            .then(|| spec.split_once('/').map(|(_, rest)| rest))
+            .flatten()
+            .filter(|rest| !rest.is_empty());
+
+        let mut buf = String::with_capacity(dir.len() + spec.len() + 24);
+        let try_pkg = |buf: &mut String, base: &str, with_packages: bool, pkg_rest: &str| -> Option<u32> {
+            let push_prefix = |buf: &mut String| {
+                buf.clear();
+                if !base.is_empty() {
+                    buf.push_str(base);
+                    buf.push('/');
+                }
+                if with_packages {
+                    buf.push_str("packages/");
+                }
+            };
+            push_prefix(buf);
+            buf.push_str(pkg_rest);
+            if let Some(hit) = self.js_exact(buf, from) {
+                return Some(hit);
+            }
+            push_prefix(buf);
+            if let Some((pkg, sub)) = pkg_rest.split_once('/') {
+                buf.push_str(pkg);
+                buf.push_str("/src/");
+                buf.push_str(sub);
+            } else {
+                buf.push_str(pkg_rest);
+                buf.push_str("/src");
+            }
+            self.js_exact(buf, from)
+        };
+
         let mut cursor = dir;
         loop {
             let is_root = matches!(cursor, "lib" | "src")
                 || cursor.ends_with("/lib")
                 || cursor.ends_with("/src");
             if is_root {
-                if let Some(hit) = self.exact(&format!("{cursor}/{spec}"), from) {
+                buf.clear();
+                buf.push_str(cursor);
+                buf.push('/');
+                buf.push_str(spec);
+                if let Some(hit) = self.js_exact(&buf, from) {
+                    return Some(hit);
+                }
+            }
+            if let Some(pkg_rest) = scoped_pkg {
+                let is_packages = cursor == "packages" || cursor.ends_with("/packages");
+                if is_packages {
+                    if let Some(hit) = try_pkg(&mut buf, cursor, false, pkg_rest) {
+                        return Some(hit);
+                    }
+                }
+                if let Some(hit) = try_pkg(&mut buf, cursor, true, pkg_rest) {
                     return Some(hit);
                 }
             }
             for sub in ["node_modules", "lib", "src"] {
-                let candidate = if cursor.is_empty() {
-                    format!("{sub}/{spec}")
-                } else {
-                    format!("{cursor}/{sub}/{spec}")
-                };
-                if let Some(hit) = self.exact(&candidate, from) {
+                buf.clear();
+                if !cursor.is_empty() {
+                    buf.push_str(cursor);
+                    buf.push('/');
+                }
+                buf.push_str(sub);
+                buf.push('/');
+                buf.push_str(spec);
+                if let Some(hit) = self.js_exact(&buf, from) {
                     return Some(hit);
                 }
             }
@@ -1061,10 +1167,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
             cursor = parent(cursor);
         }
-        if let Some(hit) = join(dir, spec).and_then(|path| self.exact(&path, from)) {
+        if let Some(hit) = join(dir, spec).and_then(|path| self.js_exact(&path, from)) {
             return Some(hit);
         }
-        self.exact(spec, from).or_else(|| self.by_suffix(spec, from))
+        self.js_exact(spec, from).or_else(|| self.by_suffix(spec, from))
     }
 
     /// The Crystal file that `require` names in `from`: relative paths check
@@ -4323,6 +4429,137 @@ mod tests {
         assert_eq!(
             call(&index, &mut source, 7, "helper"),
             Some(("pkg/node_modules/tiny/index.js:helper".into(), "import"))
+        );
+    }
+
+    #[test]
+    fn ts_esm_js_extension_remapping_and_scoped_monorepo_packages_resolve() {
+        let sym = |name: &str| Symbol {
+            key: name.into(),
+            name: name.into(),
+            kind: KIND_FUNCTION,
+            visibility: VIS_PUBLIC,
+            ..Symbol::default()
+        };
+        let imp = |module: &str, name: &str| Import {
+            module: module.into(),
+            name: name.into(),
+            alias: name.into(),
+            kind: 0,
+            ..Import::default()
+        };
+
+        let mut shared_ts = Facts { tag: "TS".into(), ..Facts::default() };
+        shared_ts.symbols = vec![sym("isUndefined")];
+        let mut widget_tsx = Facts { tag: "TS".into(), ..Facts::default() };
+        widget_tsx.symbols = vec![sym("renderWidget")];
+        let mut esm_mts = Facts { tag: "TS".into(), ..Facts::default() };
+        esm_mts.symbols = vec![sym("loadConfig")];
+        let mut cjs_cts = Facts { tag: "TS".into(), ..Facts::default() };
+        cjs_cts.symbols = vec![sym("parseLegacy")];
+        let mut types_dts = Facts { tag: "TS".into(), ..Facts::default() };
+        types_dts.symbols = vec![sym("createToken")];
+        let mut literal_js = Facts { tag: "JS".into(), ..Facts::default() };
+        literal_js.symbols = vec![sym("pickMe")];
+        let mut shadowed_ts = Facts { tag: "TS".into(), ..Facts::default() };
+        shadowed_ts.symbols = vec![sym("pickMe")];
+        let mut common_idx = Facts { tag: "TS".into(), ..Facts::default() };
+        common_idx.symbols = vec![sym("Injectable")];
+        let mut common_int = Facts { tag: "TS".into(), ..Facts::default() };
+        common_int.symbols = vec![sym("internalHelper")];
+        let mut ui_src_idx = Facts { tag: "TS".into(), ..Facts::default() };
+        ui_src_idx.symbols = vec![sym("Button")];
+        let mut ui_src_sub = Facts { tag: "TS".into(), ..Facts::default() };
+        ui_src_sub.symbols = vec![sym("Badge")];
+
+        let mut consumer = Facts { tag: "TS".into(), ..Facts::default() };
+        consumer.imports = vec![
+            imp("../common/utils/shared.utils.js", "isUndefined"),
+            imp("./widget.jsx", "renderWidget"),
+            imp("./config.mjs", "loadConfig"),
+            imp("./legacy.cjs", "parseLegacy"),
+            imp("./tokens.js", "createToken"),
+            imp("./both.js", "pickMe"),
+            imp("@acme/common", "Injectable"),
+            imp("@acme/common/internal", "internalHelper"),
+            imp("@acme/common/utils/shared.utils.js", "isUndefined"),
+            imp("@acme/ui", "Button"),
+            imp("@acme/ui/badge.jsx", "Badge"),
+        ];
+
+        let tree = vec![
+            ("repo/packages/common/utils/shared.utils.ts".to_string(), shared_ts),
+            ("repo/packages/core/widget.tsx".to_string(), widget_tsx),
+            ("repo/packages/core/config.mts".to_string(), esm_mts),
+            ("repo/packages/core/legacy.cts".to_string(), cjs_cts),
+            ("repo/packages/core/tokens.d.ts".to_string(), types_dts),
+            ("repo/packages/core/both.js".to_string(), literal_js),
+            ("repo/packages/core/both.ts".to_string(), shadowed_ts),
+            ("repo/packages/common/index.ts".to_string(), common_idx),
+            ("repo/packages/common/internal.ts".to_string(), common_int),
+            ("repo/packages/ui/src/index.ts".to_string(), ui_src_idx),
+            ("repo/packages/ui/src/badge.tsx".to_string(), ui_src_sub),
+            ("repo/packages/core/app.ts".to_string(), consumer),
+        ];
+        let mut index = Index::default();
+        for (path, facts) in &tree {
+            index.add_file(path, facts);
+        }
+        index.seal();
+        let mut source = Counted {
+            tree: tree.into_iter().map(|file| file.1).collect(),
+            links: Rc::default(),
+            asked: 0,
+        };
+
+        let consumer_id = 11;
+        // Relative .js -> .ts
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "isUndefined"),
+            Some(("repo/packages/common/utils/shared.utils.ts:isUndefined".into(), "import"))
+        );
+        // Relative .jsx -> .tsx
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "renderWidget"),
+            Some(("repo/packages/core/widget.tsx:renderWidget".into(), "import"))
+        );
+        // Relative .mjs -> .mts
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "loadConfig"),
+            Some(("repo/packages/core/config.mts:loadConfig".into(), "import"))
+        );
+        // Relative .cjs -> .cts
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "parseLegacy"),
+            Some(("repo/packages/core/legacy.cts:parseLegacy".into(), "import"))
+        );
+        // Relative .js -> .d.ts fallback
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "createToken"),
+            Some(("repo/packages/core/tokens.d.ts:createToken".into(), "import"))
+        );
+        // Exact literal .js wins over .ts when both exist
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "pickMe"),
+            Some(("repo/packages/core/both.js:pickMe".into(), "import"))
+        );
+        // Scoped monorepo package root & subpath
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "Injectable"),
+            Some(("repo/packages/common/index.ts:Injectable".into(), "import"))
+        );
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "internalHelper"),
+            Some(("repo/packages/common/internal.ts:internalHelper".into(), "import"))
+        );
+        // Scoped monorepo package with `packages/<pkg>/src/` layout + `.jsx` -> `.tsx`
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "Button"),
+            Some(("repo/packages/ui/src/index.ts:Button".into(), "import"))
+        );
+        assert_eq!(
+            call(&index, &mut source, consumer_id, "Badge"),
+            Some(("repo/packages/ui/src/badge.tsx:Badge".into(), "import"))
         );
     }
 }
