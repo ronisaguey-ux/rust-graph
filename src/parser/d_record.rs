@@ -1,16 +1,37 @@
 //! What a D program records: one writer for both readers.
 
 use super::d_tree::{Expr, Node, Routine, Try, Type};
-use super::fortran::merged;
+use super::fortran::{merged, MAX_DEPTH};
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
-use std::collections::BTreeMap;
+use crate::json::push_string;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// Keeps a declared return type on a named routine in `Node::Instance` so
+/// same-file callers can infer it, without exceeding `MAX_DEPTH`.
+pub(crate) fn typed_routine(defined: Expr, returns: Option<String>) -> Expr {
+    if defined.height < MAX_DEPTH {
+        if let Some(ty) = returns {
+            let (line, end) = (defined.line, defined.end);
+            return Expr::new(Node::Instance(Box::new(defined), vec![Expr::new(Node::Name(ty), line, end)]), line, end);
+        }
+    }
+    defined
+}
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
     /// The type of each name that is declared with one: none if it is not the
     /// same in all of the file.
-    types: BTreeMap<String, Option<String>>,
+    types: HashMap<String, Option<String>>,
+    /// Unambiguous declared return type of same-file functions and methods.
+    returns: HashMap<String, Option<String>>,
+    /// Names of functions and methods declared in this file, so an uppercase
+    /// function call is not mistaken for a constructor of a non-existent type.
+    routines: HashSet<String>,
+    /// Reusable scratch buffer for formatting sink events without per-event allocation.
+    buf: String,
 }
 
 /// What a function without a name hands on, if that is all it does.
@@ -27,18 +48,96 @@ fn result(routine: &Routine) -> Option<&Expr> {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new() };
+        let mut writer = Writer {
+            sink,
+            types: HashMap::new(),
+            returns: HashMap::new(),
+            routines: HashSet::new(),
+            buf: String::with_capacity(128),
+        };
+        writer.collect_returns(program);
         writer.statement(program);
-        let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
+        let mut known: Vec<(String, String)> =
+            writer.types.into_iter().filter_map(|(name, class)| Some((name, class?))).collect();
+        known.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         writer.sink.facts().vars.extend(known);
+    }
+
+    fn collect_returns(&mut self, expr: &Expr) {
+        match &expr.node {
+            Node::Body(items) | Node::Merge(items) => items.iter().for_each(|item| self.collect_returns(item)),
+            Node::Type(of) => of.body.iter().for_each(|item| self.collect_returns(item)),
+            Node::Branch(arms) => arms.iter().for_each(|(_, arm)| self.collect_returns(arm)),
+            Node::While(_, body) => self.collect_returns(body),
+            Node::Try(parts) => {
+                self.collect_returns(&parts.body);
+                for (_, handler) in &parts.handlers {
+                    self.collect_returns(handler);
+                }
+                if let Some(last) = &parts.last {
+                    self.collect_returns(last);
+                }
+            }
+            Node::Routine(routine) => {
+                if let Some(name) = &routine.name {
+                    self.routines.insert(name.clone());
+                }
+                routine.body.iter().for_each(|item| self.collect_returns(item));
+            }
+            Node::Instance(inner, ret) => {
+                if let Node::Routine(routine) = &inner.node {
+                    if let Some(name) = &routine.name {
+                        self.routines.insert(name.clone());
+                        if let Some(ty) = ret.first().and_then(Expr::path) {
+                            let leaf = ty.rsplit('.').next().unwrap_or_default();
+                            if !leaf.is_empty() {
+                                let slot = self.returns.entry(name.clone()).or_insert_with(|| Some(leaf.to_string()));
+                                if slot.as_deref() != Some(leaf) {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+                    routine.body.iter().for_each(|item| self.collect_returns(item));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The class an expression produces, from a same-file declared return type
+    /// or a constructor call (`new A(b)`, `A(b)`).
+    fn expr_type(&self, value: &Expr) -> Option<String> {
+        match &value.node {
+            Node::Call(callee, _) => {
+                if let Some(path) = callee.path() {
+                    let leaf = path.rsplit('.').next().unwrap_or_default();
+                    if let Some(ret) = self.returns.get(leaf) {
+                        return ret.clone();
+                    }
+                    if !self.routines.contains(leaf) && leaf.starts_with(char::is_uppercase) {
+                        return Some(leaf.to_string());
+                    }
+                } else if let Node::Member(_, name, _) = &callee.node {
+                    if let Some(ret) = self.returns.get(name.as_str()) {
+                        return ret.clone();
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     fn typed(&mut self, name: &str, class: Option<String>) {
         let Some(class) = class else { return };
         let class = class.rsplit('.').next().unwrap_or_default();
-        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.to_string()));
-        if known.as_deref() != Some(class) {
-            *known = None;
+        if let Some(known) = self.types.get_mut(name) {
+            if known.as_deref() != Some(class) {
+                *known = None;
+            }
+        } else {
+            self.types.insert(name.to_string(), Some(class.to_string()));
         }
     }
 
@@ -56,10 +155,17 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             Node::Return(value) => {
                 let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
-                self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{},{value}]", expr.line);
+                self.sink.event(&self.buf);
             }
             Node::Assign(target, value, reads) => self.assign(expr.line, target, value, *reads),
             Node::Routine(routine) if routine.name.is_some() => self.define(routine, expr),
+            Node::Instance(inner, _) if matches!(&inner.node, Node::Routine(r) if r.name.is_some()) => {
+                if let Node::Routine(routine) = &inner.node {
+                    self.define(routine, inner);
+                }
+            }
             Node::Type(of) => self.contain(of, expr),
             Node::Import(modules) => {
                 for module in modules {
@@ -94,7 +200,9 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(&self.buf);
         }
     }
 
@@ -102,8 +210,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
+        for (idx, name) in names.iter().enumerate() {
+            if idx > 0 {
+                self.buf.push(',');
+            }
+            push_string(&mut self.buf, name);
+        }
+        let _ = write!(self.buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&self.buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -123,6 +239,11 @@ impl<'s, S: Sink> Writer<'s, S> {
                 atoms.push(atom(name));
             }
             Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
+            Node::Instance(inner, _) if matches!(&inner.node, Node::Routine(r) if r.name.is_some()) => {
+                if let Node::Routine(routine) = &inner.node {
+                    self.define(routine, inner);
+                }
+            }
             Node::Instance(..) if expr.applies() => self.called(expr, &[], atoms),
             Node::Member(base, ..) | Node::Instance(base, _) => match expr.path() {
                 Some(path) => {
@@ -293,7 +414,13 @@ impl<'s, S: Sink> Writer<'s, S> {
             // `this(a)` in a constructor calls another one.
             (Node::Name(name), _) if name == "self" => ("this".to_string(), "0".to_string(), named.line),
             (Node::Name(name), _) => (name.clone(), "0".to_string(), named.line),
-            (Node::Member(base, name, line), path) => (path.unwrap_or_else(|| format!(".{name}")), self.receiver(base), *line),
+            (Node::Member(base, name, line), path) => {
+                let path = path.unwrap_or_else(|| match self.expr_type(base) {
+                    Some(ty) => format!("{ty}.{name}"),
+                    None => format!(".{name}"),
+                });
+                (path, self.receiver(base), *line)
+            }
             // `f(x)(y)`: what is called has no name to follow.
             _ => {
                 self.value(callee, atoms);
@@ -302,8 +429,17 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
         };
         let index = self.sink.call(path, line);
-        let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+        let mut out = String::with_capacity(24 + receiver.len() + args.len() * 12);
+        let _ = write!(out, "[\"c\",{index},{receiver},[");
+        for (idx, arg) in args.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let val = self.argument(arg);
+            out.push_str(&val);
+        }
+        out.push_str("]]");
+        atoms.push(out);
     }
 
     /// What stands before the dot. The calls in the arguments of its templates
@@ -327,13 +463,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn assign(&mut self, line: u32, target: &Expr, value: &Expr, reads: bool) {
-        // `a = new A(b)`, `a = A(b)`: only a type has a capital letter.
-        let made = match &value.node {
-            Node::Call(callee, _) => callee.path().filter(|path| {
-                path.rsplit('.').next().is_some_and(|last| last.starts_with(char::is_uppercase))
-            }),
-            _ => None,
-        };
+        let made = self.expr_type(value);
         let value = self.merge(value);
         let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
         self.targets(target, &mut names, &mut calls, &mut weak);

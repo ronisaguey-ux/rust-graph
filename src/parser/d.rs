@@ -5,7 +5,7 @@
 //! looks ahead. What the tree means is in `d_record.rs`; `src/deep_facts/d.rs`
 //! builds the same tree off the CST.
 
-use super::d_record::Writer;
+use super::d_record::{typed_routine, Writer};
 use super::d_tree::{imported, name, routine_name, values, Expr, Node, Routine, Try, Type};
 use super::fortran::MAX_DEPTH;
 use super::Parser;
@@ -52,11 +52,12 @@ impl Parser<'_> {
         let mut toks = Vec::with_capacity(raw.len());
         let (mut line, mut pos) = (1u32, 0usize);
         for token in raw {
-            line += self.src[pos..token.start].iter().filter(|byte| **byte == b'\n').count() as u32;
+            let (ts, te) = (token.start as usize, token.end as usize);
+            line += self.src[pos..ts].iter().filter(|byte| **byte == b'\n').count() as u32;
             let start_line = line;
-            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            line += self.src[ts..te].iter().filter(|byte| **byte == b'\n').count() as u32;
             toks.push((token, start_line, line));
-            pos = token.end;
+            pos = te;
         }
         line += self.src[pos..].iter().filter(|byte| **byte == b'\n').count() as u32;
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
@@ -77,7 +78,7 @@ impl<'a> Reader<'a> {
     }
 
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |(token, _, _)| &self.src[token.start..token.end])
+        self.toks.get(self.at).map_or(b"", |(token, _, _)| &self.src[token.start as usize..token.end as usize])
     }
 
     fn here(&self) -> u32 {
@@ -88,7 +89,7 @@ impl<'a> Reader<'a> {
         let Some((token, _, end_line)) = self.toks.get(self.at) else {
             return b"";
         };
-        let text = &self.src[token.start..token.end];
+        let text = &self.src[token.start as usize..token.end as usize];
         self.line = *end_line;
         self.at += 1;
         text
@@ -454,9 +455,10 @@ impl<'a> Reader<'a> {
                     Expr::typed(left, self.bump(), at)
                 }
                 Class::TypedRoutine => {
+                    let returns = left.path();
                     let name = routine_name(self.bump());
                     let routine = Routine { name: Some(name), ..self.routine() };
-                    self.expr(Node::Routine(Box::new(routine)), line)
+                    typed_routine(self.expr(Node::Routine(Box::new(routine)), line), returns)
                 }
                 Class::Dot => {
                     self.bump();
