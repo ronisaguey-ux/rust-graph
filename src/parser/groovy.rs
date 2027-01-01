@@ -5,10 +5,12 @@
 //! here looks ahead. What the tree means is in `groovy_record.rs`;
 //! `src/deep_facts/groovy.rs` builds the same tree off the CST.
 
-use super::d_tree::{name, Expr, Node, Routine, Try, Type};
+use super::d_tree::{name, Expr, Node, Try, Type};
 use super::fortran::MAX_DEPTH;
 use super::groovy_record::Writer;
-use super::groovy_tree::{annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, marked, reference, text_of, trailed};
+use super::groovy_tree::{
+    annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, marked, method, reference, text_of, trailed,
+};
 use super::Parser;
 use crate::lexer::groovy_scan::Level;
 use crate::lexer::groovy_tokens::{cut, Bracket, Class, Token};
@@ -39,22 +41,37 @@ fn power(level: Level) -> u8 {
 
 struct Reader<'a> {
     src: &'a [u8],
-    toks: Vec<(Token, u32)>,
+    /// `(token, start_line, end_line)` precomputed once to avoid rescanning
+    /// token bytes for newlines on every `bump()`.
+    toks: Vec<(Token, u32, u32)>,
     at: usize,
     depth: u32,
     /// The last line read.
     line: u32,
 }
 
+#[inline]
+fn count_newlines(bytes: &[u8]) -> u32 {
+    let mut n = 0u32;
+    for &b in bytes {
+        if b == b'\n' {
+            n += 1;
+        }
+    }
+    n
+}
+
 impl Parser<'_> {
     pub(super) fn run_groovy(&mut self) {
         let raw = cut(self.src);
-        let (mut toks, mut line) = (Vec::with_capacity(raw.len() / 2 + 1), 1);
+        let (mut toks, mut line) = (Vec::with_capacity(raw.len() / 2 + 1), 1u32);
         for token in raw {
+            let nl = count_newlines(&self.src[token.start..token.end]);
+            let end_line = line + nl;
             if !matches!(token.class, Class::Blank | Class::Comment) {
-                toks.push((token, line));
+                toks.push((token, line, end_line));
             }
-            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            line = end_line;
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
@@ -69,25 +86,30 @@ impl Parser<'_> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     fn class(&self) -> Option<Class> {
-        self.toks.get(self.at).map(|(token, _)| token.class)
+        self.toks.get(self.at).map(|(token, _, _)| token.class)
     }
 
+    #[inline]
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |(token, _)| &self.src[token.start..token.end])
+        self.toks.get(self.at).map_or(b"", |(token, _, _)| &self.src[token.start..token.end])
     }
 
+    #[inline]
     fn here(&self) -> u32 {
-        self.toks.get(self.at).map_or(self.line, |(_, line)| *line)
+        self.toks.get(self.at).map_or(self.line, |(_, line, _)| *line)
     }
 
+    #[inline]
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some(&(token, _, end_line)) = self.toks.get(self.at) {
+            self.line = end_line;
             self.at += 1;
+            &self.src[token.start..token.end]
+        } else {
+            b""
         }
-        text
     }
 
     fn accept(&mut self, class: Class) -> bool {
@@ -337,7 +359,7 @@ impl<'a> Reader<'a> {
     /// True for `for (a in b)` and not for `for (a; b; c)`.
     fn walks(&self) -> bool {
         let (mut at, mut open) = (self.at + 1, 0);
-        while let Some((token, _)) = self.toks.get(at) {
+        while let Some((token, _, _)) = self.toks.get(at) {
             match token.class {
                 Class::Open(_) => open += 1,
                 Class::Close(_) if open == 0 => return false,
@@ -380,13 +402,13 @@ impl<'a> Reader<'a> {
     }
 
     /// The name of a method and what follows it. `of` is what it results in.
-    fn routine(&mut self, of: &[u8]) -> Node {
+    fn routine(&mut self, of: &[u8], line: u32) -> Expr {
         let name = Some(text_of(self.bump()));
         let params = self.items(Bracket::Params);
         while self.accept(Class::Modifier) {}
-        let line = self.here();
-        let body = self.block(Bracket::Block).map(|items| Expr::body(items, line, self.line));
-        Node::Routine(Box::new(Routine { name, params, body: body.into_iter().collect(), silent: of == b"void" }))
+        let body_line = self.here();
+        let body = self.block(Bracket::Block).map(|items| Expr::body(items, body_line, self.line));
+        method(name, of, params, body, line, self.line)
     }
 
     fn expression(&mut self, least: u8) -> Expr {
@@ -559,11 +581,11 @@ impl<'a> Reader<'a> {
                         let at = self.here();
                         return Expr::typed(kind(of, line), self.bump(), at);
                     }
-                    Some(Class::Routine) => self.routine(of),
+                    Some(Class::Routine) => return self.routine(of, line),
                     _ => Node::Constant,
                 }
             }
-            Some(Class::Routine) => self.routine(b""),
+            Some(Class::Routine) => return self.routine(b"", line),
             Some(Class::Item) => {
                 self.bump();
                 let args = self.items(Bracket::Call);

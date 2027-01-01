@@ -9,14 +9,60 @@ use super::d_tree::{name, Expr, Module, Node, Routine, Type};
 /// The path of a type: `a.B` for `a.B<C>[]`. A basic type has none, nor has
 /// `A | B`.
 fn class(text: &[u8]) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    if text.is_ascii() {
+        // Fast path: skip primitives / lowercase keywords (`void`, `def`, `int`, etc.)
+        // without allocating when there is no dot in the type text.
+        let mut first_non_ws = None;
+        let mut has_dot = false;
+        let mut simple = true;
+        for &b in text {
+            if b == b'|' {
+                return None;
+            }
+            if b == b'.' {
+                has_dot = true;
+            } else if b == b'<' || b == b'>' || b == b'[' || b == b']' || b.is_ascii_whitespace() {
+                simple = false;
+            }
+            if first_non_ws.is_none() && !b.is_ascii_whitespace() {
+                first_non_ws = Some(b);
+            }
+        }
+        let first = first_non_ws?;
+        if !has_dot && first.is_ascii_lowercase() {
+            return None;
+        }
+        if simple {
+            let s = std::str::from_utf8(text).ok()?;
+            let trimmed = s.trim_end_matches('.');
+            let named = trimmed.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
+            return (named || trimmed.contains('.')).then(|| trimmed.to_string());
+        }
+        let mut path = String::with_capacity(text.len());
+        let mut depth = 0i32;
+        for &b in text {
+            match b {
+                b'<' => depth += 1,
+                b'>' => depth -= 1,
+                _ if depth > 0 || b.is_ascii_whitespace() => {}
+                _ => path.push(b as char),
+            }
+        }
+        let trimmed = path.trim_end_matches(['[', ']', '.']);
+        let named = trimmed.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
+        return (named || trimmed.contains('.')).then(|| trimmed.to_string());
+    }
     let (mut path, mut depth) = (String::new(), 0);
-    for byte in String::from_utf8_lossy(text).chars() {
-        match byte {
+    for ch in String::from_utf8_lossy(text).chars() {
+        match ch {
             '<' => depth += 1,
             '>' => depth -= 1,
             '|' => return None,
-            _ if depth > 0 || byte.is_whitespace() => {}
-            _ => path.push(byte),
+            _ if depth > 0 || ch.is_whitespace() => {}
+            _ => path.push(ch),
         }
     }
     let path = path.trim_end_matches(['[', ']', '.']);
@@ -37,6 +83,25 @@ pub(crate) fn kind(text: &[u8], line: u32) -> Expr {
     class(text).map_or_else(|| Expr::nothing(line, line), |path| Expr::new(Node::Name(path), line, line))
 }
 
+/// `Type name(params) { ... }`: keeps a declared class return type in
+/// `Node::Instance` so callers in the same file can infer it.
+pub(crate) fn method(name: Option<String>, of: &[u8], params: Vec<Expr>, body: Option<Expr>, line: u32, end: u32) -> Expr {
+    let routine = Node::Routine(Box::new(Routine {
+        name,
+        params,
+        body: body.into_iter().collect(),
+        silent: of == b"void",
+    }));
+    match class(of) {
+        Some(ty) => Expr::new(
+            Node::Instance(Box::new(Expr::new(routine, line, end)), vec![Expr::new(Node::Name(ty), line, end)]),
+            line,
+            end,
+        ),
+        None => Expr::new(routine, line, end),
+    }
+}
+
 /// `$a.b`, `@a.b`: the words after the first byte.
 pub(crate) fn reference(text: &[u8], line: u32) -> Expr {
     let mut parts = text[1..].split(|byte| *byte == b'.');
@@ -46,8 +111,12 @@ pub(crate) fn reference(text: &[u8], line: u32) -> Expr {
 
 /// `@a.B`, and `@a.B(c, d = e)`, which makes one.
 pub(crate) fn annotation(text: &[u8], args: Option<Vec<Expr>>, line: u32, end: u32) -> Expr {
-    let text: Vec<u8> = text.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect();
-    let of = reference(&text, line);
+    let of = if text.iter().any(u8::is_ascii_whitespace) {
+        let compact: Vec<u8> = text.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect();
+        reference(&compact, line)
+    } else {
+        reference(text, line)
+    };
     match args {
         Some(args) => Expr::call(of, args, end),
         None => of,
