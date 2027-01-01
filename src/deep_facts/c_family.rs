@@ -1707,13 +1707,18 @@ impl<'a> Walker<'a> {
     /// conditional blocks from costing a statement — so the module is read off
     /// the source, on the line it sits on, exactly as the lexer reads it.
     pub(crate) fn c_includes(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
-        for (index, line) in text.lines().enumerate() {
+        let is_cpp = self.language.name == "cpp";
+        for (index, raw_line) in self.src.split(|&b| b == b'\n').enumerate() {
+            if !raw_line.contains(&b'#') {
+                continue;
+            }
+            let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let line = String::from_utf8_lossy(raw_line);
             // Objective-C imports with `#import`, which is the same directive
             // to the lexer under another word: nothing read it, so every
             // `#import "Local.h"` in the corpus lost its import (464 rows on
             // the Objective-C corpus alone).
-            let trimmed = behind_comments(line);
+            let trimmed = behind_comments(&line);
             let Some(after_hash) = trimmed.strip_prefix('#').map(str::trim_start) else {
                 continue;
             };
@@ -1725,10 +1730,21 @@ impl<'a> Walker<'a> {
                 continue;
             };
             let rest = rest.trim_start();
-            // A quoted include names a file of this project and is the import
-            // the lexer files (a star import: `<stdio.h>` is the system's).
-            let Some(inner) = rest.strip_prefix('"') else { continue };
-            let Some(module) = inner.split('"').next().filter(|module| !module.is_empty()) else { continue };
+            // A quoted include names a file of this project (a star import).
+            // In C++, project-internal headers are also widely included via
+            // angle-bracket paths (`#include <nlohmann/detail/foo.hpp>`),
+            // whereas C++ standard library headers are extensionless bare names
+            // (`<vector>`, `<cstdint>`).
+            let module = if let Some(inner) = rest.strip_prefix('"') {
+                inner.split('"').next().filter(|m| !m.is_empty())
+            } else if is_cpp {
+                rest.strip_prefix('<')
+                    .and_then(|inner| inner.split_once('>').map(|(m, _)| m))
+                    .filter(|m| !m.is_empty() && m.contains('/') && !m.bytes().any(|b| b.is_ascii_whitespace()))
+            } else {
+                None
+            };
+            let Some(module) = module else { continue };
             self.facts.imports.push(Import { line: index as u32 + 1, module: module.to_string(), kind: IMPORT_STAR, ..Import::default() });
         }
     }

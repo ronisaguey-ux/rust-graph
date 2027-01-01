@@ -6495,8 +6495,17 @@ impl<'a> Parser<'a> {
         let Some(operand) = rest.strip_prefix("include").or_else(|| rest.strip_prefix("import")) else { return };
         let operand = operand.strip_prefix("_next").unwrap_or(operand).trim_start();
         // `#include <a.h> /* for "struct a" */` has a string in its comment.
-        let Some((module, _)) = operand.strip_prefix('"').and_then(|path| path.split_once('"')) else { return };
-        if !module.is_empty() {
+        let module = if let Some((path, _)) = operand.strip_prefix('"').and_then(|path| path.split_once('"')) {
+            Some(path)
+        } else if self.lang.tag == "CPP" {
+            operand
+                .strip_prefix('<')
+                .and_then(|path| path.split_once('>').map(|(m, _)| m))
+                .filter(|m| m.contains('/') && !m.bytes().any(|b| b.is_ascii_whitespace()))
+        } else {
+            None
+        };
+        if let Some(module) = module.filter(|m| !m.is_empty()) {
             self.facts.imports.push(Import { line: token.line, module: module.to_string(), kind: IMPORT_STAR, ..Import::default() });
         }
     }
