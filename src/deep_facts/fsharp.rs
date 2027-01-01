@@ -1,5 +1,6 @@
 //! F#-specific CST walk and augmentation extensions, split out of mod.rs.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::*;
@@ -23,42 +24,76 @@ impl<'a> Walker<'a> {
     }
 
     fn fsharp_let_assignment(&mut self, id: u32) {
-        let children = self.children(id);
-        let Some(&pat) = children.iter().find(|&&c| self.kind(c) == "binding_pattern") else {
+        let mut pat = NONE;
+        let mut body = NONE;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            match self.kind(child) {
+                "binding_pattern" if pat == NONE => pat = child,
+                "let_body" if body == NONE => body = child,
+                _ => {}
+            }
+            if pat != NONE && body != NONE {
+                break;
+            }
+            child = self.node(child).next_sibling;
+        }
+        if pat == NONE || body == NONE {
             return;
-        };
-        let Some(&body) = children.iter().find(|&&c| self.kind(c) == "let_body") else {
-            return;
-        };
+        }
         let targets = self.fsharp_binding_targets(pat);
         if targets.is_empty() {
             return;
         }
         // Emit an assignment when `let_body` directly holds an expression, or
         // a single-expression indented `block` (`let x =\n    expr`).
-        let direct = self.children(body).into_iter().find(|&c| {
-            !self.is_layout(c) && !matches!(self.kind(c), "in" | "newline" | "let_binding")
-        });
-        let rhs = match direct {
-            Some(c) if self.kind(c) == "block" => {
-                let stmts: Vec<u32> = self
-                    .children(c)
-                    .into_iter()
-                    .filter(|&s| !self.is_layout(s) && !matches!(self.kind(s), "indent" | "dedent" | "newline"))
-                    .collect();
-                if stmts.len() == 1 && self.kind(stmts[0]) == "expression_statement" {
-                    self.children(stmts[0])
-                        .into_iter()
-                        .find(|&e| !self.is_layout(e) && self.kind(e) != "newline")
-                } else {
-                    None
-                }
+        let mut direct = NONE;
+        let mut c = self.node(body).first_child;
+        while c != NONE {
+            if !self.is_layout(c) && !matches!(self.kind(c), "in" | "newline" | "let_binding") {
+                direct = c;
+                break;
             }
-            other => other,
-        };
-        let Some(rhs) = rhs else {
+            c = self.node(c).next_sibling;
+        }
+        if direct == NONE {
             return;
+        }
+        let rhs = if self.kind(direct) == "block" {
+            let mut single_stmt = NONE;
+            let mut count = 0u32;
+            let mut s = self.node(direct).first_child;
+            while s != NONE {
+                if !self.is_layout(s) && !matches!(self.kind(s), "indent" | "dedent" | "newline") {
+                    count += 1;
+                    if count == 1 {
+                        single_stmt = s;
+                    } else {
+                        break;
+                    }
+                }
+                s = self.node(s).next_sibling;
+            }
+            if count == 1 && self.kind(single_stmt) == "expression_statement" {
+                let mut expr = NONE;
+                let mut e = self.node(single_stmt).first_child;
+                while e != NONE {
+                    if !self.is_layout(e) && self.kind(e) != "newline" {
+                        expr = e;
+                        break;
+                    }
+                    e = self.node(e).next_sibling;
+                }
+                expr
+            } else {
+                NONE
+            }
+        } else {
+            direct
         };
+        if rhs == NONE {
+            return;
+        }
         let value = self.form(rhs);
         let line = self.line(id);
         let mut ev = String::with_capacity(32 + value.len());
@@ -76,19 +111,24 @@ impl<'a> Walker<'a> {
     }
 
     fn fsharp_binding_targets(&self, pat: u32) -> Vec<String> {
-        let mut items: Vec<u32> = Vec::new();
-        for c in self.children(pat) {
-            if self.is_layout(c) || matches!(self.kind(c), "struct" | "as" | "type_parameters" | ",") {
-                continue;
+        let mut head = NONE;
+        let mut c = self.node(pat).first_child;
+        while c != NONE {
+            if !self.is_layout(c)
+                && !matches!(self.kind(c), "struct" | "as" | "type_parameters" | ",")
+            {
+                if head != NONE {
+                    // `let f a b = ...` has a head identifier followed by parameter patterns;
+                    // that is a function definition, not a value assignment.
+                    return Vec::new();
+                }
+                head = c;
             }
-            items.push(c);
+            c = self.node(c).next_sibling;
         }
-        // `let f a b = ...` has a head identifier followed by parameter patterns;
-        // that is a function definition, not a value assignment.
-        if items.len() != 1 {
+        if head == NONE {
             return Vec::new();
         }
-        let head = items[0];
         let mut out = Vec::new();
         self.fsharp_collect_pattern_names(head, &mut out);
         out
@@ -104,24 +144,41 @@ impl<'a> Walker<'a> {
                 }
             }
             "parenthesized_pattern" | "parenthesized_expression" => {
-                for c in self.children(id) {
+                let mut c = self.node(id).first_child;
+                while c != NONE {
                     if !self.is_layout(c) && !matches!(self.kind(c), "(" | ")" | "struct") {
                         self.fsharp_collect_pattern_names(c, out);
                     }
+                    c = self.node(c).next_sibling;
                 }
             }
             "binary" => {
-                let ch = self.children(id);
-                if ch.iter().any(|&c| self.kind(c) == ",") {
-                    for c in ch {
+                let mut has_comma = false;
+                let mut has_colon = false;
+                let mut first_non_layout = NONE;
+                let mut c = self.node(id).first_child;
+                while c != NONE {
+                    let k = self.kind(c);
+                    if k == "," {
+                        has_comma = true;
+                    } else if k == ":" {
+                        has_colon = true;
+                    }
+                    if first_non_layout == NONE && !self.is_layout(c) {
+                        first_non_layout = c;
+                    }
+                    c = self.node(c).next_sibling;
+                }
+                if has_comma {
+                    let mut c = self.node(id).first_child;
+                    while c != NONE {
                         if !self.is_layout(c) && self.kind(c) != "," {
                             self.fsharp_collect_pattern_names(c, out);
                         }
+                        c = self.node(c).next_sibling;
                     }
-                } else if ch.iter().any(|&c| self.kind(c) == ":") {
-                    if let Some(&first) = ch.iter().find(|&&c| !self.is_layout(c)) {
-                        self.fsharp_collect_pattern_names(first, out);
-                    }
+                } else if has_colon && first_non_layout != NONE {
+                    self.fsharp_collect_pattern_names(first_non_layout, out);
                 }
             }
             _ => {}
@@ -129,10 +186,16 @@ impl<'a> Walker<'a> {
     }
 
     fn fsharp_assign_statement(&mut self, id: u32) -> bool {
-        let Some(expr) = self.children(id).into_iter().find(|&c| !self.is_layout(c) && self.kind(c) != "newline") else {
-            return false;
-        };
-        if self.kind(expr) != "binary" {
+        let mut expr = NONE;
+        let mut c = self.node(id).first_child;
+        while c != NONE {
+            if !self.is_layout(c) && self.kind(c) != "newline" {
+                expr = c;
+                break;
+            }
+            c = self.node(c).next_sibling;
+        }
+        if expr == NONE || self.kind(expr) != "binary" {
             return false;
         }
         // F#'s grammar puts all infix operators at one left-associative level,
@@ -141,39 +204,58 @@ impl<'a> Walker<'a> {
         // operands along the way.
         let mut rhs_nodes: Vec<u32> = Vec::new();
         let mut cur = expr;
-        let mut found_lhs: Option<u32> = None;
+        let mut found_lhs = NONE;
         while self.kind(cur) == "binary" {
-            let ch = self.children(cur);
-            if let Some(op_idx) = ch.iter().position(|&c| {
+            let mut prev_non_layout = NONE;
+            let mut first_non_layout = NONE;
+            let mut last_non_layout = NONE;
+            let mut non_layout_count = 0u32;
+            let mut op_found = false;
+            let mut c = self.node(cur).first_child;
+            while c != NONE {
                 let t = self.text(c);
-                t == b"<-" || t == b":="
-            }) {
-                found_lhs = ch[..op_idx].iter().rev().copied().find(|&c| !self.is_layout(c));
-                if let Some(&r) = ch[op_idx + 1..].iter().find(|&&c| !self.is_layout(c)) {
-                    rhs_nodes.push(r);
+                if t == b"<-" || t == b":=" {
+                    found_lhs = prev_non_layout;
+                    let mut r = self.node(c).next_sibling;
+                    while r != NONE {
+                        if !self.is_layout(r) {
+                            rhs_nodes.push(r);
+                            break;
+                        }
+                        r = self.node(r).next_sibling;
+                    }
+                    op_found = true;
+                    break;
                 }
+                if !self.is_layout(c) {
+                    if first_non_layout == NONE {
+                        first_non_layout = c;
+                    }
+                    prev_non_layout = c;
+                    last_non_layout = c;
+                    non_layout_count += 1;
+                }
+                c = self.node(c).next_sibling;
+            }
+            if op_found {
                 break;
             }
-            let non_layout: Vec<u32> = ch.into_iter().filter(|&c| !self.is_layout(c)).collect();
-            if non_layout.len() >= 2 && self.kind(non_layout[0]) == "binary" {
-                rhs_nodes.push(*non_layout.last().unwrap());
-                cur = non_layout[0];
+            if non_layout_count >= 2 && self.kind(first_non_layout) == "binary" {
+                rhs_nodes.push(last_non_layout);
+                cur = first_non_layout;
             } else {
                 break;
             }
         }
-        let Some(lhs) = found_lhs else {
-            return false;
-        };
-        if rhs_nodes.is_empty() {
+        if found_lhs == NONE || rhs_nodes.is_empty() {
             return false;
         }
         rhs_nodes.reverse();
-        let lhs_path = self.path_of(lhs);
+        let lhs_path = self.path_of(found_lhs);
         let target = if !lhs_path.is_empty() && !lhs_path.starts_with('.') {
             lhs_path
         } else {
-            let raw = self.text_string(lhs);
+            let raw = self.text_string(found_lhs);
             let t = raw.trim();
             if t.is_empty() {
                 return false;
@@ -196,10 +278,41 @@ impl<'a> Walker<'a> {
         true
     }
 
+    /// Collects non-layout children of `id` not matching `skip`, avoiding any
+    /// heap allocation when 0 or 1 children match.
+    fn fsharp_form_children<F>(&mut self, id: u32, mut skip: F) -> String
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut first = NONE;
+        let mut items: Vec<u32> = Vec::new();
+        let mut c = self.node(id).first_child;
+        while c != NONE {
+            if !self.is_layout(c) && !skip(self.kind(c)) {
+                if first == NONE {
+                    first = c;
+                } else {
+                    if items.is_empty() {
+                        items.push(first);
+                    }
+                    items.push(c);
+                }
+            }
+            c = self.node(c).next_sibling;
+        }
+        if first == NONE {
+            "0".to_string()
+        } else if items.is_empty() {
+            self.form(first)
+        } else {
+            self.merge_form(&items)
+        }
+    }
+
     /// F#-specific expression form reader.
     ///
     /// Models F#'s `application` (both parenthesized `f(a, b)` / `obj.M(a, b)`
-    /// and curried `f a b`), `unary` (`new T(...)`, `not x`, `-x`), and
+    /// and curried `f a b`), `unary` (`new T(...)`, `not x`, `-x`, `&x`), and
     /// expression-valued control/collection forms (`if_expression`,
     /// `match_expression`, `try_expression`, `function_expression`,
     /// `lazy_expression`, `begin_expression`, `list_literal`, `array_literal`,
@@ -208,117 +321,92 @@ impl<'a> Walker<'a> {
         match self.kind(id) {
             "application" => Some(self.fsharp_application_form(id)),
             "unary" => {
-                let ch = self.children(id);
-                let operand = ch.iter().rev().copied().find(|&c| {
-                    !self.is_layout(c)
-                        && !matches!(self.kind(c), "-" | "+" | "prefix_operator" | "new" | "struct")
-                });
-                Some(operand.map_or_else(|| "0".to_string(), |op| self.form(op)))
-            }
-            "if_expression" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&c| {
-                        !self.is_layout(c)
-                            && !matches!(self.kind(c), "if" | "then" | "elif" | "else" | "newline")
-                    })
-                    .collect();
-                Some(if items.is_empty() {
+                let mut operand = NONE;
+                let mut c = self.node(id).first_child;
+                while c != NONE {
+                    if !self.is_layout(c)
+                        && !matches!(
+                            self.kind(c),
+                            "-" | "+" | "amp" | "prefix_operator" | "new" | "struct"
+                        )
+                    {
+                        operand = c;
+                    }
+                    c = self.node(c).next_sibling;
+                }
+                Some(if operand == NONE {
                     "0".to_string()
-                } else if items.len() == 1 {
-                    self.form(items[0])
                 } else {
-                    self.merge_form(&items)
+                    self.form(operand)
                 })
             }
+            "if_expression" => Some(self.fsharp_form_children(id, |k| {
+                matches!(k, "if" | "then" | "elif" | "else" | "newline")
+            })),
             "lambda" => {
-                let ch = self.children(id);
-                let body = ch
-                    .iter()
-                    .position(|&c| self.kind(c) == "->")
-                    .and_then(|arrow| ch[arrow + 1..].iter().copied().find(|&c| !self.is_layout(c) && self.kind(c) != "newline"));
-                Some(body.map_or_else(|| "0".to_string(), |b| self.form(b)))
-            }
-            "for_expression" | "while_expression" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&c| {
-                        !self.is_layout(c)
-                            && !matches!(self.kind(c), "for" | "while" | "in" | "to" | "downto" | "do" | "done" | "newline")
-                    })
-                    .collect();
-                Some(if items.is_empty() {
+                let mut after_arrow = false;
+                let mut body = NONE;
+                let mut c = self.node(id).first_child;
+                while c != NONE {
+                    if after_arrow {
+                        if !self.is_layout(c) && self.kind(c) != "newline" {
+                            body = c;
+                            break;
+                        }
+                    } else if self.kind(c) == "->" {
+                        after_arrow = true;
+                    }
+                    c = self.node(c).next_sibling;
+                }
+                Some(if body == NONE {
                     "0".to_string()
-                } else if items.len() == 1 {
-                    self.form(items[0])
                 } else {
-                    self.merge_form(&items)
+                    self.form(body)
                 })
             }
+            "for_expression" | "while_expression" => Some(self.fsharp_form_children(id, |k| {
+                matches!(
+                    k,
+                    "for" | "while" | "in" | "to" | "downto" | "do" | "done" | "->" | "newline"
+                )
+            })),
             "lazy_expression" | "begin_expression" => {
-                let inner = self.children(id).into_iter().find(|&c| {
-                    !self.is_layout(c) && !matches!(self.kind(c), "lazy" | "begin" | "end" | "newline")
-                });
-                Some(inner.map_or_else(|| "0".to_string(), |n| self.form(n)))
+                let mut inner = NONE;
+                let mut c = self.node(id).first_child;
+                while c != NONE {
+                    if !self.is_layout(c)
+                        && !matches!(self.kind(c), "lazy" | "begin" | "end" | "newline")
+                    {
+                        inner = c;
+                        break;
+                    }
+                    c = self.node(c).next_sibling;
+                }
+                Some(if inner == NONE {
+                    "0".to_string()
+                } else {
+                    self.form(inner)
+                })
             }
             "match_expression" | "try_expression" | "function_expression" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&c| {
-                        !self.is_layout(c)
-                            && !matches!(
-                                self.kind(c),
-                                "match" | "try" | "with" | "finally" | "function" | "newline"
-                            )
-                    })
-                    .collect();
-                Some(if items.is_empty() {
-                    "0".to_string()
-                } else if items.len() == 1 {
-                    self.form(items[0])
-                } else {
-                    self.merge_form(&items)
-                })
+                Some(self.fsharp_form_children(id, |k| {
+                    matches!(k, "match" | "try" | "with" | "finally" | "function" | "newline")
+                }))
             }
-            "indented_match_block" | "flat_match_block" | "match_clause" | "bar_clause" | "clause_body" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&c| {
-                        !self.is_layout(c)
-                            && !matches!(self.kind(c), "|" | "->" | "when" | "of" | "newline" | "indent" | "dedent")
-                    })
-                    .collect();
-                Some(if items.is_empty() {
-                    "0".to_string()
-                } else if items.len() == 1 {
-                    self.form(items[0])
-                } else {
-                    self.merge_form(&items)
-                })
-            }
+            "indented_match_block"
+            | "flat_match_block"
+            | "match_clause"
+            | "bar_clause"
+            | "clause_body" => Some(self.fsharp_form_children(id, |k| {
+                matches!(k, "|" | "->" | "when" | "of" | "newline" | "indent" | "dedent")
+            })),
             "list_literal" | "array_literal" | "record_expression" | "anon_record" => {
-                let items: Vec<u32> = self
-                    .children(id)
-                    .into_iter()
-                    .filter(|&c| {
-                        !self.is_layout(c)
-                            && !matches!(
-                                self.kind(c),
-                                "[" | "]" | "[|" | "|]" | "{" | "}" | "{|" | "|}" | ";" | "newline"
-                            )
-                    })
-                    .collect();
-                Some(if items.is_empty() {
-                    "0".to_string()
-                } else if items.len() == 1 {
-                    self.form(items[0])
-                } else {
-                    self.merge_form(&items)
-                })
+                Some(self.fsharp_form_children(id, |k| {
+                    matches!(
+                        k,
+                        "[" | "]" | "[|" | "|]" | "{" | "}" | "{|" | "|}" | ";" | "newline"
+                    )
+                }))
             }
             _ => None,
         }
@@ -336,15 +424,20 @@ impl<'a> Walker<'a> {
         let mut inner_apps: Vec<u32> = Vec::new();
         let mut cur = id;
         while self.kind(cur) == "application" {
-            let ch = self.children(cur);
-            if ch.len() < 2 {
+            let callee_child = self.node(cur).first_child;
+            if callee_child == NONE {
                 break;
             }
-            let callee_child = ch[0];
-            for &a in &ch[1..] {
+            let first_arg = self.node(callee_child).next_sibling;
+            if first_arg == NONE {
+                break;
+            }
+            let mut a = first_arg;
+            while a != NONE {
                 if !self.is_layout(a) {
                     arg_nodes.push(a);
                 }
+                a = self.node(a).next_sibling;
             }
             if cur != id {
                 inner_apps.push(cur);
@@ -359,7 +452,8 @@ impl<'a> Walker<'a> {
         let callee = cur;
         let mut receiver_call = None;
         if self.kind(callee) == "member_access" {
-            if let Some(&object) = self.children(callee).first() {
+            let object = self.node(callee).first_child;
+            if object != NONE {
                 if self.kind(object) == "application" {
                     receiver_call = Some(self.fsharp_application_form(object));
                 } else {
@@ -403,21 +497,12 @@ impl<'a> Walker<'a> {
 
     fn fsharp_push_call_arg(&mut self, arg: u32, out: &mut Vec<String>) {
         if self.kind(arg) == "parenthesized_expression" {
-            let inner: Vec<u32> = self
-                .children(arg)
-                .into_iter()
-                .filter(|&c| !self.is_layout(c) && !matches!(self.kind(c), "(" | ")"))
-                .collect();
-            if inner.is_empty() {
-                // Unit argument `()` -> empty argument list `[]`.
-                return;
-            }
-            if inner.len() == 1 {
-                self.fsharp_flatten_comma_args(inner[0], out);
-            } else {
-                for node in inner {
-                    self.fsharp_flatten_comma_args(node, out);
+            let mut c = self.node(arg).first_child;
+            while c != NONE {
+                if !self.is_layout(c) && !matches!(self.kind(c), "(" | ")" | "newline") {
+                    self.fsharp_flatten_comma_args(c, out);
                 }
+                c = self.node(c).next_sibling;
             }
         } else {
             out.push(self.form(arg));
@@ -426,12 +511,22 @@ impl<'a> Walker<'a> {
 
     fn fsharp_flatten_comma_args(&mut self, node: u32, out: &mut Vec<String>) {
         if self.kind(node) == "binary" {
-            let ch = self.children(node);
-            if ch.iter().any(|&c| self.kind(c) == ",") {
-                for c in ch {
+            let mut has_comma = false;
+            let mut c = self.node(node).first_child;
+            while c != NONE {
+                if self.kind(c) == "," {
+                    has_comma = true;
+                    break;
+                }
+                c = self.node(c).next_sibling;
+            }
+            if has_comma {
+                let mut c = self.node(node).first_child;
+                while c != NONE {
                     if !self.is_layout(c) && self.kind(c) != "," {
                         self.fsharp_flatten_comma_args(c, out);
                     }
+                    c = self.node(c).next_sibling;
                 }
                 return;
             }
@@ -440,49 +535,26 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn augment_fsharp_r47(&mut self) {
-        let text = String::from_utf8_lossy(self.src);
-        let lines: Vec<&str> = text.lines().collect();
-        let n_lines = lines.len();
-        if n_lines == 0 || self.facts.symbols.is_empty() {
+        if self.src.is_empty() || self.facts.symbols.is_empty() {
             return;
         }
-        let top_si = self.facts.symbols.iter().position(|s| s.name.is_empty()).unwrap_or(0);
-
-        let mut sym_spans: Vec<(u32, u32, usize)> = self
+        let text = String::from_utf8_lossy(self.src);
+        let top_si = self
             .facts
             .symbols
             .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.name.is_empty())
-            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
-            .collect();
-        sym_spans.sort_by_key(|&(st, _, _)| st);
+            .position(|s| s.name.is_empty())
+            .unwrap_or(0);
 
-        let find_enc = |ln32: u32| -> usize {
-            let mut best = top_si;
-            let mut best_span = u32::MAX;
-            let end_pos = sym_spans.partition_point(|&(st, _, _)| st <= ln32);
-            for &(st, en, si) in &sym_spans[..end_pos] {
-                if ln32 <= en {
-                    let span = en.saturating_sub(st);
-                    if span <= best_span {
-                        best_span = span;
-                        best = si;
-                    }
-                }
-            }
-            best
-        };
-
-        let mut existing_syms: std::collections::HashSet<(String, u32)> =
-            self.facts.symbols.iter().map(|s| (s.name.clone(), s.line)).collect();
-        let mut existing_calls_top: std::collections::HashSet<(String, u32)> =
-            self.facts.symbols[top_si].calls.iter().map(|c| (c.path.clone(), c.line)).collect();
+        // Lazy caches: only allocate when a matching pattern actually appears.
+        let mut sym_spans: Option<Vec<(u32, u32, usize)>> = None;
+        let mut existing_syms: Option<HashSet<(String, u32)>> = None;
+        let mut existing_calls_top: Option<HashSet<(String, u32)>> = None;
         let mut extra_ev: Vec<(usize, String)> = Vec::new();
         let mut new_syms: Vec<Symbol> = Vec::new();
         let mut sidx_top: Option<usize> = None;
 
-        for (idx, raw) in lines.iter().enumerate() {
+        for (idx, raw) in text.lines().enumerate() {
             let ln32 = (idx + 1) as u32;
             let tr = raw.trim();
             if tr.is_empty() || tr.starts_with("//") {
@@ -498,53 +570,74 @@ impl<'a> Walker<'a> {
                             && !ty.is_empty()
                             && ty.as_bytes()[0].is_ascii_uppercase()
                             && ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                            && existing_syms.insert((ty.to_string(), ln32))
                         {
-                            new_syms.push(Symbol {
-                                key: format!("FS:{ty}:{ln32}"),
-                                name: ty.to_string(),
-                                kind: 1,
-                                owner: String::new(),
-                                line: ln32,
-                                end_line: ln32,
-                                bases: Vec::new(),
-                                params: Vec::new(),
-                                calls: Vec::new(),
-                                events: String::new(),
-                                visibility: 0,
-                                annotations: Vec::new(),
+                            let syms = existing_syms.get_or_insert_with(|| {
+                                self.facts
+                                    .symbols
+                                    .iter()
+                                    .map(|s| (s.name.clone(), s.line))
+                                    .collect()
                             });
+                            if syms.insert((ty.to_string(), ln32)) {
+                                new_syms.push(Symbol {
+                                    key: format!("FS:{ty}:{ln32}"),
+                                    name: ty.to_string(),
+                                    kind: 1,
+                                    owner: String::new(),
+                                    line: ln32,
+                                    end_line: ln32,
+                                    bases: Vec::new(),
+                                    params: Vec::new(),
+                                    calls: Vec::new(),
+                                    events: String::new(),
+                                    visibility: 0,
+                                    annotations: Vec::new(),
+                                });
+                            }
                         }
                     }
                 }
             }
 
             // 2. Inline function/member with `= let (` on same line
-            if (tr.starts_with("let ") || tr.starts_with("static member ") || tr.starts_with("member "))
+            if (tr.starts_with("let ")
+                || tr.starts_with("static member ")
+                || tr.starts_with("member "))
                 && tr.contains(" = let (")
             {
                 if let Some((before_eq, _)) = tr.split_once(" = let (") {
                     if let Some(last_tok) = before_eq.split_whitespace().last() {
                         let last_param = last_tok.rsplit('.').next().unwrap_or(last_tok);
                         if !last_param.is_empty()
-                            && (last_param.as_bytes()[0].is_ascii_alphabetic() || last_param.as_bytes()[0] == b'_')
-                            && last_param.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
-                            && existing_syms.insert((last_param.to_string(), ln32))
+                            && (last_param.as_bytes()[0].is_ascii_alphabetic()
+                                || last_param.as_bytes()[0] == b'_')
+                            && last_param
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
                         {
-                            new_syms.push(Symbol {
-                                key: format!("FS:{last_param}:{ln32}"),
-                                name: last_param.to_string(),
-                                kind: 1,
-                                owner: String::new(),
-                                line: ln32,
-                                end_line: ln32,
-                                bases: Vec::new(),
-                                params: Vec::new(),
-                                calls: Vec::new(),
-                                events: String::new(),
-                                visibility: 0,
-                                annotations: Vec::new(),
+                            let syms = existing_syms.get_or_insert_with(|| {
+                                self.facts
+                                    .symbols
+                                    .iter()
+                                    .map(|s| (s.name.clone(), s.line))
+                                    .collect()
                             });
+                            if syms.insert((last_param.to_string(), ln32)) {
+                                new_syms.push(Symbol {
+                                    key: format!("FS:{last_param}:{ln32}"),
+                                    name: last_param.to_string(),
+                                    kind: 1,
+                                    owner: String::new(),
+                                    line: ln32,
+                                    end_line: ln32,
+                                    bases: Vec::new(),
+                                    params: Vec::new(),
+                                    calls: Vec::new(),
+                                    events: String::new(),
+                                    visibility: 0,
+                                    annotations: Vec::new(),
+                                });
+                            }
                         }
                     }
                 }
@@ -558,13 +651,22 @@ impl<'a> Walker<'a> {
                     if bytes[i].is_ascii_uppercase() {
                         let st = i;
                         while i < bytes.len()
-                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                            && (bytes[i].is_ascii_alphanumeric()
+                                || bytes[i] == b'_'
+                                || bytes[i] == b'.')
                         {
                             i += 1;
                         }
                         let tok = &tr[st..i];
                         if tok.contains('.') && i < bytes.len() && bytes[i] == b'(' {
-                            if existing_calls_top.insert((tok.to_string(), ln32)) {
+                            let calls = existing_calls_top.get_or_insert_with(|| {
+                                self.facts.symbols[top_si]
+                                    .calls
+                                    .iter()
+                                    .map(|c| (c.path.clone(), c.line))
+                                    .collect()
+                            });
+                            if calls.insert((tok.to_string(), ln32)) {
                                 self.facts.symbols[top_si]
                                     .calls
                                     .push(Call { path: tok.to_string(), line: ln32 });
@@ -581,12 +683,22 @@ impl<'a> Walker<'a> {
                 let before = tr[..pos].trim_end();
                 if let Some(tok) = before.split_whitespace().last() {
                     if tok.contains('.')
-                        && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-                        && existing_calls_top.insert((tok.to_string(), ln32))
+                        && tok
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
                     {
-                        self.facts.symbols[top_si]
-                            .calls
-                            .push(Call { path: tok.to_string(), line: ln32 });
+                        let calls = existing_calls_top.get_or_insert_with(|| {
+                            self.facts.symbols[top_si]
+                                .calls
+                                .iter()
+                                .map(|c| (c.path.clone(), c.line))
+                                .collect()
+                        });
+                        if calls.insert((tok.to_string(), ln32)) {
+                            self.facts.symbols[top_si]
+                                .calls
+                                .push(Call { path: tok.to_string(), line: ln32 });
+                        }
                     }
                 }
             }
@@ -597,19 +709,54 @@ impl<'a> Walker<'a> {
                 let rhs = rhs_r.trim();
                 if lhs.contains(".[") {
                     if let Some((arr, _)) = lhs.split_once(".[") {
-                        let ctor: String =
-                            rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                        if !arr.is_empty() && !ctor.is_empty() && ctor.as_bytes()[0].is_ascii_uppercase() {
-                            self.facts.vars.push((format!("{arr}.."), ctor));
+                        let ctor_len = rhs
+                            .bytes()
+                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                            .count();
+                        let ctor = &rhs[..ctor_len];
+                        if !arr.is_empty()
+                            && !ctor.is_empty()
+                            && ctor.as_bytes()[0].is_ascii_uppercase()
+                        {
+                            self.facts.vars.push((format!("{arr}.."), ctor.to_string()));
                         }
                     }
-                } else if !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    let enc_si = find_enc(ln32);
-                    let rhs_w: String =
-                        rhs.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                } else if !lhs.is_empty()
+                    && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let spans = sym_spans.get_or_insert_with(|| {
+                        let mut v: Vec<(u32, u32, usize)> = self
+                            .facts
+                            .symbols
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| !s.name.is_empty())
+                            .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
+                            .collect();
+                        v.sort_by_key(|&(st, _, _)| st);
+                        v
+                    });
+                    let mut enc_si = top_si;
+                    let mut best_span = u32::MAX;
+                    let end_pos = spans.partition_point(|&(st, _, _)| st <= ln32);
+                    for &(st, en, si) in &spans[..end_pos] {
+                        if ln32 <= en {
+                            let span = en.saturating_sub(st);
+                            if span <= best_span {
+                                best_span = span;
+                                enc_si = si;
+                            }
+                        }
+                    }
+                    let rhs_len = rhs
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        .count();
+                    let rhs_w = &rhs[..rhs_len];
                     let val_s = if !rhs_w.is_empty() && rhs_w.as_bytes()[0].is_ascii_alphabetic() {
-                        let mut nw = r#"["n","#.to_string();
-                        push_string(&mut nw, &rhs_w);
+                        let mut nw = String::with_capacity(8 + rhs_w.len());
+                        nw.push_str(r#"["n","#);
+                        push_string(&mut nw, rhs_w);
                         nw.push(']');
                         nw
                     } else {
