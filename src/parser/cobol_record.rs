@@ -10,6 +10,7 @@ use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_STAR};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
@@ -21,6 +22,8 @@ pub(crate) struct Writer<'s, S: Sink> {
     links: HashMap<u32, Vec<String>>,
     /// The program around what is read.
     program: String,
+    /// Reusable buffer for formatting JSON events.
+    buf: String,
 }
 
 /// Every name that a statement of `expr` stores into (excluding a data item's
@@ -63,7 +66,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                 .map(|(name, (val, _))| (name, val))
                 .collect()
         };
-        Writer { sink, fixed, groups, links, program: String::new() }.statement(&body);
+        Writer { sink, fixed, groups, links, program: String::new(), buf: String::with_capacity(128) }.statement(&body);
     }
 
     /// Reads an expression for its events.
@@ -79,7 +82,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             Node::Return(value) => {
                 let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
-                self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{},{value}]", expr.line);
+                self.sink.event(&self.buf);
             }
             Node::Assign(target, value, adds) => self.assign(target, value, *adds, expr.line),
             Node::Routine(routine) => self.define(routine, expr),
@@ -114,33 +119,58 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(&self.buf);
         }
     }
 
     fn assign(&mut self, target: &Expr, value: &Expr, adds: bool, line: u32) {
         let value = self.merge(value);
-        let (mut names, mut weak, mut calls) = (Vec::new(), adds, Vec::new());
+        let (mut names, mut weak, mut calls) = (Vec::<String>::new(), adds, Vec::new());
+        let mut seen: Option<HashSet<String>> = None;
+        let line_links = self.links.get(&line);
         each_target(target, &mut |path, part| {
-            names.push(quoted(&path));
             weak |= part;
-            if self.links.get(&line).is_some_and(|names| names.iter().any(|name| name == &path)) {
-                return;
-            }
-            // A move into a group changes every named field under it.
+            let is_link = line_links.is_some_and(|names| names.iter().any(|name| name == &path));
             let key = path.rsplit('.').next().unwrap_or(&path);
-            if let Some(fields) = self.groups.get(&path).or_else(|| self.groups.get(key)) {
-                for field in fields {
-                    let name = quoted(field);
-                    if !names.contains(&name) {
-                        names.push(name);
+            let fields = if is_link { None } else { self.groups.get(&path).or_else(|| self.groups.get(key)) };
+            if seen.is_none() && (names.len() + fields.map_or(0, Vec::len) >= 8) {
+                let mut set = HashSet::with_capacity(names.len() + fields.map_or(0, Vec::len) + 1);
+                for existing in &names {
+                    set.insert(existing.clone());
+                }
+                seen = Some(set);
+            }
+            let push_unique = |item: String, names: &mut Vec<String>, seen: &mut Option<HashSet<String>>| {
+                if let Some(set) = seen.as_mut() {
+                    if set.insert(item.clone()) {
+                        names.push(item);
                     }
+                } else if !names.contains(&item) {
+                    names.push(item);
+                }
+            };
+            push_unique(path, &mut names, &mut seen);
+            // A move into a group changes every named field under it.
+            if let Some(fields) = fields {
+                for field in fields {
+                    push_unique(field.clone(), &mut names, &mut seen);
                 }
             }
         });
         self.calls_in(target, &mut calls);
         self.effect(&merged(calls), line);
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(',');
+            }
+            self.buf.push_str(&quoted(name));
+        }
+        let _ = write!(self.buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&self.buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -163,8 +193,16 @@ impl<'s, S: Sink> Writer<'s, S> {
                     _ => "0".to_string(),
                 };
                 let index = self.sink.call(path, expr.line);
-                let args: Vec<String> = args.iter().map(|arg| self.merge(arg)).collect();
-                atoms.push(format!("[\"c\",{index},{receiver},[{}]]", args.join(",")));
+                let mut call_buf = String::with_capacity(24 + args.len() * 12);
+                let _ = write!(call_buf, "[\"c\",{index},{receiver},[");
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        call_buf.push(',');
+                    }
+                    call_buf.push_str(&self.merge(arg));
+                }
+                call_buf.push_str("]]");
+                atoms.push(call_buf);
             }
             // A subscript picks an element, so it is not the value read; the
             // functions in it still run.
