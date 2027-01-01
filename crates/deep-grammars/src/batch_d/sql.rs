@@ -319,6 +319,7 @@ rust_graph_deep::grammar! { SQL {
         KW_COMPRESSION = "COMPRESSION",
         KW_STORAGE = "STORAGE",
         KW_RESTART = "RESTART",
+        KW_CONSTRAINTS = "CONSTRAINTS",
     }
 
     program: (_statement | ";")*,
@@ -431,9 +432,8 @@ rust_graph_deep::grammar! { SQL {
     locking_clause:
         "FOR" ("UPDATE" | "NO" "KEY" "UPDATE" | _entity [_entity])
         ["OF" (table_name % ",")] [_entity [_entity]],
-    select_item: "*" | qualified_star | _expression ["AS"] [alias],
+    select_item: "*" | _expression ["AS"] [alias],
     into_clause: "INTO" ["TEMP" | "TEMPORARY" | "UNLOGGED"] ["TABLE"] qualified_entity,
-    qualified_star: _entity "." "*",
     alias: _entity | "TRUE" | "FALSE" | "CONSTRAINT",
     set_operator: "UNION" ["ALL" | "DISTINCT"] | "INTERSECT" ["ALL" | "DISTINCT"] | "EXCEPT" ["ALL" | "DISTINCT"],
 
@@ -502,7 +502,7 @@ rust_graph_deep::grammar! { SQL {
     delete_statement: "DELETE" "FROM" table_reference [using_clause] [where_clause] [returning_clause],
     using_clause: "USING" (table_reference % ","),
     returning_clause: "RETURNING" (returning_item % ","),
-    returning_item: "*" | qualified_star | _expression ["AS"] [alias],
+    returning_item: "*" | _expression ["AS"] [alias],
 
     create_table_statement:
         "CREATE" ["TEMP" | "TEMPORARY" | "UNLOGGED"] "TABLE" ["IF" "NOT" "EXISTS"] qualified_entity
@@ -540,17 +540,18 @@ rust_graph_deep::grammar! { SQL {
             | "FOREIGN" "KEY" column_list "REFERENCES" qualified_entity [column_list] (referential_action)*
             | "EXCLUDE" ["USING" _entity] exclusion_list [where_clause]
             | "CHECK" check_body
+            | "NOT" "NULL" _column
         ) constraint_attrs,
     constraint_attrs:
-        (["NOT"] "DEFERRABLE" ["INITIALLY" _entity] | "NO" _entity | "NOT" _entity | _entity)*,
+        (["NOT"] "DEFERRABLE" ["INITIALLY" _entity] | "INITIALLY" _entity | "NO" _entity | "NOT" _entity | _entity)*,
     exclusion_list: "(" (exclusion_item % ",") ")",
     exclusion_item: _expression "WITH" operator_name,
     column_definition: _column ["WITH" _entity] [data_type] (column_constraint)*,
     column_constraint:
         "PRIMARY" "KEY" ["AUTOINCREMENT"]
-        | "NOT" "NULL"
+        | "NOT" "NULL" ["NO" _entity]
         | "NULL"
-        | "UNIQUE"
+        | "UNIQUE" ["NULLS" ["NOT"] "DISTINCT"] [IDENT | &("NOT" IDENT) "NOT" IDENT]
         | "REFERENCES" qualified_entity [column_list] (referential_action)*
         | "DEFAULT" _expression
         | "CHECK" check_body constraint_attrs
@@ -657,7 +658,7 @@ rust_graph_deep::grammar! { SQL {
     alter_post_action_tail: (alter_word_after_action)*,
     alter_word_after_action:
         _entity | NUMBER | STRING | "," | alter_parens | COLON2 | "." | ARRAY_SUFFIX
-        | "TRUE" | "FALSE" | operator_name
+        | "TRUE" | "FALSE" | "AS" | operator_name
         | "TABLE" | "TO" | "USING" | "VALUES" | "IN" | "ON" | "PARTITION"
         | "NO" | "NOT" | "IF" | "EXISTS" | "DEFAULT" | "BY" | "WITH" | "FROM"
         | "CASCADE" | "RESTRICT" | "CONCURRENTLY" | "DEFERRABLE" | "INITIALLY"
@@ -668,7 +669,7 @@ rust_graph_deep::grammar! { SQL {
     alter_parens: "(" (alter_word)* ")",
     alter_word:
         _entity | NUMBER | STRING | "," | alter_parens | COLON2 | "." | ARRAY_SUFFIX
-        | "TRUE" | "FALSE" | operator_name
+        | "TRUE" | "FALSE" | "AS" | operator_name
         | "TABLE" | "SET" | "ADD" | "DROP" | "ALTER" | "RENAME" | "TO"
         | "USING" | "VALUES" | "IN" | "ON" | "PARTITION"
         | "NO" | "NOT" | "IF" | "EXISTS" | "DEFAULT" | "BY" | "WITH" | "FROM"
@@ -679,6 +680,7 @@ rust_graph_deep::grammar! { SQL {
     alter_action:
         add_column_action
         | add_constraint_action
+        | drop_constraint_action
         | drop_column_action
         | rename_column_action
         | rename_object_action
@@ -687,6 +689,7 @@ rust_graph_deep::grammar! { SQL {
         | set_action,
     add_column_action: "ADD" ["COLUMN"] ["IF" "NOT" "EXISTS"] column_definition,
     add_constraint_action: "ADD" table_constraint,
+    drop_constraint_action: "DROP" "CONSTRAINT" ["IF" "EXISTS"] _entity ["CASCADE" | "RESTRICT"],
     drop_column_action: "DROP" ["COLUMN"] ["IF" "EXISTS"] _column ["CASCADE" | "RESTRICT"],
     rename_column_action: "RENAME" ["COLUMN"] _column "TO" _column,
     rename_object_action: "RENAME" "TO" _entity,
@@ -768,14 +771,18 @@ rust_graph_deep::grammar! { SQL {
         (
             "TIME" "ZONE" _expression
             | "ROLE" (_entity | STRING)
+            | "CONSTRAINTS" ("ALL" | qualified_entity ("," qualified_entity)*) _entity
             | "SESSION" "AUTHORIZATION" (_entity | STRING | "DEFAULT")
-            | ("SESSION" | "LOCAL") _column ("=" | "TO") (set_value % ",")
-            | _column "=" (set_value % ",")
-            | column_list "=" _expression
-            | _column "TO" (set_value % ",")
-            | _column "FROM" "CURRENT"
-            | "TRANSACTION" (_entity | STRING)*
             | "SESSION" _entity "AS" "TRANSACTION" (_entity | STRING)*
+            | ("SESSION" | "LOCAL") qualified_entity ("=" | "TO") (set_value % ",")
+            | column_list "=" _expression
+            | "TRANSACTION" (_entity | STRING)*
+            | qualified_entity
+              (
+                  "=" (set_value % ",")
+                  | "TO" (set_value % ",")
+                  | "FROM" "CURRENT"
+              )
         ),
     transaction_statement:
         "BEGIN" ["WORK" | "TRANSACTION"] [transaction_modes]
@@ -801,10 +808,10 @@ rust_graph_deep::grammar! { SQL {
         | explain_options,
     explain_options: "(" (explain_option_item % ",") ")",
     explain_option_item: (_entity | "ANALYZE" | "VERBOSE") [_explain_option_value],
-    _explain_option_value: _entity | NUMBER | STRING | "TRUE" | "FALSE" | "ON" | (MINUS NUMBER),
+    _explain_option_value: _entity | NUMBER | STRING | "TRUE" | "FALSE" | "ON" | "DEFAULT" | (MINUS NUMBER),
 
-    reset_statement: "RESET" (_entity | "ALL") [_entity | "ZONE"],
-    show_statement: "SHOW" ("ALL" | "TRANSACTION" (_entity)* | _entity ["ZONE"]),
+    reset_statement: "RESET" (qualified_entity | "ALL") [_entity | "ZONE"],
+    show_statement: "SHOW" ("ALL" | "TRANSACTION" (_entity)* | qualified_entity ["ZONE"]),
 
     savepoint_statement: "SAVEPOINT" _entity,
     release_statement: "RELEASE" ["SAVEPOINT"] _entity,
@@ -849,7 +856,7 @@ rust_graph_deep::grammar! { SQL {
     copy_target: STRING | PLACEHOLDER | _entity [STRING],
     copy_options: ["WITH"] ["USING"] [copy_option_list] (copy_option)*,
     copy_option_list: "(" (copy_option % ",") ")",
-    copy_option: (_entity | "NULL") [_explain_option_value],
+    copy_option: (_entity | "NULL" | "ESCAPE") ["AS"] [_explain_option_value | column_list | "*"],
 
     grant_statement:
         "GRANT" (grant_privilege % ",") ["ON" grant_objects] "TO" role_list [grant_options] [granted_by],
@@ -931,8 +938,17 @@ rust_graph_deep::grammar! { SQL {
         "CREATE" "OPERATOR"
         (
             &(_entity _entity) _entity qualified_entity (trigger_word | operator_name)*
-            | qualified_operator_name aggregate_options
+            | qualified_operator_name operator_options
         ),
+    operator_options: "(" (operator_option % ",") ")",
+    operator_option:
+        (_entity | "FUNCTION" | "PROCEDURE" | "RESTRICT" | "JOIN")
+        ["=" operator_opt_value],
+    operator_opt_value:
+        operator_name
+        | &(_entity "." operator_name) _entity "." operator_name
+        | qualified_entity [data_type]
+        | NUMBER | STRING | "TRUE" | "FALSE",
     create_cast_statement:
         "CREATE" "CAST" cast_targets
         [("WITH" ("FUNCTION" qualified_entity [call_arguments] | _entity) | _entity "FUNCTION")]
@@ -1019,7 +1035,7 @@ rust_graph_deep::grammar! { SQL {
         qualified_operator: left "OPERATOR" qualified_op_body => binary_expression,
         json_question: left PLACEHOLDER => binary_expression,
         similar_to: left "SIMILAR" "TO" => comparison,
-        distinct_from: postfix "IS" ["NOT"] "DISTINCT" "FROM" => comparison,
+        distinct_from: left "IS" ["NOT"] "DISTINCT" "FROM" => comparison,
         is_null: postfix "IS" ["NOT"] ("NULL" | "TRUE" | "FALSE" | _entity) => is_null,
         pattern: left "LIKE" | "ILIKE" => comparison,
         negated_pattern: left "NOT" "LIKE" | "NOT" "ILIKE" => comparison,
@@ -1053,7 +1069,7 @@ rust_graph_deep::grammar! { SQL {
     over_clause: "OVER" (window_specification | window_name),
     within_group_body: "(" "ORDER" "BY" (_expression % ",") ")",
 
-    member_expression: "." _column,
+    member_expression: "." (_column | "*"),
     qualified_op_body: "(" _entity "." operator_name ")",
     /// One operator word or a run of them: `+`, `@>`, `===` (three `=` tokens).
     operator_name:
@@ -1123,7 +1139,7 @@ rust_graph_deep::grammar! { SQL {
         | "INHERITS" | "PARALLEL" | "RETURN" | "PUBLICATION" | "SUBSCRIPTION" | "COLLATION" | "WORK"
         | "CONVERSION"
         | "SERVER" | "DATABASE" | "USER" | "EVENT"
-        | "CALL" | "LOCK" | "LOAD" | "REASSIGN" | "ACCESS" | "COMPRESSION" | "STORAGE" | "RESTART",
+        | "CALL" | "LOCK" | "LOAD" | "REASSIGN" | "ACCESS" | "COMPRESSION" | "STORAGE" | "RESTART" | "CONSTRAINTS",
 } }
 
 pub fn lex_sql(c: &mut Cursor) -> Kind {
@@ -1243,6 +1259,7 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         }
         b';' => {
             c.bump();
+            skip_copy_stdin_data(c);
             SEMI
         }
         // `.5`: a number that starts at the dot, as postgres writes it.
@@ -1585,8 +1602,100 @@ fn keyword(upper: &[u8]) -> Kind {
         b"CALL" => KW_CALL, b"LOCK" => KW_LOCK, b"LOAD" => KW_LOAD,
         b"REASSIGN" => KW_REASSIGN, b"ACCESS" => KW_ACCESS,
         b"COMPRESSION" => KW_COMPRESSION, b"STORAGE" => KW_STORAGE,
-        b"RESTART" => KW_RESTART,
+        b"RESTART" => KW_RESTART, b"CONSTRAINTS" => KW_CONSTRAINTS,
         _ => IDENT,
+    }
+}
+
+/// If the `;` just consumed terminates a `COPY ... FROM stdin ...;` statement
+/// and the following lines contain inline COPY data ending at `\.`, consume
+/// the data block through `\.` so raw data rows are not parsed as SQL.
+fn skip_copy_stdin_data(c: &mut Cursor) {
+    let pos = c.pos();
+    // Require only horizontal whitespace / `--` comment before the newline.
+    let rest = c.rest();
+    let mut nl = 0usize;
+    while nl < rest.len() && matches!(rest[nl], b' ' | b'\t' | b'\r') {
+        nl += 1;
+    }
+    if nl + 1 < rest.len() && rest[nl] == b'-' && rest[nl + 1] == b'-' {
+        while nl < rest.len() && rest[nl] != b'\n' {
+            nl += 1;
+        }
+    }
+    if nl >= rest.len() || rest[nl] != b'\n' {
+        return;
+    }
+    // Look back over the statement ending at `pos - 1` (bounded to 512 bytes).
+    let lookback = (pos - 1).min(512);
+    let mut stmt = Vec::with_capacity(lookback);
+    for back in (2..=lookback + 1).rev() {
+        let b = c.behind(back);
+        if b == b';' || (b == b'.' && c.behind(back + 1) == b'\\') {
+            stmt.clear();
+        } else {
+            stmt.push(b.to_ascii_uppercase());
+        }
+    }
+    // Check that the statement contains word `COPY` followed later by `FROM` and `STDIN`.
+    let has_word = |hay: &[u8], word: &[u8]| -> Option<usize> {
+        let n = word.len();
+        if hay.len() < n { return None; }
+        for i in 0..=hay.len() - n {
+            if &hay[i..i + n] == word
+                && (i == 0 || !lex::is_word_byte(hay[i - 1]))
+                && (i + n == hay.len() || !lex::is_word_byte(hay[i + n]))
+            {
+                return Some(i + n);
+            }
+        }
+        None
+    };
+    // Verify the statement begins with `COPY` (after leading whitespace/comments).
+    let mut si = 0usize;
+    while si < stmt.len() {
+        while si < stmt.len() && matches!(stmt[si], b' ' | b'\t' | b'\r' | b'\n') { si += 1; }
+        if si + 1 < stmt.len() && stmt[si] == b'-' && stmt[si + 1] == b'-' {
+            while si < stmt.len() && stmt[si] != b'\n' { si += 1; }
+            continue;
+        }
+        break;
+    }
+    if !(stmt[si..].starts_with(b"COPY")
+        && (si + 4 == stmt.len() || !lex::is_word_byte(stmt[si + 4])))
+    {
+        return;
+    }
+    let after_copy = si + 4;
+    let Some(after_from) = has_word(&stmt[after_copy..], b"FROM") else { return; };
+    let tail = &stmt[after_copy + after_from..];
+    let mut ti = 0;
+    while ti < tail.len() && matches!(tail[ti], b' ' | b'\t' | b'\r' | b'\n') {
+        ti += 1;
+    }
+    if !(tail[ti..].starts_with(b"STDIN")
+        && (ti + 5 == tail.len() || !lex::is_word_byte(tail[ti + 5])))
+    {
+        return;
+    }
+    // Find a terminator line `\.` at column 0 after the newline.
+    let mut i = nl + 1;
+    while i < rest.len() {
+        if rest[i..].starts_with(b"\\.")
+            && (i + 2 == rest.len() || matches!(rest[i + 2], b'\n' | b'\r'))
+        {
+            let mut end = i + 2;
+            if end < rest.len() && rest[end] == b'\r' { end += 1; }
+            if end < rest.len() && rest[end] == b'\n' { end += 1; }
+            c.bump_n(end);
+            return;
+        }
+        while i < rest.len() && rest[i] != b'\n' {
+            i += 1;
+        }
+        if i < rest.len() {
+            i += 1;
+        }
     }
 }
 
