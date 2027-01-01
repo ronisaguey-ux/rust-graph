@@ -300,3 +300,49 @@ static int makeColor(int r, int g, int b) { return r + g + b; }
 "##;
     both("palette.m", body, &["makeColor", "initializeColors"], &[("initializeColors", "makeColor")], &[]);
 }
+
+#[test]
+fn preproc_branches_opening_braces_and_literals_keep_all_calls() {
+    let body = r##"#import <Foundation/Foundation.h>
+static int helper(id x) { return x != nil; }
+@implementation Span
+- (instancetype)initWithA:(id)a
+#if HAS_EXTRA
+                    extra:(id)extra
+{
+    if (self = [self initWithA:a extra:extra]) {
+#else
+{
+    if (self = [self initWithA:a]) {
+#endif
+        helper(a);
+    }
+    return self;
+}
+
+- (id)startChild:(id)op {
+    return [self startChild:op description:nil];
+}
+
+- (int)makePair:(id)keyAttrs perm:(int)permanent {
+    NSDictionary *pairAttrs = @{
+        (__bridge id)kType: (__bridge id)kRSA,
+#if TARGET_OS_IPHONE
+        (__bridge id)kPub: keyAttrs,
+        (__bridge id)kPriv: keyAttrs
+#else
+        (__bridge id)kPerm: @(permanent)
+#endif
+    };
+    return helper(pairAttrs);
+}
+@end
+"##;
+    both(
+        "preproc_branches.m",
+        body,
+        &["helper", "initWithA", "startChild", "makePair"],
+        &[("initWithA", "helper"), ("makePair", "helper")],
+        &[],
+    );
+}

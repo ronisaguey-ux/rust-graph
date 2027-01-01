@@ -74,3 +74,54 @@ fn a_range_designator_and_a_pragma() {
     whole("static Set s[N] = { [0 ... (N - 1UL)] = INIT };\n", &["(initializer_list"]);
     whole("_Pragma(\"clang diagnostic push\") \\\ntypedef id _Nonnull (^Block)();\n", &["typedef"]);
 }
+
+#[test]
+fn preproc_branches_opening_shared_braces_keep_following_methods() {
+    let source = r#"@implementation Span
+- (instancetype)initWithA:(id)a
+#if HAS_EXTRA
+                    extra:(id)extra
+{
+    if (self = [self initWithA:a extra:extra]) {
+#else
+{
+    if (self = [self initWithA:a]) {
+#endif
+        _a = a;
+    }
+    return self;
+}
+
+- (id)startChild:(id)op {
+    return [self startChild:op description:nil];
+}
+@end
+"#;
+    whole(source, &["(objc_method_definition", "(message"]);
+}
+
+#[test]
+fn preproc_branches_inside_objc_collection_literals() {
+    let source = r#"static int makePair(id label, int permanent, id keyAttrs) {
+    NSDictionary *pairAttrs = @{
+        (__bridge id)kType: (__bridge id)kRSA,
+#if TARGET_OS_IPHONE
+        (__bridge id)kPub: keyAttrs,
+        (__bridge id)kPriv: keyAttrs
+#else
+        (__bridge id)kPerm: @(permanent)
+#endif
+    };
+    NSArray *items = @[
+        label
+#if TARGET_OS_IPHONE
+        , keyAttrs
+#else
+        @(permanent)
+#endif
+    ];
+    return checkErr(pairAttrs, items);
+}
+"#;
+    whole(source, &["(dictionary_group", "(array_group", "(call_expression"]);
+}
