@@ -375,9 +375,17 @@ impl Shaper {
             self.judged[last.1] = true;
         }
         let sized = sized.or(valued.then_some(parts.len() - 1));
-        let name = function.or(sized).or_else(|| parts.iter().rposition(|part| part.0 == Part::Word && self.level(part.1) < 2)).or_else(|| {
-            parts.iter().rposition(|part| part.0 == Part::Word)
-        });
+        // `extern weak hidden void (*const init)(void);`: the declarator's name
+        // sits inside `(*...)`, so non-type words before `(` are qualifiers.
+        let parenthesized_pointer = function.is_none() && ends == LPAREN && !self.names(end);
+        let name = if parenthesized_pointer {
+            None
+        } else {
+            function
+                .or(sized)
+                .or_else(|| parts.iter().rposition(|part| part.0 == Part::Word && self.level(part.1) < 2))
+                .or_else(|| parts.iter().rposition(|part| part.0 == Part::Word))
+        };
         self.settle(parts, name, strict);
         if let Some(index) = function {
             let (at, end) = (parts[index].1, parts[index].2);

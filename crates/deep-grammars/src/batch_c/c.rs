@@ -276,7 +276,7 @@ rust_graph_deep::grammar! { C {
     /// Only file scope accepts this: inside a function `x * y;` must stay a
     /// multiplication.
     user_pointer_declaration: user_type_name _pointer_named_declarator ("," _pointer_named_declarator)* ";",
-    _pointer_named_declarator: pointer* _named_declarator_head _declarator_suffix* _declarator_tail,
+    _pointer_named_declarator: attribute* pointer* _named_declarator_head _declarator_suffix* _declarator_tail,
     /// `lua_State *(lua_newstate) (lua_Alloc f, void *ud);`: the declarator is
     /// parenthesised, so its name sits inside `(…)` and not directly after the
     /// pointers. The IDENT-only form read the parenthesis as a missing name and
@@ -296,7 +296,7 @@ rust_graph_deep::grammar! { C {
     /// would, in front of the initializer.
     /// `REDISMODULE_API void * (*Alloc)(size_t n) REDISMODULE_ATTR;`: a macro
     /// after the declarator is an attribute suffix, not another declarator.
-    _init_declarator: _declarator _declarator_tail,
+    _init_declarator: attribute* _declarator _declarator_tail,
     /// Attributes, labels and macros come in any order: `THROW __asm("x") PURE`.
     _declarator_tail: (attribute | asm_label | trailing_macro | _qualifying_macro)* ["=" _initializer (attribute | trailing_macro)*],
     asm_label: "asm" asm_label_arguments,
@@ -310,11 +310,13 @@ rust_graph_deep::grammar! { C {
     /// trailing comma is still accepted.
     initializer_list: "{" [_initializer_list_items] "}",
     _initializer_list_items: (_initializer ","?)+,
-    /// C99 `.name = value` inside an initializer list. A designator chains:
-    /// `.it_value.tv_sec = seconds` names the nested member, not just the first.
-    designated_field: "." IDENT ("." IDENT)* "=" _initializer | &(IDENT ":") IDENT ":" _initializer,
-    /// C99 `[index] = value` inside an initializer list.
-    designated_index: array_suffix "=" _initializer,
+    /// C99 `.name = value` inside an initializer list. A designator list chains
+    /// fields and array indices in any order: `.it_value.tv_sec = seconds`,
+    /// `.cat[LC_CTYPE] = &loc`.
+    designated_field: "." IDENT ("." IDENT | array_suffix)* "=" _initializer | &(IDENT ":") IDENT ":" _initializer,
+    /// C99 `[index] = value` inside an initializer list, optionally chained with
+    /// further indices or member designators (`[0].field = val`).
+    designated_index: array_suffix ("." IDENT | array_suffix)* "=" _initializer,
 
     static_assert_statement: "_Static_assert" static_assert_arguments ";",
     static_assert_arguments: "(" _expression ["," string] ")",
@@ -1145,6 +1147,10 @@ mod kinds {
             ("#if 0\nDate: Wed, 24 Apr 91 — prose!\n#endif\nint ok(void) { return 1; }\n", "return_statement", "return 1;"),
             ("int f(int x) { return g(x) ?: h(x); }", "conditional_expression", "g(x) ?: h(x)"),
             ("struct S s = { field: VALUE };", "designated_field", "field: VALUE"),
+            ("const struct loc l = { .cat[LC_CTYPE] = &utf8 };", "designated_field", ".cat[LC_CTYPE] = &utf8"),
+            ("struct S s[2] = { [0].name = \"a\", [1][2] = 3 };", "designated_index", "[0].name = \"a\""),
+            ("static const Event A = { 1 }, __attribute__((deprecated)) B = { 2 };", "attribute", "__attribute__((deprecated))"),
+            ("extern weak hidden void (*const init_start)(void), (*const init_end)(void);", "declaration_statement", "extern weak hidden void (*const init_start)(void), (*const init_end)(void);"),
             ("int f(int x) {\n  if (\n#if A\n    g(x)\n#else\n    h(x)\n#endif\n  ) return 1;\n}\n", "call_expression", "g(x)"),
         ] {
             let mut workspace = Workspace::default();
