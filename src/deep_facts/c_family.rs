@@ -2677,56 +2677,103 @@ impl<'a> Walker<'a> {
         if self.kind(id) != "designated_field" {
             return None;
         }
-        // `.it_value.tv_sec = seconds`: the designator chains, and the one-pass
-        // reader keeps the chain as one dotted name - `m:[n:it_value.tv_sec,n:seconds]`.
-        // Reading only the first identifier left the rest of the chain as the
-        // "value" and every chained designator in musl disagreed.
-        let children = self.children(id);
-        let equal = children.iter().position(|&child| self.kind(child) == "=")?;
-        let keys: Vec<String> = children[..equal]
-            .iter()
-            .copied()
-            .filter(|&child| self.kind(child) == "identifier")
-            .map(|node| self.text_string(node))
-            .filter(|key| !key.is_empty())
-            .collect();
-        if keys.is_empty() {
+        // `.it_value.tv_sec = seconds` (C99) and `field: value` (GNU): the
+        // designator chains, and the one-pass reader keeps the chain as one
+        // dotted name - `m:[n:it_value.tv_sec,n:seconds]`.
+        let mut key = String::new();
+        let mut sep = NONE;
+        let mut cur = self.node(id).first_child;
+        while cur != NONE {
+            let kind = self.kind(cur);
+            if kind == "=" || kind == ":" {
+                sep = cur;
+                break;
+            }
+            if kind == "identifier" {
+                let bytes = self.text(cur);
+                if !bytes.is_empty() {
+                    if !key.is_empty() {
+                        key.push('.');
+                    }
+                    match std::str::from_utf8(bytes) {
+                        Ok(part) => key.push_str(part),
+                        Err(_) => key.push_str(&String::from_utf8_lossy(bytes)),
+                    }
+                }
+            }
+            cur = self.node(cur).next_sibling;
+        }
+        if sep == NONE || key.is_empty() {
             return None;
         }
-        let key = keys.join(".");
-        // `.x = 1` names the field it initializes.
-        self.push_call_once(key.clone(), self.line(id));
-        let mut name = "[\"n\",".to_string();
+        let mut name = String::with_capacity(key.len() + 8);
+        name.push_str("[\"n\",");
         push_string(&mut name, &key);
         name.push(']');
-        let Some(&value) = children[equal + 1..].iter().find(|&&child| !self.is_layout(child)) else {
+        // `.x = 1` / `x: 1` names the field it initializes.
+        self.push_call_once(key, self.line(id));
+        let mut value = NONE;
+        let mut cur = self.node(sep).next_sibling;
+        while cur != NONE {
+            if !self.is_layout(cur) {
+                value = cur;
+                break;
+            }
+            cur = self.node(cur).next_sibling;
+        }
+        if value == NONE {
             return Some(name);
-        };
+        }
         let form = self.form(value);
         if form == "0" && !self.c_writes_a_constant(value) {
             return Some(name);
         }
-        Some(format!("[\"m\",[{},{}]]", name, form))
+        let mut out = String::with_capacity(name.len() + form.len() + 8);
+        out.push_str("[\"m\",[");
+        out.push_str(&name);
+        out.push(',');
+        out.push_str(&form);
+        out.push_str("]]");
+        Some(out)
     }
 
     /// Whether the one-pass reader writes the constant `0` for this value: a
     /// char or string literal and a parenthesised expression do, while a
     /// number — or an operator over numbers — writes nothing at all.
     fn c_writes_a_constant(&self, id: u32) -> bool {
-        let mut stack = vec![id];
-        while let Some(node) = stack.pop() {
-            if matches!(
-                self.kind(node),
+        let is_const_kind = |kind: &str| {
+            matches!(
+                kind,
                 "string"
                     | "char_literal"
                     | "parenthesized_expression"
                     | "initializer_list"
                     | "compound_literal"
                     | "compound_literal_expression"
-            ) {
+            )
+        };
+        if is_const_kind(self.kind(id)) {
+            return true;
+        }
+        let first = self.node(id).first_child;
+        if first == NONE {
+            return false;
+        }
+        let mut stack = Vec::with_capacity(8);
+        let mut cur = first;
+        while cur != NONE {
+            stack.push(cur);
+            cur = self.node(cur).next_sibling;
+        }
+        while let Some(node) = stack.pop() {
+            if is_const_kind(self.kind(node)) {
                 return true;
             }
-            stack.extend(self.children(node));
+            let mut child = self.node(node).first_child;
+            while child != NONE {
+                stack.push(child);
+                child = self.node(child).next_sibling;
+            }
         }
         false
     }
@@ -3285,6 +3332,32 @@ mod designated_initializer_tests {
     fn a_designated_field_keeps_its_name_and_value() {
         let events = module_events("struct S { int x; };\nstruct S s = { .x = y };\n");
         assert!(events.contains("[\"m\",[[\"n\",\"x\"],[\"n\",\"y\"]]]"), "{events}");
+    }
+
+    #[test]
+    fn a_gnu_colon_designated_field_keeps_its_name_and_value() {
+        let events = module_events("struct S { int x; };\nstruct S s = { x: y };\n");
+        assert!(events.contains("[\"m\",[[\"n\",\"x\"],[\"n\",\"y\"]]]"), "{events}");
+    }
+
+    #[test]
+    fn a_gnu_elvis_conditional_keeps_both_calls() {
+        let source = "int f(int x) { return first(x) ?: second(x); }\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::C).expect("a C tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::C);
+        let calls: Vec<&str> = facts.symbols.iter().flat_map(|s| s.calls.iter()).map(|c| c.path.as_str()).collect();
+        assert!(calls.contains(&"first"), "{calls:?}");
+        assert!(calls.contains(&"second"), "{calls:?}");
+    }
+
+    #[test]
+    fn an_ifdef_call_inside_parens_keeps_both_calls() {
+        let source = "int f(int x) {\n  if (\n#if A\n    first(x)\n#else\n    second(x)\n#endif\n  ) return 1;\n  return 0;\n}\n";
+        let tree = deep_integration::parse_file(source.as_bytes(), Lang::C).expect("a C tree");
+        let facts = extract(source.as_bytes(), &tree, Lang::C);
+        let calls: Vec<&str> = facts.symbols.iter().flat_map(|s| s.calls.iter()).map(|c| c.path.as_str()).collect();
+        assert!(calls.contains(&"first"), "{calls:?}");
+        assert!(calls.contains(&"second"), "{calls:?}");
     }
 
     /// A number is a value the one-pass reader writes nothing for, so the
