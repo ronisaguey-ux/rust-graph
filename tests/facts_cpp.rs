@@ -377,3 +377,76 @@ CALL_CC(fast) void enqueue_job(Job *job);
 "##;
     both("stdlib_c_constructs.h", c_body, &[]);
 }
+
+/// Angle-bracket project includes (`#include <pkg/detail/helper.hpp>`) are
+/// extracted as C++ imports and resolved across files by both readers, while
+/// bare standard library and single-name system headers are ignored.
+#[test]
+fn angle_bracket_project_includes_resolve_in_cpp() {
+    let name = format!("rg-cpp-angle-inc-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    let inc = dir.join("include").join("pkg").join("detail");
+    std::fs::create_dir_all(&inc).expect("temp include dir");
+    std::fs::write(inc.join("helper.hpp"), "int compute_answer(int x) { return x + 1; }\n").expect("write header");
+    let main_cpp = r##"#include <vector>
+#include <cstdint>
+#include <stdio.h>
+#include <pkg/detail/helper.hpp> /* not <pkg/detail/fake.hpp> */
+
+int run(int n) {
+    return compute_answer(n);
+}
+"##;
+    std::fs::write(dir.join("main.cpp"), main_cpp).expect("write main.cpp");
+
+    for reader in [None, Some("--lexer"), Some("--deep")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+            .args(["build", dir.to_str().expect("UTF-8 path"), "--no-cache", "--stdout"])
+            .args(reader)
+            .env("RG_AUDIT", "1")
+            .output()
+            .expect("binary runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let graph = String::from_utf8(out.stdout).expect("UTF-8 output");
+        if reader.is_none() {
+            assert!(graph.contains(r#""fallbacks":0"#), "angle includes fell back:\n{graph}");
+        }
+        assert!(
+            graph.contains(r#""module":"pkg/detail/helper.hpp""#)
+                && graph.contains(r#""target":"include/pkg/detail/helper.hpp""#),
+            "{reader:?}: missing resolved angle-bracket import:\n{graph}"
+        );
+        assert!(
+            graph.contains(r#""callee":"include/pkg/detail/helper.hpp:compute_answer""#),
+            "{reader:?}: missing cross-file call via angle-bracket include:\n{graph}"
+        );
+        for excluded in [r#""module":"vector""#, r#""module":"cstdint""#, r#""module":"stdio.h""#, "fake.hpp"] {
+            assert!(!graph.contains(excluded), "{reader:?}: unexpected import {excluded}:\n{graph}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+/// Member and free operator overloads resolve through the cached operator and
+/// variable-type indices without falling back.
+#[test]
+fn operator_overloads_resolve_for_typed_variables() {
+    let body = r##"struct Vec2 {
+    int x;
+    int operator[](int idx) const { return idx; }
+    int operator()(int scale) const { return x * scale; }
+};
+Vec2 operator+(const Vec2 &a, const Vec2 &b) { return a; }
+
+int use_vec(Vec2 v, Vec2 w) {
+    Vec2 sum = v + w;
+    return sum[0] + sum(2);
+}
+"##;
+    let audited = build("ops_cache.cpp", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "ops_cache.cpp fell back:\n{audited}");
+    let deep = build("ops_cache.cpp", body, Some("--deep"));
+    for fact in [r#"["operator+",9"#, r#"["Vec2.operator[]",10"#, r#"["Vec2.operator()",10"#] {
+        assert!(deep.contains(fact), "--deep missing {fact} in:\n{deep}");
+    }
+}
