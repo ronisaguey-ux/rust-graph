@@ -3,11 +3,11 @@
 //! What the tree means is in `src/parser/groovy_record.rs`, for both readers.
 
 use super::*;
-use crate::parser::d_tree::{name, Expr, Node, Routine, Try, Type};
+use crate::parser::d_tree::{name, Expr, Node, Try, Type};
 use crate::parser::fortran::MAX_DEPTH;
 use crate::parser::groovy_record::Writer;
 use crate::parser::groovy_tree::{
-    annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, marked, reference, text_of, trailed,
+    annotation, bare, checked, closure, commanded, created, import, interpolated, item, kind, marked, method, reference, text_of, trailed,
 };
 
 impl Walker<'_> {
@@ -24,6 +24,12 @@ impl Walker<'_> {
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a sum may have any length.
     fn g_expression(&self, id: u32, depth: u32) -> Expr {
+        if !matches!(
+            self.kind(id),
+            "assignment" | "pair" | "binary" | "conditional" | "update" | "member" | "call" | "index" | "linked_call"
+        ) {
+            return self.g_operand(id, depth);
+        }
         let mut chain = Vec::new();
         let mut at = id;
         while matches!(
@@ -177,20 +183,59 @@ impl Walker<'_> {
             "key" | "declared_name" => return Expr::declared(bare(self.text(id)), line),
             "constant" | "string" | "package_declaration" => return Expr::new(Node::Constant, line, end),
             "import_declaration" => return Expr::new(import(self.text(id)), line, end),
+            "block" => return Expr::new(Node::Body(self.g_children_items(id, depth)), line, end),
+            "expression_statement" => return Expr::list(self.g_children_items(id, depth), true, line, end),
+            "parenthesized_expression" => return Expr::list(self.g_children_items(id, depth), false, line, end),
+            "list" => return Expr::new(Node::Merge(self.g_children_items(id, depth)), line, end),
+            "gstring" => return Expr::new(Node::Merge(self.g_pieces_of(id, depth)), line, end),
+            "case_label" | "default_label" => return Expr::new(Node::Case(self.g_children_items(id, depth)), line, end),
+            "throw_statement" | "assert_statement" => return Expr::new(checked(self.g_children_items(id, depth), line, end), line, end),
+            "return_statement" => {
+                let items = self.g_children_items(id, depth);
+                let node = if items.is_empty() {
+                    Node::Return(None)
+                } else {
+                    let at = items[0].line;
+                    Node::Return(Some(Box::new(Expr::list(items, false, at, end))))
+                };
+                return Expr::new(node, line, end);
+            }
+            "declaration" => {
+                let first_child = self.node(id).first_child;
+                let first = if first_child != NONE { self.text(first_child) } else { &b""[..] };
+                let mut last = id;
+                let mut child = first_child;
+                while child != NONE {
+                    last = child;
+                    child = self.node(child).next_sibling;
+                }
+                return Expr::typed(kind(first, line), self.text(last), self.line(last));
+            }
+            "unary" => {
+                let first_child = self.node(id).first_child;
+                let first = if first_child != NONE { self.text(first_child) } else { &b""[..] };
+                let mut last_val = NONE;
+                let mut child = first_child;
+                while child != NONE {
+                    if self.g_is_value(child) {
+                        last_val = child;
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                return if last_val == NONE {
+                    Expr::nothing(line, end)
+                } else {
+                    marked(self.g_nested(last_val, depth), first, line, end)
+                };
+            }
             _ => {}
         }
         let parts = self.children(id);
-        let items = || self.g_items(&parts, depth);
         let body = || self.g_body(&parts, depth);
         let inside = |kind: &str| self.g_inside(&parts, kind, depth);
         let first = parts.first().map_or(&b""[..], |first| self.text(*first));
         let node = match node_kind {
-            "unary" => return items().pop().map_or_else(|| Expr::nothing(line, end), |inner| marked(inner, first, line, end)),
-            "declaration" => {
-                let name = parts.last().map_or(id, |name| *name);
-                return Expr::typed(kind(first, line), self.text(name), self.line(name));
-            }
-            "method_declaration" => self.g_routine(&parts, depth),
+            "method_declaration" => return self.g_routine(&parts, line, end, depth),
             "enum_constant" => return item(inside("call_arguments").unwrap_or_default(), inside("class_body"), line, end),
             "command" => return self.g_command(None, &parts, depth),
             "creation" => match inside("list") {
@@ -209,15 +254,11 @@ impl Walker<'_> {
                 };
                 return closure(params, self.g_items(rest, depth), line, end);
             }
-            "gstring" => Node::Merge(self.g_pieces(&parts, depth)),
             "switch_statement" => {
                 let at = self.g_find(&parts, "block").map_or((line, line), |block| (self.line(block), self.end_line(block)));
                 let body = Expr::body(inside("block").unwrap_or_default(), at.0, at.1);
                 Expr::switched(self.g_test(&parts, depth), body, line, end)
             }
-            "parenthesized_expression" => return Expr::list(items(), false, line, end),
-            "expression_statement" => return Expr::list(items(), true, line, end),
-            "list" => Node::Merge(items()),
             "annotation" => return annotation(first, inside("given_arguments"), line, end),
             "class_declaration" => {
                 let name = self.g_find(&parts, "declared_name").map(|name| text_of(self.text(name)));
@@ -225,7 +266,6 @@ impl Walker<'_> {
                 let bases = bases.filter(|base| self.kind(*base) == "type").map(|base| kind(self.text(base), self.line(base)));
                 Node::Type(Box::new(Type { name, bases: bases.collect(), body: inside("class_body").unwrap_or_default() }))
             }
-            "block" => Node::Body(items()),
             "if_statement" => self.g_branches(id, depth),
             "while_statement" => Node::While(Box::new(self.g_test(&parts, depth)), Box::new(body())),
             "do_statement" => Expr::repeated(body(), self.g_find(&parts, "head").map(|_| self.g_test(&parts, depth)), line),
@@ -234,7 +274,6 @@ impl Walker<'_> {
                 let of = Expr::new(Node::Merge(vec![self.g_test(&parts, depth)]), line, line);
                 Node::Body(vec![of, body()])
             }
-            "case_label" | "default_label" => Node::Case(items()),
             "try_statement" => {
                 let node = self.g_attempt(&parts, depth);
                 match inside("head") {
@@ -245,14 +284,6 @@ impl Walker<'_> {
                     _ => node,
                 }
             }
-            "return_statement" => match items() {
-                items if items.is_empty() => Node::Return(None),
-                items => {
-                    let at = items[0].line;
-                    Node::Return(Some(Box::new(Expr::list(items, false, at, end))))
-                }
-            },
-            "throw_statement" | "assert_statement" => checked(items(), line, end),
             _ => Node::Constant,
         };
         Expr::new(node, line, end)
@@ -265,39 +296,47 @@ impl Walker<'_> {
         let (at, word) = (self.line(*word), self.text(*word));
         let mut left = left.map_or_else(|| Expr::new(name(word), at, at), |left| Expr::member(left, word, at));
         for part in rest.iter().copied() {
-            let (inner, end) = (self.children(part), self.end_line(part));
+            let end = self.end_line(part);
             left = match self.kind(part) {
-                "command_arguments" => commanded(left, self.g_items(&inner, depth), end),
-                "call_arguments" => Expr::call(left, self.g_items(&inner, depth), end),
+                "command_arguments" => commanded(left, self.g_children_items(part, depth), end),
+                "call_arguments" => Expr::call(left, self.g_children_items(part, depth), end),
                 "closure" | "closure_with_parameters" => trailed(left, self.g_nested(part, depth)),
-                "command_link" => self.g_command(Some(left), &inner, depth),
+                "command_link" => self.g_command(Some(left), &self.children(part), depth),
                 _ => left,
             };
         }
         left
     }
 
-    /// The code in a string.
-    fn g_pieces(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        let piece = |part: &u32| match self.kind(*part) {
-            "reference" => Some(reference(self.text(*part), self.line(*part))),
-            "interpolation" => Some(interpolated(self.g_children_items(*part, depth), self.line(*part), self.end_line(*part))),
-            _ => None,
-        };
-        parts.iter().filter_map(piece).collect()
+    /// The code in a string, walked without allocating an intermediate child list.
+    fn g_pieces_of(&self, parent: u32, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            match self.kind(child) {
+                "reference" => out.push(reference(self.text(child), self.line(child))),
+                "interpolation" => out.push(interpolated(self.g_children_items(child, depth), self.line(child), self.end_line(child))),
+                _ => {}
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
     }
 
     fn g_attempt(&self, parts: &[u32], depth: u32) -> Node {
         let mut found = Try { body: self.g_body(parts, depth), handlers: Vec::new(), last: None };
         for part in parts.iter().copied() {
-            let inner = self.children(part);
             match self.kind(part) {
                 "catch_clause" => {
+                    let inner = self.children(part);
                     let mut names = Vec::new();
                     self.g_inside(&inner, "head", depth).unwrap_or_default().iter().for_each(|item| item.names(&mut names));
                     found.handlers.push((names.pop(), self.g_body(&inner, depth)));
                 }
-                "finally_clause" => found.last = Some(self.g_body(&inner, depth)),
+                "finally_clause" => {
+                    let inner = self.children(part);
+                    found.last = Some(self.g_body(&inner, depth));
+                }
                 _ => {}
             }
         }
@@ -305,11 +344,11 @@ impl Walker<'_> {
     }
 
     /// `void f(int a) { ... }`
-    fn g_routine(&self, parts: &[u32], depth: u32) -> Node {
+    fn g_routine(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
         let name = self.g_find(parts, "method_name").map(|name| text_of(self.text(name)));
         let body = self.g_find(parts, "block").map(|block| self.g_nested(block, depth));
-        let silent = self.g_find(parts, "type").is_some_and(|of| self.text(of) == b"void");
+        let of = self.g_find(parts, "type").map_or(&b""[..], |of| self.text(of));
         let params = self.g_inside(parts, "parameters", depth).unwrap_or_default();
-        Node::Routine(Box::new(Routine { name, params, body: body.into_iter().collect(), silent }))
+        method(name, of, params, body, line, end)
     }
 }
