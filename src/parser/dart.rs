@@ -44,7 +44,7 @@ fn power(level: Level) -> u8 {
 
 struct Reader<'a> {
     src: &'a [u8],
-    toks: Vec<(Token, u32)>,
+    toks: Vec<(Token, u32, u32)>,
     at: usize,
     depth: u32,
     /// The last line read.
@@ -53,12 +53,16 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_dart(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
+        let raw = cut(self.src);
+        let mut toks = Vec::with_capacity(raw.len() / 2);
+        let mut line = 1u32;
+        for token in raw {
+            let newlines = self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            let end_line = line + newlines;
             if !matches!(token.class, Class::Blank | Class::Comment) {
-                toks.push((token, line));
+                toks.push((token, line, end_line));
             }
-            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            line = end_line;
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
@@ -74,24 +78,26 @@ impl Parser<'_> {
 
 impl<'a> Reader<'a> {
     fn class(&self) -> Option<Class> {
-        self.toks.get(self.at).map(|(token, _)| token.class)
+        self.toks.get(self.at).map(|(token, _, _)| token.class)
     }
 
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |(token, _)| &self.src[token.start..token.end])
+        self.toks.get(self.at).map_or(b"", |(token, _, _)| &self.src[token.start..token.end])
     }
 
     fn here(&self) -> u32 {
-        self.toks.get(self.at).map_or(self.line, |(_, line)| *line)
+        self.toks.get(self.at).map_or(self.line, |(_, line, _)| *line)
     }
 
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some((token, _, end_line)) = self.toks.get(self.at) {
+            let text = &self.src[token.start..token.end];
+            self.line = *end_line;
             self.at += 1;
+            text
+        } else {
+            b""
         }
-        text
     }
 
     fn accept(&mut self, class: Class) -> bool {
@@ -215,7 +221,7 @@ impl<'a> Reader<'a> {
             return Expr::nothing(line, line);
         }
         self.depth += 1;
-        let class = |at: usize| self.toks.get(at).map(|(token, _)| token.class);
+        let class = |at: usize| self.toks.get(at).map(|(token, _, _)| token.class);
         let runs = match class(self.at) {
             Some(Class::Routine) => true,
             Some(Class::Type) => {
@@ -334,7 +340,29 @@ impl<'a> Reader<'a> {
     }
 
     fn items(&mut self, bracket: Bracket) -> Vec<Expr> {
-        self.parts(bracket).1.into_iter().flatten().collect()
+        let mut items = Vec::new();
+        if !self.accept(Class::Open(bracket)) {
+            return items;
+        }
+        loop {
+            match self.class() {
+                None | Some(Class::Close(_)) => break,
+                Some(Class::Open(Bracket::Named)) => {
+                    items.extend(self.items(Bracket::Named));
+                    continue;
+                }
+                Some(Class::End | Class::Colon) => {}
+                _ => {
+                    if let Some(item) = self.annotation().or_else(|| self.element()) {
+                        items.push(item);
+                        continue;
+                    }
+                }
+            }
+            self.at += 1;
+        }
+        self.accept(Class::Close(bracket));
+        items
     }
 
     /// A value in a bracket, or an `if` or a `for` that has some.
