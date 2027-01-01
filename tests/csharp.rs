@@ -204,3 +204,89 @@ fn preprocessor_split_branches_keep_facts() {
     ];
     check("preprocessor_split_branches", body, &facts, &[]);
 }
+
+#[test]
+fn linq_tuple_from_and_branch_tail_keep_facts() {
+    let body = r##"class QueryAndBranch
+{
+    object Run(bool ok)
+    {
+        var items = from (int min, int max) pair in Load(1) select Format(pair.min, pair.max);
+        bool enabled =
+#if A
+            CheckA(ok);
+#else
+            CheckB(ok);
+#endif
+        var msg = ok ? Make(2)
+#if A
+            : FallbackA(3);
+#else
+            : FallbackB(4);
+#endif
+        return Combine(items, enabled, msg);
+    }
+
+    int Value()
+#if A
+        => Left(5);
+#else
+        => Right(6);
+#endif
+}
+"##;
+    let facts = [
+        r#"["Load","#,
+        r#"["Format","#,
+        r#"["CheckA","#,
+        r#"["CheckB","#,
+        r#"["FallbackA","#,
+        r#"["FallbackB","#,
+        r#"["Left","#,
+        r#"["Right","#,
+    ];
+    check("linq_tuple_and_branch_tail", body, &facts, &[r#"["from""#]);
+}
+
+#[test]
+fn interpolated_strings_keep_simple_and_complex_holes() {
+    let body = r##"class Strings
+{
+    string Render(int count, User user)
+    {
+        var a = $"count={count}, name={user.Name,10:G}";
+        var b = $"computed={Format(count + 1)} and {user.Id}";
+        return Join(a, b);
+    }
+}
+"##;
+    let facts = [
+        r#"["n","count"]"#,
+        r#"["n","user.Name"]"#,
+        r#"["Format","#,
+        r#"["n","user.Id"]"#,
+        r#"["Join","#,
+    ];
+    check("interpolated_holes", body, &facts, &[]);
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[test]
+fn long_line_with_block_lambda_stays_deep() {
+    let long_literal = "x".repeat(17_000);
+    let body = format!(
+        "class Big\n{{\n    const string Data = \"{long_literal}\";\n    void Run()\n    {{\n        Apply(x => {{ Handle(x); }});\n    }}\n}}\n"
+    );
+    let dir = std::env::temp_dir().join(format!("rg-csharp-{}-long-line-deep", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("a.cs"), &body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .env("RG_AUDIT", "1")
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "auto build ends with {}", out.status);
+    let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
+    assert!(stderr.contains("1 deep, 0 lexer"), "expected deep parser, got:\n{stderr}");
+}
