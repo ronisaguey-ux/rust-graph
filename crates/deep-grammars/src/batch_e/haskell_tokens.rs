@@ -196,6 +196,24 @@ impl Default for Cutter {
 }
 
 impl Cutter {
+    /// Resets the cutter for a new file while reusing its frame and queue buffers.
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.frames.push(Frame::new(Bracket::Block, Mode::File, 0, b""));
+        self.queue.clear();
+        self.opening = None;
+        self.braced = None;
+        self.header = false;
+        self.released = false;
+        self.last = Class::Semicolon;
+        self.operand = false;
+        self.spaced = true;
+        self.lambda = false;
+        self.column = 1;
+        self.style = Style::Plain;
+        self.extensions = Extensions::default();
+    }
+
     /// The token at `start`, which is where the last one ended.
     pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
         if let Some(class) = self.queue.pop_front() {
@@ -701,5 +719,32 @@ impl Cutter {
             }
             self.shut();
         }
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    fn lex_all(cutter: &mut Cutter, src: &[u8]) -> Vec<(Class, usize, usize)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < src.len() || cutter.owes() > 0 {
+            let (class, end) = cutter.next(src, start);
+            out.push((class, start, end));
+            start = end;
+        }
+        out
+    }
+
+    #[test]
+    fn reset_matches_default_cutter() {
+        let first = b"{-# LANGUAGE TemplateHaskell, Arrows #-}\nmodule A where\nf x = do\n  let y = x { a = 1 }\n  case y of\n    Just z -> z\n";
+        let second = b"module B where\ndata R = R { rVal :: Int }\ng r = rVal r\n";
+        let mut reused = Cutter::default();
+        let _ = lex_all(&mut reused, first);
+        reused.reset();
+        let mut fresh = Cutter::default();
+        assert_eq!(lex_all(&mut reused, second), lex_all(&mut fresh, second));
     }
 }
