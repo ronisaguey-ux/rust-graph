@@ -460,3 +460,140 @@ end
 {graph}");
     holds(&graph, &[r#""name":"build""#]);
 }
+
+/// The symbols, imports, edges and flows one reader writes for a multi-file tree.
+fn build_tree(name: &str, files: &[(&str, &str)], reader: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("rg-crystal-tree-{}-{name}{reader}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, body) in files {
+        let full = dir.join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("parent directory");
+        }
+        std::fs::write(&full, body).expect("sample written");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", reader, "--stdout"])
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{reader} ends with {}", out.status);
+    let graph = String::from_utf8(out.stdout).expect("UTF-8 output");
+    let rows = ["\"id\":", "\"module\":", "\"caller\":", "\"events\":"];
+    let kept: Vec<&str> = graph.lines().filter(|line| rows.iter().any(|row| line.contains(row))).collect();
+    kept.join("\n")
+}
+
+#[track_caller]
+fn record_tree(name: &str, files: &[(&str, &str)]) -> String {
+    let mut records: Vec<String> = readers().iter().map(|reader| build_tree(name, files, reader)).collect();
+    assert!(records.windows(2).all(|pair| pair[0] == pair[1]), "the readers differ:\n{}", records.join("\n\n"));
+    records.swap_remove(0)
+}
+
+#[test]
+fn require_resolves_relative_directory_index_and_src_root() {
+    let graph = record_tree(
+        "requires",
+        &[
+            ("src/json.cr", "module JSON\n  def self.parse(s)\n    s\n  end\nend\n"),
+            ("src/log/json.cr", "module Log\n  def self.parse(s)\n    s\n  end\nend\n"),
+            ("src/sub/dir/dir.cr", "class DirItem\nend\n"),
+            ("src/sub/helper.cr", "class Helper\nend\n"),
+            (
+                "src/sub/app.cr",
+                "require \"./helper\"\nrequire \"./dir\"\nrequire \"json\"\nrequire \"./dir/*\"\n",
+            ),
+        ],
+    );
+    holds(
+        &graph,
+        &[
+            r#""module":"./helper","name":"","alias":"helper","star":true,"target":"src/sub/helper.cr""#,
+            r#""module":"./dir","name":"","alias":"dir","star":true,"target":"src/sub/dir/dir.cr""#,
+            r#""module":"json","name":"","alias":"json","star":true,"target":"src/json.cr""#,
+            r#""module":"./dir/*","name":"","alias":"*","star":true,"target":null"#,
+        ],
+    );
+}
+
+#[test]
+fn cross_file_constructors_super_mixins_and_typed_receivers() {
+    let graph = record_tree(
+        "resolve",
+        &[
+            (
+                "src/base.cr",
+                r##"module Loggable
+  def log
+    1
+  end
+end
+
+class Base
+  def initialize
+  end
+
+  def greet
+    2
+  end
+end
+"##,
+            ),
+            (
+                "src/client.cr",
+                r##"require "./base"
+
+class Client < Base
+  include Loggable
+
+  def initialize(@name : String)
+    super()
+  end
+
+  def run
+    log
+  end
+end
+"##,
+            ),
+            (
+                "src/app.cr",
+                r##"require "./client"
+
+class Runner
+  getter client : Client
+
+  def initialize(@client : Client)
+  end
+
+  def go(other : Client?, ambiguous : Client | Base)
+    @client.run()
+    other.greet()
+    c = Client.new("a")
+    c.run()
+    Client.new("b").greet
+    ambiguous.greet()
+  end
+end
+"##,
+            ),
+        ],
+    );
+    holds(
+        &graph,
+        &[
+            r#""caller":"src/client.cr:Client.initialize","callee":"src/base.cr:Base.initialize","line":7,"kind":"call","tag":"EXTRACTED","strategy":"super""#,
+            r#""caller":"src/client.cr:Client.run","callee":"src/base.cr:Loggable.log","line":11,"kind":"call","tag":"INFERRED","strategy":"same-class""#,
+            r#""caller":"src/app.cr:Runner.go","callee":"src/client.cr:Client.run","line":10,"kind":"call","tag":"INFERRED","strategy":"typed-variable""#,
+            r#""caller":"src/app.cr:Runner.go","callee":"src/base.cr:Base.greet","line":11,"kind":"call","tag":"INFERRED","strategy":"typed-variable""#,
+            r#""caller":"src/app.cr:Runner.go","callee":"src/client.cr:Client.initialize","line":12,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#,
+            r#""caller":"src/app.cr:Runner.go","callee":"src/client.cr:Client.run","line":13,"kind":"call","tag":"INFERRED","strategy":"typed-variable""#,
+            r#""caller":"src/app.cr:Runner.go","callee":"src/base.cr:Base.greet","line":14,"kind":"call","tag":"INFERRED","strategy":"receiver-call""#,
+        ],
+    );
+    assert!(
+        !graph.contains(r#""caller":"src/app.cr:Runner.go","callee":"src/base.cr:Base.greet","line":15"#),
+        "ambiguous union type should not resolve:\n{graph}"
+    );
+}
