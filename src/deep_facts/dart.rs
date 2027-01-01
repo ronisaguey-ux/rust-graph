@@ -15,7 +15,7 @@ impl Walker<'_> {
     pub(crate) fn run_dart(&mut self) {
         let line = self.line_starts.len() as u32;
         if !self.nodes.is_empty() {
-            let items = self.dart_items(&self.children(self.stack[0].node), 0);
+            let items = self.dart_items_of(self.stack[0].node, 0);
             Writer::write(self, &Expr::body(items, 1, line));
         }
         self.facts.lines = line;
@@ -48,7 +48,7 @@ impl Walker<'_> {
         let (line, end) = (left.line, self.end_line(id));
         let Some(last) = rest.last().copied() else { return left };
         let op = self.text(rest[0]);
-        let inner = || self.dart_items(&self.children(last), depth);
+        let inner = || self.dart_items_of(last, depth);
         match self.kind(id) {
             "assignment" if rest.len() > 1 => assign(op, left, self.dart_nested(last, depth)),
             "pair" if rest.len() > 1 => Expr::pair(left, self.dart_nested(last, depth)),
@@ -76,7 +76,7 @@ impl Walker<'_> {
         let mut steps = Vec::new();
         let mut value = None;
         for (at, part) in parts.iter().copied().enumerate() {
-            let inner = || self.dart_items(&self.children(part), depth);
+            let inner = || self.dart_items_of(part, depth);
             steps.push(match self.kind(part) {
                 "implied_member" => {
                     let word = self.text(part).rsplit(|byte| *byte == b'.').next().unwrap_or_default();
@@ -108,7 +108,7 @@ impl Walker<'_> {
         let mut items = Vec::new();
         for part in parts.iter().copied().filter(|part| self.dart_is_value(*part)) {
             if self.kind(part) == "optional_parameters" && depth < MAX_DEPTH {
-                items.append(&mut self.dart_items(&self.children(part), depth + 1));
+                self.dart_push_children(part, depth + 1, &mut items);
             } else {
                 items.push(self.dart_nested(part, depth));
             }
@@ -116,11 +116,33 @@ impl Walker<'_> {
         items
     }
 
+    /// Direct-child version of `dart_items` that walks `first_child`/`next_sibling`
+    /// without allocating an intermediate `Vec<u32>`.
+    fn dart_items_of(&self, id: u32, depth: u32) -> Vec<Expr> {
+        let mut items = Vec::new();
+        self.dart_push_children(id, depth, &mut items);
+        items
+    }
+
+    fn dart_push_children(&self, id: u32, depth: u32, items: &mut Vec<Expr>) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.dart_is_value(child) {
+                if self.kind(child) == "optional_parameters" && depth < MAX_DEPTH {
+                    self.dart_push_children(child, depth + 1, items);
+                } else {
+                    items.push(self.dart_nested(child, depth));
+                }
+            }
+            child = self.node(child).next_sibling;
+        }
+    }
+
     /// True for all but the words, the operators and the brackets of a shape.
     fn dart_is_value(&self, id: u32) -> bool {
-        matches!(self.kind(id), "identifier" | "key" | "constant" | "declared_name")
+        self.node(id).first_child != NONE
+            || matches!(self.kind(id), "identifier" | "key" | "constant" | "declared_name")
             || (self.kind(id) == "modifier" && self.text(id).starts_with(b"typedef"))
-            || !self.children(id).is_empty()
     }
 
     fn dart_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
@@ -129,7 +151,7 @@ impl Walker<'_> {
 
     /// The items of the bracket `kind` among `parts`, if it is there.
     fn dart_inside(&self, parts: &[u32], kind: &str, depth: u32) -> Option<Vec<Expr>> {
-        self.dart_find(parts, kind).map(|found| self.dart_items(&self.children(found), depth))
+        self.dart_find(parts, kind).map(|found| self.dart_items_of(found, depth))
     }
 
     /// The last of `parts` if it is a value.
@@ -208,14 +230,21 @@ impl Walker<'_> {
 
     fn dart_operand(&self, id: u32, depth: u32) -> Expr {
         let (line, end) = (self.line(id), self.end_line(id));
+        let node_kind = self.kind(id);
+        match node_kind {
+            "identifier" => return Expr::new(name(self.text(id)), line, end),
+            "key" | "declared_name" => return declared(self.text(id), line),
+            "constant" => return Expr::new(Node::Constant, line, end),
+            "import_directive" | "part_directive" | "library_directive" => return Expr::new(directive(self.text(id)), line, end),
+            "modifier" => return Expr::new(alias(self.text(id), line).unwrap_or(Node::Constant), line, end),
+            _ => {}
+        }
         let parts = self.children(id);
         let items = || self.dart_items(&parts, depth);
         let inside = |kind: &str| self.dart_inside(&parts, kind, depth);
         let word = |kind: &str| self.dart_find(&parts, kind).map(|word| self.text(word));
         let first = parts.first().map_or(&b""[..], |first| self.text(*first));
-        let node = match self.kind(id) {
-            "identifier" => name(self.text(id)),
-            "key" | "declared_name" => return declared(self.text(id), line),
+        let node = match node_kind {
             "unary" => return items().pop().map_or_else(|| Expr::nothing(line, end), |inner| inner.marked(first, line, end)),
             "declaration" => {
                 let name = parts.last().map_or(id, |name| *name);
@@ -293,7 +322,7 @@ impl Walker<'_> {
             let (line, end) = (self.line(part), self.end_line(part));
             match self.kind(part) {
                 "reference" => found.push(reference(self.text(part), line)),
-                "interpolation" => found.push(interpolated(self.dart_items(&self.children(part), depth), line, end)),
+                "interpolation" => found.push(interpolated(self.dart_items_of(part, depth), line, end)),
                 _ => {}
             }
         }
