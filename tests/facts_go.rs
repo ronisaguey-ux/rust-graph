@@ -374,3 +374,122 @@ fn untyped_composite_literal_in_binary_and_paren_expressions() {
 "#;
     both("untyped_lit_expr", body, &[r#"["append",6"#]);
 }
+
+#[test]
+fn go_local_bindings_in_generics_headers_closures_and_named_results() {
+    let body = r#"func pick[T any](in, out T, val int, ref *int) (res T, err error) {
+	var first, second int = 1, 2
+	const c1, c2 = 3, 4
+	var (
+		buf   int
+		extra int
+	)
+	for idx, limit := 0, val; idx < limit; idx++ {
+		consume(idx, limit, first, second, c1, c2, buf, extra, ref)
+	}
+	switch v := any(in).(type) {
+	case int:
+		consume(v, out)
+	}
+	run(func() {
+		consume(in, out, res, err, buf)
+	})
+	select {
+	case msg := <-ch:
+		consume(msg)
+	}
+	return res, err
+}
+func mkIface(x int) interface{} { return &x }
+func mkChan(x int) <-chan struct{} {
+	done := make(chan struct{})
+	consume(done, x)
+	return done
+}
+func consume(args ...any) {}
+func run(f func())        {}
+var ch chan int
+"#;
+    both("local_bindings", body, &[r#"["consume",10"#, r#"["run",16"#, r#"["consume",28"#]);
+    let lexer = build("local_bindings", body, Some("--lexer"));
+    let lexer_calls: String = lexer
+        .lines()
+        .filter_map(|line| line.split_once(r#""calls":["#).map(|(_, rest)| rest))
+        .collect();
+    for local in ["in", "out", "val", "ref", "res", "err", "first", "second", "c1", "c2", "buf", "extra", "idx", "limit", "v", "msg", "done"] {
+        assert!(!lexer_calls.contains(&format!(r#"["{local}","#)), "lexer recorded local {local} as a call:\n{lexer_calls}");
+    }
+}
+
+#[test]
+fn go_value_refs_in_range_send_types_and_func_literals() {
+    let body = r#"type Box[T any] struct{ fn func() }
+type Item struct{}
+type Res struct{}
+var grid = [rows][cols]byte{}
+var fns = []func(int) (Res, error){fnA}
+var nodes map[*Item]*Item = map[*Item]*Item{}
+func drive(ch chan func(), items []Item, idx int, x any) {
+	for _, fn := range iterSeq {
+		_ = fn
+	}
+	ch <- fnB
+	box := Box[Item]{fn: fnC}
+	_ = box
+	_ = x.(Item).Run()
+	_ = items[idx].Run()
+	wrap(func() (ok bool, reason string) { return true, "" })
+	mapper := func(xs []int) map[string][]int {
+		for _, n := range xs {
+			_ = n
+		}
+		return nil
+	}
+	gen := func(xs []int) Box[int] {
+		return Box[int]{}
+	}
+	for _, f := range []func() int{
+		func() int { return 1 },
+	} {
+		if err := check(f()); err != nil {
+			consume(err)
+		}
+	}
+	_ = mapper
+	_ = gen
+}
+func scopeOrder() {
+	if ok := check(shared); ok {
+		consume(ok)
+	}
+	shared := 1
+	consume(shared)
+}
+const rows, cols = 2, 2
+var shared int
+func iterSeq(yield func(int, func()) bool) {}
+func fnA(int) (Res, error)                 { return Res{}, nil }
+func fnB()                                 {}
+func fnC()                                 {}
+func wrap(func() (bool, string))           {}
+func check(int) error                      { return nil }
+func consume(any)                          {}
+"#;
+    both(
+        "value_refs_parity",
+        body,
+        &[
+            r#"["fnA",6"#,
+            r#"["iterSeq",9"#,
+            r#"["fnB",12"#,
+            r#"["fnC",13"#,
+            r#"["wrap",17"#,
+            r#"["check",30"#,
+            r#"["shared",38"#,
+        ],
+    );
+    let lexer = build("value_refs_parity", body, Some("--lexer"));
+    for non_call in ["rows", "cols", "Res", "Item", "reason", "xs", "err"] {
+        assert!(!lexer.contains(&format!(r#"["{non_call}","#)), "lexer recorded {non_call} as a call:\n{lexer}");
+    }
+}
