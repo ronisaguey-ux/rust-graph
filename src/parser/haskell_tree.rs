@@ -77,6 +77,9 @@ pub(crate) struct Arm {
 pub(crate) struct Constructor {
     pub name: String,
     pub params: Vec<String>,
+    /// True when `params` are named record fields (`C { f :: T }`), which
+    /// Haskell also declares as top-level selector functions.
+    pub is_record: bool,
     pub line: u32,
 }
 
@@ -395,13 +398,13 @@ impl Expr {
             _ => None,
         });
         if let Some(name) = { infix }.next() {
-            return Some(Constructor { name: name.clone(), params: vec!["_".to_string(); 2], line });
+            return Some(Constructor { name: name.clone(), params: vec!["_".to_string(); 2], is_record: false, line });
         }
-        let (name, params) = match &first.node {
-            Node::Record(base, fields) => (base.named()?, fields.iter().map(|field| field.0.clone()).collect()),
-            _ => (first.named()?, vec!["_".to_string(); items.len() - 1]),
+        let (name, params, is_record) = match &first.node {
+            Node::Record(base, fields) => (base.named()?, fields.iter().map(|field| field.0.clone()).collect(), true),
+            _ => (first.named()?, vec!["_".to_string(); items.len() - 1], false),
         };
-        (!is_variable(name)).then(|| Constructor { name: name.to_string(), params, line })
+        (!is_variable(name)).then(|| Constructor { name: name.to_string(), params, is_record, line })
     }
 
     /// `data`, `newtype`, `type`: what is declared, and the ways to make it.
@@ -439,6 +442,18 @@ impl Expr {
         let items = head.plain_type();
         let of = items.iter().skip(1).find_map(Expr::first_type).or_else(|| items.first()?.first_type());
         Expr::new(Node::Instance(of.unwrap_or_default().to_string(), body), line, end)
+    }
+
+    /// True if a pattern binds at least one variable.
+    pub(crate) fn has_declared(&self) -> bool {
+        match &self.node {
+            Node::Name(name) => is_variable(name),
+            Node::Chain(items) | Node::Items(items) => items.iter().any(Expr::has_declared),
+            Node::View(_, pattern) => pattern.has_declared(),
+            Node::As(left, right) => left.has_declared() || right.has_declared(),
+            Node::Record(_, fields) => fields.iter().any(|(_, value)| value.as_ref().map_or(true, Expr::has_declared)),
+            _ => false,
+        }
     }
 
     /// The variables a pattern stores into.

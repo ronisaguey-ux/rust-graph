@@ -7,6 +7,7 @@
 //! `f x` does.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use super::fortran::merged;
 use super::haskell_tree::{is_variable, Arm, Clause, Constructor, Expr, Imported, Node};
@@ -135,7 +136,11 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn bind(&mut self, names: &[String]) {
         for name in names {
-            *self.bound.entry(name.clone()).or_insert(0) += 1;
+            if let Some(count) = self.bound.get_mut(name) {
+                *count += 1;
+            } else {
+                self.bound.insert(name.clone(), 1);
+            }
             self.scope.push(name.clone());
         }
     }
@@ -250,8 +255,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             kind,
         };
         let alias = import.alias.as_ref().unwrap_or(module);
-        let mut imports = Vec::with_capacity(4);
-        imports.push(made("", alias, IMPORT_MODULE));
+        self.sink.facts().imports.push(made("", alias, IMPORT_MODULE));
         let mut open = !import.qualified;
         if let (Some(names), false) = (&import.names, import.hiding) {
             open = false;
@@ -260,20 +264,19 @@ impl<'s, S: Sink> Writer<'s, S> {
                 // `T(..)` does not say what else it brings.
                 open |= all;
                 self.brought.extend(name.iter().filter(|_| all).map(|name| (module.clone(), name.clone())));
-                imports.extend(name.iter().chain(&inner).map(|name| made(name, name, IMPORT_MODULE)));
+                self.sink.facts().imports.extend(name.iter().chain(&inner).map(|name| made(name, name, IMPORT_MODULE)));
                 self.declared.extend(name.into_iter().chain(inner));
             }
         }
         if let (Some(names), true) = (&import.names, import.hiding) {
             let items = if let Node::Items(items) = &names.node { &items[..] } else { &[] };
             for (name, inner, _) in items.iter().map(listed) {
-                imports.extend(name.iter().chain(&inner).map(|name| made(name, alias, IMPORT_HIDE)));
+                self.sink.facts().imports.extend(name.iter().chain(&inner).map(|name| made(name, alias, IMPORT_HIDE)));
             }
         }
         if open {
-            imports.push(made("", alias, IMPORT_STAR));
+            self.sink.facts().imports.push(made("", alias, IMPORT_STAR));
         }
-        self.sink.facts().imports.extend(imports);
     }
 
     /// Other modules can use what was just opened, as part of `of` or by name.
@@ -302,17 +305,30 @@ impl<'s, S: Sink> Writer<'s, S> {
         }
     }
 
-    /// A type, and the functions that make it.
+    /// A type, the functions that make it, and its record field selectors.
     fn data(&mut self, name: &str, constructors: &[Constructor], item: &Expr) {
         if name.is_empty() {
             return;
         }
         self.contain(name, Vec::new(), item.line);
         self.sink.close(item.end);
-        for made in constructors.iter().filter(|made| made.name != name) {
-            self.sink.open_in(made.name.clone(), String::new(), made.params.clone(), made.line);
-            self.expose(&made.name, Some(name));
-            self.sink.close(made.line);
+        let mut seen_fields: Option<HashSet<&str>> = None;
+        for made in constructors {
+            if made.name != name {
+                self.sink.open_in(made.name.clone(), String::new(), made.params.clone(), made.line);
+                self.expose(&made.name, Some(name));
+                self.sink.close(made.line);
+            }
+            if made.is_record {
+                let seen = seen_fields.get_or_insert_with(|| HashSet::with_capacity(made.params.len()));
+                for field in &made.params {
+                    if is_variable(field) && field != "_" && !field.contains('.') && seen.insert(field.as_str()) {
+                        self.sink.open_in(field.clone(), String::new(), vec!["_".to_string()], made.line);
+                        self.expose(field, Some(name));
+                        self.sink.close(made.line);
+                    }
+                }
+            }
         }
     }
 
@@ -443,12 +459,7 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     /// The clauses that `value` is matched against.
     fn choose(&mut self, value: &str, clauses: &[Clause], line: u32, atoms: &mut Vec<String>) {
-        let declared = |clause: &Clause| {
-            let mut names = Vec::new();
-            clause.head.iter().for_each(|head| head.declared(&mut names));
-            names
-        };
-        if clauses.iter().all(|clause| declared(clause).is_empty()) {
+        if clauses.iter().all(|clause| !clause.head.as_ref().is_some_and(Expr::has_declared)) {
             self.effect(value, line);
         }
         for (at, clause) in clauses.iter().enumerate() {
@@ -467,13 +478,15 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     /// Binds the variables of a pattern to what is matched against it.
-    fn matched(&mut self, pattern: &Expr, value: &str) {
+    fn matched(&mut self, pattern: &Expr, value: &str) -> bool {
         let mut names = Vec::new();
         pattern.declared(&mut names);
-        self.bind(&names);
-        if !names.is_empty() {
-            self.assign(&names, value, pattern.line);
+        if names.is_empty() {
+            return false;
         }
+        self.bind(&names);
+        self.assign(&names, value, pattern.line);
+        true
     }
 
     /// The functions that a pattern calls: `(f -> x)`.
@@ -491,8 +504,16 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn assign(&mut self, names: &[String], value: &str, line: u32) {
-        let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-        self.sink.event(&format!("[\"a\",{line},[{}],{value},0]", names.join(",")));
+        let mut buf = String::with_capacity(24 + value.len() + names.len() * 10);
+        let _ = write!(buf, "[\"a\",{line},[");
+        for (at, name) in names.iter().enumerate() {
+            if at > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&quoted(name));
+        }
+        let _ = write!(buf, "],{value},0]");
+        self.sink.event(&buf);
     }
 
     fn store(&mut self, names: &[String], value: &str, line: u32) {
@@ -514,10 +535,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Bind(pattern, value) => {
                 let value = self.merge(value);
                 self.looked(pattern);
-                self.matched(pattern, &value);
-                let mut names = Vec::new();
-                pattern.declared(&mut names);
-                if names.is_empty() {
+                if !self.matched(pattern, &value) {
                     self.effect(&value, expr.line);
                 }
             }
@@ -545,10 +563,17 @@ impl<'s, S: Sink> Writer<'s, S> {
         merged(atoms)
     }
 
+    fn hand_one(&mut self, part: Part, atoms: &mut Vec<String>) {
+        let value = self.part(part);
+        if value != "0" {
+            atoms.push(value);
+        }
+    }
+
     /// Adds the values that a function would be handed, if there were one.
     fn hand(&mut self, given: Vec<Part>, atoms: &mut Vec<String>) {
         for part in given {
-            atoms.extend(Some(self.part(part)).filter(|value| value != "0"));
+            self.hand_one(part, atoms);
         }
     }
 
@@ -646,13 +671,22 @@ impl<'s, S: Sink> Writer<'s, S> {
         }
         let name = if given.is_empty() { base } else { name };
         let receiver = match name.rsplit_once('.') {
-            Some((module, _)) if !module.is_empty() => atom(module),
-            _ => "0".to_string(),
+            Some((module, _)) if !module.is_empty() => Some(atom(module)),
+            _ => None,
         };
         // A call comes before those in what it is handed.
         let index = self.sink.call(name.to_string(), line);
-        let args: Vec<String> = given.into_iter().map(|part| self.part(part)).collect();
-        atoms.push(format!("[\"c\",{index},{receiver},[{}]]", args.join(",")));
+        let recv = receiver.as_deref().unwrap_or("0");
+        let mut buf = String::with_capacity(16 + recv.len() + given.len() * 12);
+        let _ = write!(buf, "[\"c\",{index},{recv},[");
+        for (at, part) in given.into_iter().enumerate() {
+            if at > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&self.part(part));
+        }
+        buf.push_str("]]");
+        atoms.push(buf);
     }
 
     /// A chain that is handed the values `given`. Which operator holds more
@@ -700,7 +734,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                     let before = std::mem::replace(&mut last, Part { items, given: Vec::new() });
                     match hands {
                         true => last.given.push(before),
-                        false => self.hand(vec![before], atoms),
+                        false => self.hand_one(before, atoms),
                     }
                 }
                 given.insert(0, last);
@@ -725,7 +759,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                     let part = Part { items, given: Vec::new() };
                     match handed {
                         true => given.push(part),
-                        false => self.hand(vec![part], atoms),
+                        false => self.hand_one(part, atoms),
                     }
                 }
                 return match parts.get(function) {
@@ -764,7 +798,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             if at > 0 && named(operators[at - 1]) {
                 self.one(operators[at - 1], Vec::new(), atoms);
             }
-            self.hand(vec![side], atoms);
+            self.hand_one(side, atoms);
         }
         self.hand(given, atoms);
     }
