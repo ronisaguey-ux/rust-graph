@@ -1249,7 +1249,8 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         }
         // A psql variable inside a statement: `:'regresslib'`, `:"ident"`, `:dlsuffix`.
         // The interpolation is text substitution, so the quoted forms are a
-        // string / quoted identifier and the bare form a placeholder.
+        // string / quoted identifier and the bare form an identifier (psql
+        // substitutes the variable's text wherever a name can appear).
         b':' if c.peek_at(1) == b'\'' => {
             c.bump();
             if sql_string(c) { STRING } else { BAD_STRING }
@@ -1263,7 +1264,7 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         b':' if c.peek_at(1).is_ascii_alphabetic() || c.peek_at(1) == b'_' => {
             c.bump();
             c.eat_while(lex::is_word_byte);
-            PLACEHOLDER
+            IDENT
         }
         b':' if c.peek_at(1) == b':' => {
             c.bump_n(2);
