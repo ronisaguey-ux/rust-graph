@@ -680,12 +680,28 @@ impl<'a> Walker<'a> {
     /// statement and the event's value carries the body's names too.
     pub(crate) fn go_range_loop(&mut self, id: u32) {
         let mut targets = Vec::new();
+        let mut range_rhs = None;
         if let Some(clause) = self.child_of_kind(id, "range_clause") {
+            let mut saw_assign = false;
+            let mut saw_range = false;
             for child in self.children(clause) {
-                if matches!(self.text_string(child).as_str(), ":=" | "=") {
-                    break;
+                let text = self.text_string(child);
+                if text == "range" {
+                    saw_range = true;
+                    continue;
+                }
+                if matches!(text.as_str(), ":=" | "=") {
+                    saw_assign = true;
+                    continue;
                 }
                 if self.is_layout(child) {
+                    continue;
+                }
+                if saw_range {
+                    range_rhs = Some(child);
+                    break;
+                }
+                if saw_assign {
                     continue;
                 }
                 if self.kind(child) == "expression_list" {
@@ -697,6 +713,16 @@ impl<'a> Walker<'a> {
                 } else if let Some(target) = self.decl_target(child) {
                     targets.push(target);
                 }
+            }
+        }
+        if self.language.name == "go" && self.frame().symbol != 0 {
+            for target in &targets {
+                self.note_local(target);
+            }
+        }
+        if let Some(rhs) = range_rhs {
+            if self.language.name == "go" {
+                self.note_value_refs(rhs);
             }
         }
         // The whole statement, body included: the lexer writes the range clause
@@ -1054,6 +1080,25 @@ impl<'a> Walker<'a> {
             return;
         }
         let Some(equal) = parts.iter().position(|&child| self.kind(child) == "=") else {
+            if self.language.name == "go" && self.frame().symbol != 0 {
+                let mut expect_name = true;
+                for &part in &parts {
+                    if self.is_layout(part) {
+                        continue;
+                    }
+                    let kind = self.kind(part);
+                    if kind == "," {
+                        expect_name = true;
+                    } else if expect_name && kind == "identifier" {
+                        if let Some(name) = self.decl_target(part) {
+                            self.note_local(&name);
+                        }
+                        expect_name = false;
+                    } else {
+                        break;
+                    }
+                }
+            }
             return self.decl_statement(id);
         };
         let line = self.line(id);
@@ -1225,6 +1270,13 @@ impl<'a> Walker<'a> {
             .into_iter()
             .collect::<Vec<_>>();
         let value = self.decl_values(&children[arrow + 1..]);
+        if self.language.name == "go" {
+            for &child in &children[arrow + 1..] {
+                if !self.is_layout(child) {
+                    self.note_value_refs(child);
+                }
+            }
+        }
         let line = self.line(id);
         self.lexer_event(b'a', line, &target, &value, false);
     }
@@ -1368,6 +1420,23 @@ impl<'a> Walker<'a> {
                 .filter(|&c| !self.is_layout(c) && !matches!(self.kind(c), "case" | "default"))
                 .collect();
             if !exprs.is_empty() {
+                if self.language.name == "go" && self.frame().symbol != 0 {
+                    for &expr in &exprs {
+                        if self.kind(expr) == "short_var_declaration" {
+                            for child in self.children(expr) {
+                                if self.node(child).first_child == NONE && self.text(child) == b":=" {
+                                    break;
+                                }
+                                if self.is_layout(child) || self.kind(child) == "," {
+                                    continue;
+                                }
+                                if let Some(target) = self.decl_target(child) {
+                                    self.note_local(&target);
+                                }
+                            }
+                        }
+                    }
+                }
                 let case_line = self.line(exprs[0]);
                 let cv = self.decl_values(&exprs);
                 if !cv.is_empty() && cv != "0" {

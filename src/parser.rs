@@ -4818,6 +4818,142 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the tokens starting at `at` form a Go selector chain ending in
+    /// a call (`arr[i].Method(...)`, `x[k].Field.Call(...)`).
+    fn go_selector_chain_is_call(&self, toks: &[Token], at: Option<usize>, end: usize) -> bool {
+        let Some(mut cur) = at else { return false };
+        if toks[cur].kind != Kind::Op || self.raw(&toks[cur]) != b"." {
+            return false;
+        }
+        while cur < end {
+            if toks[cur].kind == Kind::Newline {
+                cur += 1;
+                continue;
+            }
+            if toks[cur].kind == Kind::Op {
+                match self.raw(&toks[cur]) {
+                    b"." => {
+                        let Some(next) = Self::go_next_sig(toks, cur + 1, end) else { return false };
+                        if toks[next].kind == Kind::Ident {
+                            cur = next + 1;
+                            continue;
+                        }
+                        if toks[next].kind == Kind::Op && self.raw(&toks[next]) == b"(" {
+                            let Some(close) = self.go_match(toks, next, end, b'(', b')') else { return false };
+                            cur = close + 1;
+                            continue;
+                        }
+                        return false;
+                    }
+                    b"[" => {
+                        let Some(close) = self.go_match(toks, cur, end, b'[', b']') else { return false };
+                        cur = close + 1;
+                        continue;
+                    }
+                    b"(" => return true,
+                    _ => return false,
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Skip a Go type expression (such as a `func(...)` return type) starting
+    /// at `at`, returning the first token index after the type.
+    fn go_skip_type(&self, toks: &[Token], at: usize, end: usize) -> usize {
+        let Some(mut cur) = Self::go_next_sig(toks, at, end) else { return end };
+        if toks[cur].kind == Kind::Op && self.raw(&toks[cur]) == b"(" {
+            return self.go_match(toks, cur, end, b'(', b')').map_or(cur + 1, |close| close + 1);
+        }
+        while cur < end {
+            if toks[cur].kind == Kind::Newline {
+                cur += 1;
+                continue;
+            }
+            if toks[cur].kind == Kind::Op {
+                match self.raw(&toks[cur]) {
+                    b"*" | b"<-" => {
+                        cur += 1;
+                        continue;
+                    }
+                    b"[" => {
+                        if let Some(close) = self.go_match(toks, cur, end, b'[', b']') {
+                            cur = close + 1;
+                            continue;
+                        }
+                        return cur;
+                    }
+                    _ => return cur,
+                }
+            }
+            if toks[cur].kind != Kind::Ident {
+                return cur;
+            }
+            match self.raw(&toks[cur]) {
+                b"chan" => {
+                    cur += 1;
+                    continue;
+                }
+                b"map" => {
+                    cur += 1;
+                    if let Some(j) = Self::go_next_sig(toks, cur, end)
+                        .filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"[")
+                    {
+                        if let Some(close) = self.go_match(toks, j, end, b'[', b']') {
+                            cur = close + 1;
+                            continue;
+                        }
+                    }
+                    return cur;
+                }
+                b"struct" | b"interface" => {
+                    cur += 1;
+                    if let Some(j) = Self::go_next_sig(toks, cur, end)
+                        .filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"{")
+                    {
+                        if let Some(close) = self.go_match(toks, j, end, b'{', b'}') {
+                            return close + 1;
+                        }
+                    }
+                    return cur;
+                }
+                b"func" => {
+                    cur += 1;
+                    if let Some(j) = Self::go_next_sig(toks, cur, end)
+                        .filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"(")
+                    {
+                        if let Some(close) = self.go_match(toks, j, end, b'(', b')') {
+                            return self.go_skip_type(toks, close + 1, end);
+                        }
+                    }
+                    return cur;
+                }
+                _ => {
+                    cur += 1;
+                    if let Some(dot) = Self::go_next_sig(toks, cur, end)
+                        .filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b".")
+                    {
+                        if let Some(sel) = Self::go_next_sig(toks, dot + 1, end)
+                            .filter(|&j| toks[j].kind == Kind::Ident)
+                        {
+                            cur = sel + 1;
+                        }
+                    }
+                    if let Some(br) = Self::go_next_sig(toks, cur, end)
+                        .filter(|&j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"[")
+                    {
+                        if let Some(close) = self.go_match(toks, br, end, b'[', b']') {
+                            cur = close + 1;
+                        }
+                    }
+                    return cur;
+                }
+            }
+        }
+        cur
+    }
+
     fn go_scan_tokens(&self, toks: &[Token], start: usize, end: usize, bare: bool, out: &mut Vec<(String, u32)>) {
         let mut at = start;
         while at < end {
@@ -4831,11 +4967,13 @@ impl<'a> Parser<'a> {
                     match self.raw(token) {
                         b"(" => {
                             if let Some(close) = self.go_match(toks, at, end, b'(', b')') {
+                                let prev = Self::go_prev_sig(toks, at, start);
+                                let type_assert = prev.is_some_and(|j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b".");
                                 let next = Self::go_next_sig(toks, close + 1, end);
                                 let call_after = next.is_some_and(|j| toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"(");
-                                // `(chan int)(c)`, `(func() T)(nil)`: a type in
-                                // parentheses in front of an operand is a conversion.
-                                if !call_after {
+                                // `x.(T)` is a type assertion; `(chan int)(c)`, `(func() T)(nil)`
+                                // in front of an operand is a conversion.
+                                if !type_assert && !call_after {
                                     self.go_scan_tokens(toks, at + 1, close, bare, out);
                                 }
                                 at = close + 1;
@@ -4844,13 +4982,28 @@ impl<'a> Parser<'a> {
                         }
                         b"[" => {
                             if let Some(close) = self.go_match(toks, at, end, b'[', b']') {
-                                let prev = Self::go_prev_sig(toks, at, start);
+                                let mut head = at;
+                                while let Some(p) = Self::go_prev_sig(toks, head, start) {
+                                    if toks[p].kind == Kind::Op && self.raw(&toks[p]) == b"]" {
+                                        if let Some(open) = self.go_group_open(toks, p) {
+                                            if open >= start {
+                                                head = open;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                                let prev = Self::go_prev_sig(toks, head, start);
                                 let value_before = prev.is_some_and(|j| {
                                     let p = &toks[j];
-                                    matches!(p.kind, Kind::Ident | Kind::Str | Kind::Num)
-                                        || (p.kind == Kind::Op && matches!(self.raw(p), b")" | b"]" | b"}"))
+                                    (p.kind == Kind::Ident && !Self::go_is_keyword(&self.text(p)))
+                                        || matches!(p.kind, Kind::Str | Kind::Num)
+                                        || (p.kind == Kind::Op && matches!(self.raw(p), b")" | b"}"))
                                 });
-                                if value_before {
+                                let after = Self::go_next_sig(toks, close + 1, end);
+                                let method_receiver = value_before && self.go_selector_chain_is_call(toks, after, end);
+                                if value_before && !method_receiver {
                                     self.go_scan_tokens(toks, at + 1, close, bare, out);
                                 }
                                 at = close + 1;
@@ -4902,18 +5055,15 @@ impl<'a> Parser<'a> {
                         cursor = close + 1;
                     }
                 }
-                if !type_context {
-                    while cursor < end {
-                        if toks[cursor].kind == Kind::Op && self.raw(&toks[cursor]) == b"{" {
-                            if let Some(close) = self.go_match(toks, cursor, end, b'{', b'}') {
-                                cursor = close + 1;
-                            }
-                            break;
+                // Skip optional return type `(R1, R2)` or `R` before `{` or `Kind::Lambda`.
+                cursor = self.go_skip_type(toks, cursor, end);
+                if let Some(j) = Self::go_next_sig(toks, cursor, end) {
+                    if toks[j].kind == Kind::Lambda {
+                        cursor = j + 1;
+                    } else if !type_context && toks[j].kind == Kind::Op && self.raw(&toks[j]) == b"{" {
+                        if let Some(close) = self.go_match(toks, j, end, b'{', b'}') {
+                            cursor = close + 1;
                         }
-                        if toks[cursor].kind == Kind::Op && matches!(self.raw(&toks[cursor]), b")" | b",") {
-                            break;
-                        }
-                        cursor += 1;
                     }
                 }
                 at = cursor;
@@ -4958,8 +5108,8 @@ impl<'a> Parser<'a> {
             if let Some(j) = next.map(|j| &toks[j]).filter(|t| t.kind == Kind::Op && self.raw(t) == b"[").map(|_| next.unwrap()) {
                 if let Some(close) = self.go_match(toks, j, end, b'[', b']') {
                     let after = Self::go_next_sig(toks, close + 1, end);
-                    let generic_call = after.is_some_and(|k| toks[k].kind == Kind::Op && self.raw(&toks[k]) == b"(");
-                    if generic_call {
+                    let after_op = after.and_then(|k| (toks[k].kind == Kind::Op).then_some(self.raw(&toks[k])));
+                    if after_op == Some(b"(") {
                         if let Some(k) = after {
                             if let Some(pclose) = self.go_match(toks, k, end, b'(', b')') {
                                 self.go_scan_tokens(toks, k + 1, pclose, true, out);
@@ -4967,8 +5117,17 @@ impl<'a> Parser<'a> {
                                 continue;
                             }
                         }
+                    } else if after_op == Some(b"{") {
+                        // `T[A, B]{...}`: generic composite literal type head.
+                        at = close + 1;
+                        continue;
+                    } else if self.go_selector_chain_is_call(toks, after, end) {
+                        // `arr[i].Method(...)`: receiver of a method call.
+                        at = close + 1;
+                        continue;
                     } else {
-                        if bare && !prev_op.is_some_and(|t| self.raw(t) == b".") && !next_op.is_some_and(|t| self.raw(t) == b".") {
+                        let after_is_dot = after_op == Some(b".");
+                        if bare && !prev_op.is_some_and(|t| self.raw(t) == b".") && !after_is_dot {
                             out.push((word.clone(), token.line));
                         }
                         self.go_scan_tokens(toks, j + 1, close, bare, out);
@@ -5014,7 +5173,7 @@ impl<'a> Parser<'a> {
     /// expressions and parenthesised subexpressions. The target's own name is
     /// bound, not read.
     fn go_target_lhs_calls(&mut self, lhs: &[Token]) {
-        if self.lang.tag != "GO" {
+        if self.lang.tag != "GO" || matches!(self.word_at(lhs, 0).as_deref(), Some("var" | "const")) {
             return;
         }
         let mut at = 0usize;
