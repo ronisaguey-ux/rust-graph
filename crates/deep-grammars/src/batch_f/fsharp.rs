@@ -59,6 +59,7 @@ rust_graph_deep::grammar! { FSHARP {
         MINUS = "-",
         STAR = "*",
         PREFIX_OP = "prefix_operator",
+        AMP = "amp",
         OP = "operator",
         UNDERSCORE = "_",
         IDENT = "identifier",
@@ -125,15 +126,16 @@ rust_graph_deep::grammar! { FSHARP {
         module_declaration
         | namespace_declaration
         | open_declaration
-        | let_binding
+        | &("and" TYPE_VAR) type_declaration
+        | &(KW_MOD* ("let" | "and")) let_binding
         | type_declaration
         | &(["modifier"] "val") val_declaration
+        | &(KW_MOD* "do") do_statement
         | member_declaration
         | inherit_declaration
         | interface_declaration
         | exception_declaration
         | extern_declaration
-        | do_statement
         | &(KW_ACCESS* "new" parenthesized_pattern) new_constructor
         | expression_statement,
 
@@ -142,7 +144,8 @@ rust_graph_deep::grammar! { FSHARP {
     _continuation_line:
         bar_clause
         | ("." _dot_tail [_expression] [NEWLINE])
-        | (OP | "*" | "=" | "<" | ">" | ":" | "as") _expression [NEWLINE]
+        | ("=" [_expression] [NEWLINE])
+        | (OP | "*" | "<" | ">" | ":" | "as") _expression [NEWLINE]
         | ("," [_expression] [NEWLINE])
         | ("elif" _body _opt_nl_then _body)
         | ("else" _body)
@@ -150,12 +153,12 @@ rust_graph_deep::grammar! { FSHARP {
         | ("with" [NEWLINE])
         | ("finally" _body)
         | ("in" _body)
-        | ("when" _expression ["->" clause_body] [NEWLINE])
+        | ("when" _body ["->" clause_body] [NEWLINE])
         | ("->" clause_body)
-        | ("of" _union_payload [NEWLINE])
+        | ("of" (NEWLINE type_sig_block | _union_payload [NEWLINE]))
         | ("end" [NEWLINE]),
 
-    bar_clause: "|" [_pattern_or ["when" _expression] ["->" clause_body | "of" _union_payload [NEWLINE]]] [NEWLINE],
+    bar_clause: "|" [_pattern_or ["when" _body] ["->" clause_body | "of" (NEWLINE type_sig_block | _union_payload [NEWLINE])]] [NEWLINE],
 
     _modifier: KW_MOD | KW_MUTABLE | KW_ACCESS,
 
@@ -164,18 +167,19 @@ rust_graph_deep::grammar! { FSHARP {
     open_declaration: "open" ["type"] qualified_name NEWLINE,
     qualified_name: IDENT ("." IDENT)*,
 
-    let_binding: ("let" | "and") _modifier* binding_pattern [":" _type] ("=" let_body | NEWLINE),
+    let_binding: KW_MOD* ("let" | "and") _modifier* binding_pattern [":" _type] ("=" let_body | NEWLINE),
     binding_pattern: _binding_head [type_parameters] _argument_pattern* ["as" IDENT] ("," _argument_pattern+)*,
     _binding_head:
         IDENT
         | UNDERSCORE
         | "struct" parenthesized_pattern
+        | &(paren_op) paren_op
         | parenthesized_pattern
         | list_literal
         | array_literal
         | record_expression,
     _argument_pattern:
-        [PREFIX_OP] IDENT [OP _argument_pattern]
+        [PREFIX_OP | AMP] IDENT [OP _argument_pattern]
         | TYPE_VAR
         | UNDERSCORE
         | NUMBER
@@ -187,6 +191,8 @@ rust_graph_deep::grammar! { FSHARP {
         | array_literal
         | record_expression
         | "as" IDENT,
+    _any_op: OP | AMP | PREFIX_OP | "=" | "<" | ">" | "*" | "+" | "-",
+    paren_op: "(" _any_op ")",
     parenthesized_pattern: "(" [_pattern_inner] ")",
     _pattern_inner:
         _active_or_op
@@ -200,7 +206,7 @@ rust_graph_deep::grammar! { FSHARP {
     block: INDENT _line* DEDENT,
 
     type_declaration:
-        "type" KW_ACCESS* [type_parameters] IDENT [type_parameters] [primary_ctor] ["as" IDENT]
+        ("type" | "and") KW_ACCESS* [type_parameters | TYPE_VAR] IDENT [type_parameters] [primary_ctor] ["as" IDENT]
         ("=" [type_body] | "with" [NEWLINE] (type_block | _type_item_line) | NEWLINE [type_block]),
     primary_ctor: [KW_ACCESS] parenthesized_pattern,
     type_parameters: "<" [_type_param_item ("," _type_param_item)* [NEWLINE] [type_constraints]] ">",
@@ -211,8 +217,8 @@ rust_graph_deep::grammar! { FSHARP {
         [KW_ACCESS] (
             record_type
             | NEWLINE type_block
-            | &("struct" NEWLINE) "struct" NEWLINE type_member_list "end" [NEWLINE]
-            | "class" [NEWLINE] type_member_list "end" [NEWLINE]
+            | &("struct" NEWLINE) "struct" NEWLINE type_member_list ["end"] [NEWLINE]
+            | "class" [NEWLINE] type_member_list ["end"] [NEWLINE]
             | &(IDENT "of") union_type
             | &("|") union_type
             | abbreviation
@@ -232,7 +238,7 @@ rust_graph_deep::grammar! { FSHARP {
     record_field: ["mutable"] IDENT ":" _type [NEWLINE | ";"],
     union_type: union_case_line+,
     union_case_line: ["|"] union_case [NEWLINE],
-    union_case: KW_ACCESS* IDENT ["of" _union_payload | "=" _expression],
+    union_case: KW_ACCESS* IDENT ["of" (NEWLINE type_sig_block | _union_payload) | "=" _expression],
     _union_payload: _union_field ("*" _union_field)*,
     _union_field: &(IDENT ":") IDENT ":" _type | _type,
     abbreviation: _type [NEWLINE],
@@ -251,7 +257,7 @@ rust_graph_deep::grammar! { FSHARP {
     interface_declaration: "interface" _type ["with" (NEWLINE block | _expression [NEWLINE]) | NEWLINE],
     exception_declaration: "exception" KW_ACCESS* IDENT ["of" _union_payload | "=" qualified_name] [NEWLINE],
     extern_declaration: "extern" _type IDENT parenthesized_pattern [NEWLINE],
-    do_statement: "do" let_body,
+    do_statement: [KW_MOD] "do" let_body,
     new_constructor: KW_ACCESS* "new" parenthesized_pattern ["as" IDENT] ("=" let_body | ":" _type [NEWLINE]),
 
     /// A type is a sequence of type words: `int`, `ILType`, `PublicKey
@@ -289,8 +295,14 @@ rust_graph_deep::grammar! { FSHARP {
     expression_statement: _expression [NEWLINE],
 
     _expression: precedence _operand {
-        infix: left ";" | "," | ":" | "as" | "=" | "<" | ">" | "+" | "-" | "*" | OP => binary,
-        unary: prefix "-" | "+" | PREFIX_OP | "new" | "struct" => unary,
+        infix: left ";" | "," | ":" | "as" | "=" | "<" | ">" | "+" | "-" | "*" | AMP | OP => binary,
+        unary: prefix "-" | "+" | AMP | PREFIX_OP | "new" | "struct" => unary,
+        trailing: postfix &(OP NEWLINE) OP => binary,
+        trailing_amp: postfix &(AMP NEWLINE) AMP => binary,
+        trailing_eq: postfix &("=" NEWLINE) "=" => binary,
+        trailing_comma: postfix &("," NEWLINE) "," => binary,
+        trailing_semi: postfix &(";" NEWLINE) ";" => binary,
+        trailing_star: postfix &("*" NEWLINE) "*" => binary,
         apply: postfix _app_arg => application,
         member: postfix "." _dot_tail => member_access,
     },
@@ -300,6 +312,7 @@ rust_graph_deep::grammar! { FSHARP {
         | &(IDENT "<" IDENT (">" | "," | "<")) IDENT generic_type
         | IDENT
         | list_literal
+        | &(paren_op) paren_op
         | parenthesized_expression,
     argument_list: "(" [_expression] ")",
 
@@ -328,6 +341,7 @@ rust_graph_deep::grammar! { FSHARP {
         | CHAR
         | INLINE_IL
         | "null"
+        | &(paren_op) paren_op
         | parenthesized_expression
         | list_literal
         | array_literal
@@ -337,14 +351,20 @@ rust_graph_deep::grammar! { FSHARP {
         | untyped_quotation
         | begin_expression,
 
-    _non_prefix_op: OP | "=" | "<" | ">" | "*",
+    _non_prefix_op: OP | AMP | "=" | "<" | ">" | "*",
 
     parenthesized_expression: "(" [_paren_inner] ")",
     _paren_inner:
-        _active_or_op
-        | let_binding
+        &("|" _active_case "|") _active_or_op
+        | _paren_item+,
+    _paren_item:
+        NEWLINE
+        | SEMI
+        | &(KW_MOD* ("let" | "and")) let_binding
+        | &(KW_MOD* "do") do_statement
         | member_declaration
-        | _expression ("->" _expression | "|" _expression)*,
+        | _expression ("->" _expression | "|" _expression)*
+        | _continuation_line,
 
     list_literal: "[" _line* "]",
     array_literal: "[|" _line* "|]",
@@ -368,8 +388,9 @@ rust_graph_deep::grammar! { FSHARP {
 
     for_expression:
         "for" _expression [("to" | "downto") _expression | "in" _expression]
-        _opt_nl_do _body ["done"],
+        (_opt_nl_do | _opt_nl_arrow) _body ["done"],
     _opt_nl_do: &(NEWLINE "do") NEWLINE "do" | "do",
+    _opt_nl_arrow: &(NEWLINE "->") NEWLINE "->" | "->",
 
     while_expression: "while" _body _opt_nl_do _body ["done"],
 
@@ -385,7 +406,7 @@ rust_graph_deep::grammar! { FSHARP {
     match_expression: "match" _body _opt_nl_with [NEWLINE] (indented_match_block | flat_match_block),
     indented_match_block: INDENT match_clause+ DEDENT,
     flat_match_block: match_clause bar_clause*,
-    match_clause: ["|"] _pattern_or ["when" _expression] ["->" clause_body] [NEWLINE],
+    match_clause: ["|"] _pattern_or ["when" _body] ["->" clause_body] [NEWLINE],
     _pattern_or: _expression ("|" _expression)*,
     clause_body: _body [NEWLINE],
 } }
@@ -414,15 +435,18 @@ pub fn lex_fsharp(c: &mut Cursor) -> Kind {
             super::super::batch_d::lex::block_comment(c, b"(*", b"*)", true);
             COMMENT
         }
-        // Inline IL `(# ... #)` scanned as one atom token
+        // Inline IL `(# ... #)` scanned as one atom token (supports nesting)
         b'(' if c.peek_at(1) == b'#' => {
             c.bump_n(2);
-            while !c.at_end() {
-                if c.peek() == b'#' && c.peek_at(1) == b')' {
+            let mut depth = 1u32;
+            while !c.at_end() && depth > 0 {
+                if c.peek() == b'(' && c.peek_at(1) == b'#' {
+                    depth += 1;
                     c.bump_n(2);
-                    break;
-                }
-                if c.peek() == b'"' {
+                } else if c.peek() == b'#' && c.peek_at(1) == b')' {
+                    depth -= 1;
+                    c.bump_n(2);
+                } else if c.peek() == b'"' {
                     scan_string(c);
                 } else {
                     c.bump_char();
@@ -800,7 +824,6 @@ fn scan_operator(c: &mut Cursor) -> Kind {
         if b == b'>' && so_far == b"-" { c.bump(); break; }
         if b == b'-' && so_far == b"<" { c.bump(); break; }
         if so_far == b"!" && b != b'=' && b != b'!' { break; }
-        if so_far == b"?" && b != b'?' && b != b'<' && b != b'>' && b != b'=' { break; }
         if so_far == b"~" && b != b'~' && b != b'-' && b != b'+' { break; }
         c.bump();
     }
@@ -813,7 +836,8 @@ fn scan_operator(c: &mut Cursor) -> Kind {
         b"+" => PLUS,
         b"-" => MINUS,
         b"*" => STAR,
-        b"&" | b"&&" | b"!" | b"?" | b"~" => PREFIX_OP,
+        b"&" | b"&&" => AMP,
+        b"!" | b"?" | b"~" => PREFIX_OP,
         other if (other[0] == b'~' || (other[0] == b'!' && other != b"!=")) => PREFIX_OP,
         _ => OP,
     }
@@ -1045,6 +1069,52 @@ module internal ModelValidation =
         for i = 0 to 10 do
             arr.[i] <- i
         try Some x with _ -> None
+"#;
+        let parsed = harness::parse(&FSHARP, src);
+        assert_eq!(parsed.errors, 0, "unexpected errors:\n{}", harness::sexp(&FSHARP, src));
+        assert!(parsed.complete);
+    }
+
+    #[test]
+    fn parses_infix_amp_operators_comprehensions_and_multiline_constructs() {
+        let src = br#"
+namespace GrammarCoverage
+
+module Ops =
+    let inline (+) a b = (# "add" a b : int #)
+    let inline (?+) (x: int) y = x + y
+    let inline (?+?) x y = x + y
+    let inline hashNested x = (# "or" (# "shl" x 16 : int #) x : int #)
+
+    type Empty = class end
+
+    type 'T wrapper =
+        | Wrap of
+            value: 'T *
+            tag: int
+    and 'T refAlias = 'T wrapper
+
+    type Counter() =
+        static let mutable count = 0
+        static do count <- count + 1
+        member _.Next
+            (step: int)
+            =
+            let ok =
+                step > 0 &&
+                count >= 0 ||
+                step = 0
+            let arr = [| for i in 0 .. step -> i + count |]
+            let tail = arr[1..step]
+            let sum = (let a = Checked.(+) step 1
+                       let b = (~+) a
+                       (~~~) b)
+            let ptr = &count
+            match ok with
+            | true when
+                sum > 0 &&
+                tail.Length >= 0 -> ptr
+            | _ -> ptr
 "#;
         let parsed = harness::parse(&FSHARP, src);
         assert_eq!(parsed.errors, 0, "unexpected errors:\n{}", harness::sexp(&FSHARP, src));
