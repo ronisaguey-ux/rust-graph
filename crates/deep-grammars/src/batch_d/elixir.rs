@@ -159,7 +159,7 @@ rust_graph_deep::grammar! { ELIXIR {
         | &("import" | "use" | "alias" | "require") import_statement
         | expression_statement,
     // `defguard foo(x) when is_integer(x)` and `defguard unquote(name)(x) when ...`.
-    defguard_definition: ("defguard" | "defguardp") _expression@assoc,
+    defguard_definition: ("defguard" | "defguardp") _expression@assoc [do_body],
     // `defdelegate foo(x), to: Bar, as: :baz` is a head and a keyword list.
     defdelegate_definition: "defdelegate" _expression@assoc "," _macro_arguments,
     /// A parenless call whose first argument starts on the same line:
@@ -178,14 +178,14 @@ rust_graph_deep::grammar! { ELIXIR {
     /// definition body may carry directly (`def f do ... rescue ... end`).
     do_body: "do" body try_tail* "end",
     /// A pipeline stage written at the start of its line, under the expression
-    /// it continues: `|> Enum.map(...)`.
-    pipe_continuation: "|>" _expression,
+    /// it continues: `|> Enum.map(...)`, `|> bar do ... end`.
+    pipe_continuation: "|>" _expression [do_body],
 
     // `@spec f(t) :: t` has a same-line value (`CMD_NAME`); bare `@opts` is
     // an attribute read that stops at end of line without eating the next statement.
     attribute:
         "@" CMD_NAME _macro_arguments ["when" keyword_argument ("," keyword_argument)*]
-        | "@" (NAME | keyword_name),
+        | "@" (NAME | VARIABLE | keyword_name | NUMBER | tuple_literal),
     module_definition: ("defmodule" | "defprotocol" | "defimpl") module_head,
     /// The block form, or the call form `defmodule(Name, do: nil)` / `defmodule(Temp, unquote(block))`.
     module_head: &(module_call) module_call | _expression@assoc ["," _macro_arguments] [do_body],
@@ -211,26 +211,27 @@ rust_graph_deep::grammar! { ELIXIR {
     definition_head: "def" | "defp" | "defmacro" | "defmacrop",
 
     /// The tail is optional so the parenthesised call form `if(x, do: y)`
-    /// parses: the group is the condition and nothing follows it.
-    if_expression: "if" _expression [(_do_block | "," keyword_argument ("," keyword_argument)*)],
-    unless_expression: "unless" _expression [(_do_block | "," keyword_argument ("," keyword_argument)*)],
+    /// parses; the condition is optional for piped `expr |> if do ... end`.
+    if_expression: "if" [_expression] [(_do_block | "," _macro_arguments)],
+    unless_expression: "unless" [_expression] [(_do_block | "," _macro_arguments)],
     _do_block: "do" body [else_clause] "end",
     else_clause: "else" body,
-    case_expression: "case" [_expression] ("do" case_clause* "end" | "," keyword_argument ("," keyword_argument)*),
+    case_expression: "case" [_expression] ("do" case_clause* "end" | "," _macro_arguments),
     /// `with pat <- expr, ... do ... [else pat -> expr ...] end` or `with ..., do: ...`.
     with_expression: "with" (_expression % ",") ["do" body ["else" with_else_clause*] "end"],
     with_else_clause:
         &("->") "->" _clause_body
-        | &("when") "when" _expression@match "->" _clause_body
-        | _expression@match "->" _clause_body,
-    cond_expression: "cond" ("do" case_clause* "end" | keyword_argument ("," keyword_argument)*),
+        | &("when") ("when" _expression@match)+ "->" _clause_body
+        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* ["->" _clause_body]
+        | _expression@match ("," _expression@match)* ("when" _expression@match)* ["->" _clause_body],
+    cond_expression: "cond" ("do" case_clause* "end" | _macro_arguments),
     case_clause:
         &("->") "->" _clause_body
-        | &("when") "when" _expression@match "->" _clause_body
+        | &("when") ("when" _expression@match)+ "->" _clause_body
         // The tail of a multi-pattern head the previous body absorbed up to
         // its comma: `:ok, _ ->` after a body that ended with `:ok`.
-        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body
-        | _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body,
+        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* ["->" _clause_body]
+        | _expression@match ("," _expression@match)* ("when" _expression@match)* ["->" _clause_body],
     /// A clause body: a run of statements and expressions (a newline is
     /// whitespace, so the line-separated form reads too). Each expression
     /// enters at `match`: `->` is a looser operator, so a following clause head
@@ -244,12 +245,9 @@ rust_graph_deep::grammar! { ELIXIR {
         | &("import" | "use" | "alias" | "require") import_statement
         | _expression@match [do_body],
 
-    import_statement: ("import" | "use" | "alias" | "require") module_name [import_options],
-    /// `use ExUnit.Case, async: true`, `import Kernel, except: [...]`: the keys
-    /// lex as one `name:` token, so the option is a keyword argument. Only
-    /// keyword options: a bare expression after the comma is the next
-    /// statement, since a line break is whitespace here.
-    import_options: "," keyword_argument ("," keyword_argument)*,
+    import_statement: ("import" | "use" | "alias" | "require") _expression@assoc [import_options],
+    /// `use ExUnit.Case, async: true`, `import unquote(mod), unquote(opts)`.
+    import_options: "," _macro_arguments,
 
     expression_statement: _expression [do_body],
 
@@ -300,30 +298,39 @@ rust_graph_deep::grammar! { ELIXIR {
         postfix "." call_arguments => dot_call,
         // `Elixir.{List, unquote(:String)}`, `List.{}`: dotted alias group in expression.
         postfix "." module_group => member_group,
-        // `IO.puts "hi"`, `Enum.map list, fn x -> x end`: qualified parenless call.
-        postfix "." CMD_NAME _macro_arguments => member_command_call,
+        // `IO.puts "hi"`, `Kernel.defp f(x) when g(x) do ... end`: qualified parenless call.
+        postfix "." (CMD_NAME | "def" | "defp" | "defmacro" | "defmacrop") _macro_arguments ["when" _expression@assoc] => member_command_call,
         // `Calendar.ISO`, `Date.Range.t()`: a member is a function (`map`) or
         // an alias segment (`Enum`), and Elixir spells both after the dot.
         postfix "." _member_name => member,
     },
 
-    call_arguments: "(" [(argument %? ",")] ")",
+    call_arguments: "(" ("," | ";" | _statement)* ")",
     access_arguments: "[" [(argument %? ",")] "]",
     /// `key: value` is also a plain expression (`%{map | key: value}` is a
     /// cons whose right side is one), so `argument` is just an expression.
     argument: _expression [do_body],
     keyword_argument: KEYWORD_KEY _expression,
     /// Members include quoted names (`:erlang."=:="(a, b)`) and operator functions.
+    /// `def`/`defp`/`defmacro`/`defmacrop` only lex as keywords when followed by a
+    /// same-line argument (a `member_command_call`); plain member uses lex as `NAME`.
     _member_name:
-        NAME | VARIABLE | keyword_name | STRING
+        NAME | VARIABLE | _member_keyword | STRING
         | "++" | "--" | "+" | "-" | "*" | "**" | "/" | "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "<>" | "|>"
-        | "||" | "&&" | "!" | "^" | "&" | "=~" | "<-" | "->" | "::" | "//" | "<<<" | ">>>" | "~~~" | "|" | "=",
+        | "||" | "&&" | "!" | "^" | "&" | "@" | "=~" | "<-" | "->" | "::" | "//" | "<<<" | ">>>" | "~~~" | "|" | "=",
+    _member_keyword:
+        "defmodule" | "with" | "do" | "end" | "if" | "unless"
+        | "else" | "case" | "cond" | "when" | "fn" | "import" | "use" | "alias" | "require" | "true"
+        | "false" | "nil" | "and" | "or" | "not" | "in" | "try" | "rescue" | "catch" | "after" | "for"
+        | "receive" | "defprotocol" | "defimpl" | "defguard" | "defguardp" | "defdelegate" | "quote",
 
     _primary:
         NAME
         | command_call
         | VARIABLE
         | &("quote") quote_expression
+        | &(_capture_op "/") operator_ref
+        | &("." ".") range_literal
         | keyword_argument
         | ATOM
         | NUMBER
@@ -358,6 +365,15 @@ rust_graph_deep::grammar! { ELIXIR {
         | attribute,
 
     paren_expression: "(" ("," | ";" | _statement)* ")",
+    /// `&>=/2`, `& &&/2`, `h(== / 2)`: an operator named as a function/arity target.
+    operator_ref: _capture_op,
+    _capture_op:
+        ">=" | ">" | "<=" | "<" | "==" | "!=" | "===" | "!==" | "=~"
+        | "&&" | "||" | "and" | "or" | "in" | "<>" | "++" | "--"
+        | "*" | "**" | "&&&" | "|||" | "^^^" | "<<<" | ">>>"
+        | "|" | "=" | "<-" | "\\\\" | "::" | "//",
+    /// `..`: the nullary range expression (`0..-1//1`).
+    range_literal: "." ".",
     /// `(-> any)`: a typespec function type with no arguments.
     paren_arrow_type: "(" "->" _expression ")",
     list_literal: "[" [(argument %? ",")] "]",
@@ -374,15 +390,15 @@ rust_graph_deep::grammar! { ELIXIR {
     try_tail: "rescue" rescue_clause* | "catch" case_clause* | "after" body | "else" body,
     rescue_clause:
         &("->") "->" _clause_body
-        | &("when") "when" _expression@match "->" _clause_body
-        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body
-        | _expression@match ("," _expression@match)* ["in" _expression] ("when" _expression@match)* "->" _clause_body,
+        | &("when") ("when" _expression@match)+ "->" _clause_body
+        | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* ["->" _clause_body]
+        | _expression@match ("," _expression@match)* ["in" _expression] ("when" _expression@match)* ["->" _clause_body],
     /// `for x <- xs, into: %{}, do: x`: generators and keyword options, then an optional block.
     for_expression: "for" _expression ("," _expression)* ["do" body "end"],
     receive_expression:
         "receive" (
-            "do" case_clause* ("after" case_clause+ "end" | "end")
-            | keyword_argument ("," keyword_argument)*
+            "do" case_clause* ("after" case_clause*)* "end"
+            | _macro_arguments
         ),
     bitstring_literal: "<<" [(argument % ",")] ">>",
     // `fn -> x end`: a clause may have no head at all. The bare arrow is its
@@ -390,7 +406,7 @@ rust_graph_deep::grammar! { ELIXIR {
     // function type), so the optional head would swallow it.
     fn_clause:
         &("->") "->" _clause_body
-        | &("when") "when" _expression@match "->" _clause_body
+        | &("when") ("when" _expression@match)+ "->" _clause_body
         | &(",") "," _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body
         | _expression@match ("," _expression@match)* ("when" _expression@match)* "->" _clause_body,
 
@@ -425,7 +441,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'~' if c.starts_with(b"~~~") => {
             c.bump_n(3);
-            if eat_kw_colon(c) { KEYWORD_KEY } else { BIT_NOT }
+            if eat_kw_colon(c) {
+                KEYWORD_KEY
+            } else if followed_by_arity(c.rest()) {
+                NAME
+            } else {
+                BIT_NOT
+            }
         }
         b'~' => {
             // `~r/.../iu`, `~w[a b]a`, `~S"""..."""`: the sigil letter opens a
@@ -525,6 +547,9 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
             }
             let kind = keyword(text);
             if kind != NAME {
+                if kind == KW_NOT && followed_by_arity(c.rest()) {
+                    return NAME;
+                }
                 if is_soft_keyword(kind) {
                     let rest = c.rest();
                     let keep = if matches!(kind, KW_DEFMODULE | KW_DEFPROTOCOL | KW_DEFIMPL) && rest.starts_with(b"(") {
@@ -585,7 +610,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'!' => {
             c.bump();
-            if eat_kw_colon(c) { KEYWORD_KEY } else { BANG }
+            if eat_kw_colon(c) {
+                KEYWORD_KEY
+            } else if followed_by_arity(c.rest()) {
+                NAME
+            } else {
+                BANG
+            }
         }
         b'<' if c.peek_at(1) == b'-' => {
             c.bump_n(2);
@@ -627,7 +658,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'+' => {
             c.bump();
-            if eat_kw_colon(c) { KEYWORD_KEY } else { PLUS }
+            if eat_kw_colon(c) {
+                KEYWORD_KEY
+            } else if followed_by_arity(c.rest()) {
+                NAME
+            } else {
+                PLUS
+            }
         }
         b'-' if c.peek_at(1) == b'>' => { c.bump_n(2); ARROW }
         b'-' if c.peek_at(1) == b'-' => {
@@ -636,7 +673,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'-' => {
             c.bump();
-            if eat_kw_colon(c) { KEYWORD_KEY } else { MINUS }
+            if eat_kw_colon(c) {
+                KEYWORD_KEY
+            } else if followed_by_arity(c.rest()) {
+                NAME
+            } else {
+                MINUS
+            }
         }
         b'*' if c.peek_at(1) == b'*' => {
             c.bump_n(2);
@@ -656,7 +699,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'|' if c.peek_at(1) == b'>' => {
             c.bump_n(2);
-            if eat_kw_colon(c) { KEYWORD_KEY } else { PIPE }
+            if eat_kw_colon(c) {
+                KEYWORD_KEY
+            } else if followed_by_arity(c.rest()) {
+                NAME
+            } else {
+                PIPE
+            }
         }
         b'|' if c.starts_with(b"|||") => {
             c.bump_n(3);
@@ -688,7 +737,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         }
         b'^' => {
             c.bump();
-            if eat_kw_colon(c) { KEYWORD_KEY } else { CARET }
+            if eat_kw_colon(c) {
+                KEYWORD_KEY
+            } else if followed_by_arity(c.rest()) {
+                NAME
+            } else {
+                CARET
+            }
         }
         b'%' if c.starts_with(b"%{}")
             && c.peek_at(3) == b':'
@@ -726,7 +781,13 @@ pub fn lex_elixir(c: &mut Cursor) -> Kind {
         b'?' => { c.bump(); QUESTION }
         b'@' => {
             c.bump();
-            if eat_kw_colon(c) { KEYWORD_KEY } else { AT }
+            if eat_kw_colon(c) {
+                KEYWORD_KEY
+            } else if followed_by_arity(c.rest()) {
+                NAME
+            } else {
+                AT
+            }
         }
         _ => UNKNOWN,
     }
@@ -845,58 +906,73 @@ fn scan_sigil(c: &mut Cursor, nest: u32) -> bool {
 fn eat_interpolation(c: &mut Cursor, nest: u32) -> bool {
     c.bump_n(2);
     let mut depth = 1u32;
+    let mut prev_id = false;
     while !c.at_end() && depth > 0 {
-        match c.peek() {
+        let byte = c.peek();
+        match byte {
             b'{' => {
                 depth += 1;
                 c.bump();
+                prev_id = false;
             }
             b'}' => {
                 depth -= 1;
                 c.bump();
+                prev_id = false;
             }
             b'#' if c.peek_at(1) == b'{' => {
                 depth += 1;
                 c.bump_n(2);
+                prev_id = false;
             }
             b'#' => {
                 while !c.at_end() && c.peek() != b'\n' {
                     c.bump_char();
                 }
+                prev_id = false;
             }
             b'"' if c.starts_with(b"\"\"\"") => {
                 if !heredoc_interpolated(c, b"\"\"\"", true, nest) {
                     return false;
                 }
+                prev_id = false;
             }
             b'\'' if c.starts_with(b"'''") => {
                 if !heredoc_interpolated(c, b"'''", true, nest) {
                     return false;
                 }
+                prev_id = false;
             }
             b'"' => {
                 if !quoted_interpolated(c, b'"', nest) {
                     return false;
                 }
+                prev_id = false;
             }
             b'\'' => {
                 if !quoted_interpolated(c, b'\'', nest) {
                     return false;
                 }
+                prev_id = false;
             }
             b'~' if c.peek_at(1).is_ascii_alphabetic() => {
                 if !scan_sigil(c, nest) {
                     return false;
                 }
+                prev_id = false;
             }
-            b'?' if !matches!(c.peek_at(1), b' ' | b'\t' | b'\r' | b'\n' | 0) => {
+            b'?' if !prev_id && !matches!(c.peek_at(1), b' ' | b'\t' | b'\r' | b'\n' | 0) => {
                 c.bump();
                 if c.peek() == b'\\' {
                     c.bump();
                 }
                 c.bump_char();
+                prev_id = false;
             }
-            _ => c.bump_char(),
+            _ => {
+                prev_id = byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+                c.bump_char();
+            }
         }
     }
     depth == 0
@@ -944,6 +1020,23 @@ fn keyword(text: &[u8]) -> Kind {
         b"quote" => KW_QUOTE,
         _ => NAME,
     }
+}
+
+/// True when horizontal whitespace + `/` + horizontal whitespace + digit follows,
+/// identifying an operator-arity reference (`&+/2`, `&!/1`, `&not/1`, `h(+ / 2)`).
+fn followed_by_arity(rest: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if rest.get(i) != Some(&b'/') {
+        return false;
+    }
+    i += 1;
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        i += 1;
+    }
+    rest.get(i).is_some_and(u8::is_ascii_digit)
 }
 
 /// Consume a trailing `:` followed by whitespace (keyword-list key after
@@ -1204,6 +1297,88 @@ defmodule LexerForms do
     m1 = capture("line1
       line2")
     {ops, kws, r1, r2, s1, m1}
+  end
+end
+"##;
+        assert_eq!(error_count(src), 0);
+    }
+
+    #[test]
+    fn op_captures_nullary_range_multi_guards_dynamic_imports_and_pipes() {
+        let src = r##"
+defmodule GrammarForms do
+  defmacro @{:__aliases__, _meta, _args}, do: :ok
+  defmacro (..), do: 0..-1//1
+
+  def captures_and_ranges(xs) do
+    a = Enum.max(xs, &>=/2)
+    b = Enum.min(xs, &<=/2)
+    c = is_function(&+/2) and is_function(& &&/2) and is_function(&and/2)
+    d = Enum.intersperse(.., true)
+    e = (..) == 0..-1//1
+    h(== / 2)
+    {a, b, c, d, e}
+  end
+
+  def guards_and_clauses(x, opts, clauses) do
+    with {:ok, v} <- Map.fetch(opts, :k) do
+      v
+    else
+      other when is_atom(other) -> :atom
+      {:error, msg} when is_list(msg) when is_tuple(msg) -> :err
+    end
+
+    case x do
+      :foo -> :a
+      y when is_integer(y) when is_atom(y) and is_integer(y) -> :b
+    end
+
+    case x do
+      unquote(clauses)
+    end
+  end
+
+  def dynamic_imports_and_pipes(quoted_module, opts, args, guard, receive_clause) do
+    quote do
+      import unquote(quoted_module), unquote(opts)
+      use ExUnit.Case, ExUnit.Case.__keys__(unquote(opts))
+      import :lists, dynamic_opts()
+      receive 1
+    end
+
+    _ = (@1).foo
+    _ = @Upper
+    args
+    |> if do
+      :yes
+    else
+      :no
+    end
+
+    Kernel.defp __select__(data) when :erlang.unquote(guard)(data) do
+      receive do
+        unquote(receive_clause)
+      end
+    end
+
+    fn {mod, guard} ->
+      Kernel.defp __inner__(data) when :erlang.unquote(guard)(data) do
+        Elixir.Kernel.@(impl(true))
+        "#{mod}:#{compiled?}\n"
+      end
+    end
+
+    quote do
+      1
+      2
+
+      (
+        :foo
+        :bar
+      )
+
+      3
+    end
   end
 end
 "##;
