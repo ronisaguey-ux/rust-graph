@@ -22,21 +22,60 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Stack-allocated lowercase keyword, avoiding per-token heap allocation.
+#[derive(Copy, Clone)]
+pub(crate) struct Word {
+    buf: [u8; 24],
+    len: u8,
+}
+
+impl Word {
+    pub(crate) const EMPTY: Self = Self { buf: [0; 24], len: 0 };
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+
+    #[inline]
+    fn from_static(s: &[u8]) -> Self {
+        let mut buf = [0u8; 24];
+        let len = s.len().min(buf.len());
+        buf[..len].copy_from_slice(&s[..len]);
+        Self { buf, len: len as u8 }
+    }
+}
+
 /// The keyword that `text` stands for, which may be written in any case: `<?=`
 /// is an `echo`, `static function` a `function`, `require_once` an `include`.
-pub(crate) fn keyword(text: &[u8]) -> Vec<u8> {
-    let mut word = text.to_ascii_lowercase();
-    match word.as_slice() {
-        b"<?=" => b"echo".to_vec(),
-        b"implements" => b"extends".to_vec(),
-        _ if word.starts_with(b"include") || word.starts_with(b"require") => b"include".to_vec(),
-        _ if word.starts_with(b"static") && word.ends_with(b"function") => b"function".to_vec(),
-        _ if word.starts_with(b"static") && word.ends_with(b"fn") => b"fn".to_vec(),
-        _ => {
-            word.truncate(word.iter().position(|byte| !byte.is_ascii_alphabetic()).unwrap_or(word.len()));
-            word
+pub(crate) fn keyword(text: &[u8]) -> Word {
+    if text == b"<?=" {
+        return Word::from_static(b"echo");
+    }
+    if text.eq_ignore_ascii_case(b"implements") {
+        return Word::from_static(b"extends");
+    }
+    if text.len() >= 7 && (text[..7].eq_ignore_ascii_case(b"include") || text[..7].eq_ignore_ascii_case(b"require")) {
+        return Word::from_static(b"include");
+    }
+    if text.len() >= 8 && text[..6].eq_ignore_ascii_case(b"static") {
+        if text.len() >= 14 && text[text.len() - 8..].eq_ignore_ascii_case(b"function") {
+            return Word::from_static(b"function");
+        }
+        if text[text.len() - 2..].eq_ignore_ascii_case(b"fn") {
+            return Word::from_static(b"fn");
         }
     }
+    let mut buf = [0u8; 24];
+    let mut len = 0;
+    for &byte in text {
+        if !byte.is_ascii_alphabetic() || len == buf.len() {
+            break;
+        }
+        buf[len] = byte.to_ascii_lowercase();
+        len += 1;
+    }
+    Word { buf, len: len as u8 }
 }
 
 /// `A.B` for `\A\B` and `namespace\A\B`.
@@ -148,7 +187,14 @@ fn stored(target: Expr) -> Expr {
 /// The class a type names, if it is one: `A` for `?A`, `A|null`, and unions
 /// that name one class alongside basic types such as `A|array|string`.
 fn class_of(of: &[u8]) -> Option<String> {
-    let of = String::from_utf8_lossy(of);
+    let owned;
+    let of: &str = match std::str::from_utf8(of) {
+        Ok(text) => text,
+        Err(_) => {
+            owned = String::from_utf8_lossy(of);
+            &owned
+        }
+    };
     let mut parts = of
         .split('|')
         .map(|part| part.trim().trim_start_matches('?'))

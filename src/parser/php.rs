@@ -10,7 +10,7 @@ use super::fortran::MAX_DEPTH;
 use super::php_record::Writer;
 use super::php_tree::{
     argument, assign, branches, callee, declared, handler, header, hooked, imported, included, infix, is_shown, item, keyword, made, matched, member,
-    name, namespace, parameter, prefixed, property, reference, routine, string, thrown, traits, typed, walked, Arm, Code, Hook, Key,
+    name, namespace, parameter, prefixed, property, reference, routine, string, thrown, traits, typed, walked, Arm, Code, Hook, Key, Word,
 };
 use super::Parser;
 use crate::lexer::php_scan::Level;
@@ -43,7 +43,7 @@ fn power(level: Level) -> u8 {
 
 struct Reader<'a> {
     src: &'a [u8],
-    toks: Vec<(Token, u32)>,
+    toks: Vec<(Token, u32, u32)>,
     at: usize,
     depth: u32,
     /// The last line read.
@@ -52,12 +52,21 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_php(&mut self) {
-        let (mut toks, mut line) = (Vec::new(), 1);
-        for token in cut(self.src) {
-            if !matches!(token.class, Class::Blank | Class::Comment | Class::Tag | Class::Markup) {
-                toks.push((token, line));
+        let raw = cut(self.src);
+        let mut toks = Vec::with_capacity(raw.len() / 2);
+        let mut line = 1u32;
+        for token in raw {
+            let start_line = line;
+            let mut newlines = 0u32;
+            for &byte in &self.src[token.start..token.end] {
+                if byte == b'\n' {
+                    newlines += 1;
+                }
             }
-            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            line += newlines;
+            if !matches!(token.class, Class::Blank | Class::Comment | Class::Tag | Class::Markup) {
+                toks.push((token, start_line, line));
+            }
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
@@ -72,30 +81,37 @@ impl Parser<'_> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     fn class(&self) -> Option<Class> {
-        self.toks.get(self.at).map(|(token, _)| token.class)
+        self.toks.get(self.at).map(|(token, _, _)| token.class)
     }
 
+    #[inline]
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |(token, _)| &self.src[token.start..token.end])
+        self.toks.get(self.at).map_or(b"", |(token, _, _)| &self.src[token.start..token.end])
     }
 
     /// The keyword that comes next, if one does.
-    fn word(&self) -> Vec<u8> {
-        if self.class() == Some(Class::Keyword) { keyword(self.text()) } else { Vec::new() }
+    #[inline]
+    fn word(&self) -> Word {
+        if self.class() == Some(Class::Keyword) { keyword(self.text()) } else { Word::EMPTY }
     }
 
+    #[inline]
     fn here(&self) -> u32 {
-        self.toks.get(self.at).map_or(self.line, |(_, line)| *line)
+        self.toks.get(self.at).map_or(self.line, |(_, line, _)| *line)
     }
 
+    #[inline]
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some((token, _, end_line)) = self.toks.get(self.at) {
+            let text = &self.src[token.start..token.end];
+            self.line = *end_line;
             self.at += 1;
+            text
+        } else {
+            b""
         }
-        text
     }
 
     fn accept(&mut self, class: Class) -> bool {
@@ -111,7 +127,7 @@ impl<'a> Reader<'a> {
     }
 
     fn accept_word(&mut self, word: &[u8]) -> bool {
-        self.word() == word && self.accept(Class::Keyword)
+        self.word().as_slice() == word && self.accept(Class::Keyword)
     }
 
     fn expr(&self, node: Node, line: u32) -> Expr {
@@ -136,9 +152,9 @@ impl<'a> Reader<'a> {
         match self.class() {
             Some(Class::Keyword) => {
                 let word = self.word();
-                let item = || self.toks.get(self.at + 1).is_some_and(|(token, _)| token.class == Class::Item);
+                let item = || self.toks.get(self.at + 1).is_some_and(|(token, _, _)| token.class == Class::Item);
                 let clause = matches!(word.as_slice(), b"else" | b"elseif" | b"as" | b"catch" | b"finally" | b"extends" | b"default");
-                !clause && !word.starts_with(b"end") && (word != b"case" || item())
+                !clause && !word.as_slice().starts_with(b"end") && (word.as_slice() != b"case" || item())
             }
             Some(Class::Namespace | Class::Import | Class::Directive | Class::Traits | Class::Open(Bracket::Block)) => true,
             _ => self.starts(),
@@ -151,7 +167,7 @@ impl<'a> Reader<'a> {
         let (mut items, mut modifiers) = (Vec::new(), Vec::new());
         while !matches!(self.class(), None | Some(Class::Close(_))) {
             let word = self.word();
-            if colon && (word.starts_with(b"end") || word.starts_with(b"else")) {
+            if colon && (word.as_slice().starts_with(b"end") || word.as_slice().starts_with(b"else")) {
                 break;
             }
             if self.class() == Some(Class::Modifier) {
@@ -250,7 +266,7 @@ impl<'a> Reader<'a> {
             return Expr::nothing(line, line);
         }
         self.depth += 1;
-        let class = |at: usize| self.toks.get(at).map(|(token, _)| token.class);
+        let class = |at: usize| self.toks.get(at).map(|(token, _, _)| token.class);
         let next = self.at + 1;
         let named = class(next + usize::from(class(next) == Some(Class::Modifier))) == Some(Class::Routine);
         let found = match self.class() {
@@ -378,7 +394,7 @@ impl<'a> Reader<'a> {
             } else if self.starts() {
                 self.expression(ANY)
             } else {
-                if self.class() == Some(Class::End) || self.word() == b"as" {
+                if self.class() == Some(Class::End) || self.word().as_slice() == b"as" {
                     parts.push(Vec::new());
                 }
                 if self.attributes().is_none() {
@@ -485,7 +501,7 @@ impl<'a> Reader<'a> {
             }
             // `echo a, b`, `static $a = b`, `const A = b`
             _ => {
-                if word == b"const" {
+                if word.as_slice() == b"const" {
                     self.accept(Class::Type);
                 }
                 let items = self.listed();
@@ -503,7 +519,7 @@ impl<'a> Reader<'a> {
             match self.class() {
                 Some(Class::Type) => bases.push(name(self.bump(), line)),
                 Some(Class::Modifier | Class::Comma) => drop(self.bump()),
-                Some(Class::Keyword) if self.word() == b"extends" => drop(self.bump()),
+                Some(Class::Keyword) if self.word().as_slice() == b"extends" => drop(self.bump()),
                 _ => return bases,
             }
         }
@@ -667,7 +683,7 @@ impl<'a> Reader<'a> {
             }
             _ => {
                 let value = self.starts().then(|| self.expression(VALUE));
-                if word == b"throw" { thrown(value, line, self.line) } else { included(value, line, self.line) }
+                if word.as_slice() == b"throw" { thrown(value, line, self.line) } else { included(value, line, self.line) }
             }
         }
     }
