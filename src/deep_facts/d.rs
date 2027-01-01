@@ -3,7 +3,7 @@
 //! What the tree means is in `src/parser/d_record.rs`, for both readers.
 
 use super::*;
-use crate::parser::d_record::Writer;
+use crate::parser::d_record::{typed_routine, Writer};
 use crate::parser::d_tree::{imported, name, routine_name, values, Expr, Node, Routine, Try, Type};
 use crate::parser::fortran::MAX_DEPTH;
 
@@ -21,6 +21,13 @@ impl Walker<'_> {
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a sum may have any length.
     fn d_expression(&self, id: u32, depth: u32) -> Expr {
+        if !matches!(
+            self.kind(id),
+            "assignment" | "pair" | "binary" | "conditional" | "update" | "declaration" | "function_definition" | "member" | "instance"
+                | "call" | "element_reference" | "function_type_expression"
+        ) {
+            return self.d_operand(id, depth);
+        }
         let mut chain = Vec::new();
         let mut at = id;
         while matches!(
@@ -62,24 +69,33 @@ impl Walker<'_> {
             "pair" if has_two => Expr::pair(left, self.d_nested(last, depth)),
             "binary" if has_two => Expr::infix(left, self.d_nested(last, depth)),
             "conditional" => {
-                let mut sides = Vec::new();
+                let mut first_side = None;
+                let mut second_side = None;
+                let mut count = 0u32;
                 let mut c = second;
                 while c != NONE {
                     if self.d_is_value(c) {
-                        sides.push(self.d_nested(c, depth));
+                        count += 1;
+                        if count == 1 {
+                            first_side = Some(self.d_nested(c, depth));
+                        } else if count == 2 {
+                            second_side = Some(self.d_nested(c, depth));
+                        }
                     }
                     c = self.node(c).next_sibling;
                 }
-                if sides.len() == 2 {
-                    let other = sides.remove(1);
-                    Expr::choice(left, sides.remove(0), other)
+                if count == 2 {
+                    Expr::choice(left, first_side.unwrap(), second_side.unwrap())
                 } else {
                     left
                 }
             }
             "update" => left.marked(self.text(last), line, end),
             "declaration" => Expr::typed(left, self.text(last), end),
-            "function_definition" => self.d_routine(&self.children(last), line, end, depth),
+            "function_definition" => {
+                let returns = left.path();
+                typed_routine(self.d_routine(last, line, end, depth), returns)
+            }
             "member" if has_two => Expr::member(left, self.text(last), self.line(last)),
             "instance" => {
                 let args = if self.kind(last) == "template_arguments" {
@@ -105,14 +121,8 @@ impl Walker<'_> {
         self.d_expression(id, depth + 1)
     }
 
-    /// The values and the statements among `parts`, without what separates or
-    /// encloses them.
-    fn d_items(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        parts.iter().filter(|part| self.d_is_value(**part)).map(|part| self.d_nested(*part, depth)).collect()
-    }
-
-    /// Same as `d_items(&self.children(parent), depth)` without allocating the
-    /// intermediate child-index `Vec`.
+    /// The values and the statements among `parent`'s direct children, without
+    /// allocating an intermediate child-index `Vec`.
     fn d_children_items(&self, parent: u32, depth: u32) -> Vec<Expr> {
         let mut out = Vec::new();
         let mut child = self.node(parent).first_child;
@@ -126,22 +136,30 @@ impl Walker<'_> {
     }
 
     /// True for all but the words, the operators and the brackets of a shape.
+    #[inline]
     fn d_is_value(&self, id: u32) -> bool {
         self.node(id).first_child != NONE || matches!(self.kind(id), "identifier" | "constant" | "declared_name" | "default_label")
     }
 
-    fn d_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
-        parts.iter().find(|part| self.kind(**part) == kind).copied()
+    fn d_find_child(&self, parent: u32, kind: &str) -> Option<u32> {
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            if self.kind(child) == kind {
+                return Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
     }
 
-    /// The items of the bracket `kind` among `parts`.
-    fn d_inside(&self, parts: &[u32], kind: &str, depth: u32) -> Vec<Expr> {
-        self.d_find(parts, kind).map_or_else(Vec::new, |found| self.d_children_items(found, depth))
+    /// The items of the first child bracket `kind` under `parent`.
+    fn d_inside_child(&self, parent: u32, kind: &str, depth: u32) -> Vec<Expr> {
+        self.d_find_child(parent, kind).map_or_else(Vec::new, |found| self.d_children_items(found, depth))
     }
 
-    /// The items of the head, with those between each `;` apart.
-    fn d_head(&self, parts: &[u32], depth: u32) -> Vec<Vec<Expr>> {
-        let Some(head) = self.d_find(parts, "head") else {
+    /// The items of the head under `parent`, with those between each `;` apart.
+    fn d_head_child(&self, parent: u32, depth: u32) -> Vec<Vec<Expr>> {
+        let Some(head) = self.d_find_child(parent, "head") else {
             return vec![Vec::new()];
         };
         let mut groups = vec![Vec::new()];
@@ -157,41 +175,57 @@ impl Walker<'_> {
         groups
     }
 
-    fn d_test(&self, parts: &[u32], depth: u32) -> Expr {
-        let head = self.d_find(parts, "head");
+    fn d_test_child(&self, parent: u32, depth: u32) -> Expr {
+        let head = self.d_find_child(parent, "head");
         let line = head.map_or(1, |h| self.line(h));
         let end = head.map_or(line, |h| self.end_line(h));
         let items = head.map_or_else(Vec::new, |h| self.d_children_items(h, depth));
         Expr::list(items, false, line, end)
     }
 
-    /// The statement that a clause holds: the last of `parts`, if it is one.
-    fn d_body(&self, parts: &[u32], depth: u32) -> Expr {
-        let found = parts.iter().skip(1).rfind(|part| {
-            self.node(**part).first_child != NONE
-                && !matches!(self.kind(**part), "head" | "case_label" | "default_label" | "else_clause" | "catch_clause" | "finally_clause")
-        });
-        let line = parts.first().map_or(1, |first| self.line(*first));
-        found.map_or_else(|| Expr::nothing(line, line), |body| self.d_nested(*body, depth))
+    /// The statement that a clause holds: the last non-clause child after the
+    /// leading keyword child of `parent`, if there is one.
+    fn d_body_child(&self, parent: u32, depth: u32) -> Expr {
+        let first = self.node(parent).first_child;
+        let line = if first != NONE { self.line(first) } else { 1 };
+        let mut found = NONE;
+        let mut child = if first != NONE { self.node(first).next_sibling } else { NONE };
+        while child != NONE {
+            if self.node(child).first_child != NONE
+                && !matches!(self.kind(child), "head" | "case_label" | "default_label" | "else_clause" | "catch_clause" | "finally_clause")
+            {
+                found = child;
+            }
+            child = self.node(child).next_sibling;
+        }
+        if found != NONE { self.d_nested(found, depth) } else { Expr::nothing(line, line) }
     }
 
     /// `if (a) b; else if (c) d; else e;`, also with `version` and `debug`.
     fn d_branches(&self, id: u32, depth: u32) -> Node {
         let (mut arms, mut at) = (Vec::new(), id);
         loop {
-            let parts = self.children(at);
             let test = match self.kind(at) {
-                "if_statement" => self.d_test(&parts, depth),
+                "if_statement" => self.d_test_child(at, depth),
                 _ => Expr::nothing(self.line(at), self.line(at)),
             };
-            arms.push((Some(test), self.d_body(&parts, depth)));
-            let Some(other) = self.d_find(&parts, "else_clause").map(|other| self.children(other)) else { break };
-            match other.iter().skip(1).find(|part| self.kind(**part) != "attribute").copied() {
-                Some(next) if matches!(self.kind(next), "if_statement" | "conditional_statement") => at = next,
-                _ => {
-                    arms.push((None, self.d_body(&other, depth)));
+            arms.push((Some(test), self.d_body_child(at, depth)));
+            let Some(other) = self.d_find_child(at, "else_clause") else { break };
+            let first = self.node(other).first_child;
+            let mut next_node = NONE;
+            let mut cur = if first != NONE { self.node(first).next_sibling } else { NONE };
+            while cur != NONE {
+                if self.kind(cur) != "attribute" {
+                    next_node = cur;
                     break;
                 }
+                cur = self.node(cur).next_sibling;
+            }
+            if next_node != NONE && matches!(self.kind(next_node), "if_statement" | "conditional_statement") {
+                at = next_node;
+            } else {
+                arms.push((None, self.d_body_child(other, depth)));
+                break;
             }
         }
         Node::Branch(arms)
@@ -207,7 +241,7 @@ impl Walker<'_> {
             "array" | "fields" | "throw_expression" => return Expr::new(Node::Merge(self.d_children_items(id, depth)), line, end),
             "block" => return Expr::new(Node::Body(self.d_children_items(id, depth)), line, end),
             "case_label" | "default_label" => return Expr::new(Node::Case(self.d_children_items(id, depth)), line, end),
-            "function_body" => return Expr::new(Node::Routine(Box::new(Routine { body: self.d_definition(&[id], depth), ..Routine::default() })), line, end),
+            "function_body" => return Expr::new(Node::Routine(Box::new(Routine { body: self.d_definition_from(id, depth), ..Routine::default() })), line, end),
             "if_statement" | "conditional_statement" => return Expr::new(self.d_branches(id, depth), line, end),
             "new_expression" => return self.d_children_items(id, depth).pop().map_or_else(|| Expr::nothing(line, end), |inner| Expr::made(inner, line)),
             "mixin_statement" => {
@@ -229,108 +263,157 @@ impl Walker<'_> {
                 let op = if first != NONE { self.text(first) } else { &b""[..] };
                 return self.d_children_items(id, depth).pop().map_or_else(|| Expr::nothing(line, end), |inner| inner.marked(op, line, end));
             }
+            "signature" => return self.d_routine(id, line, end, depth),
             _ if self.node(id).first_child == NONE => return Expr::new(Node::Constant, line, end),
             _ => {}
         }
-        let parts = self.children(id);
-        let body = || self.d_body(&parts, depth);
         let node = match self.kind(id) {
             "nested_class" => {
-                let bases = parts.iter().copied().filter(|part| !matches!(self.kind(*part), "call_arguments" | "block"));
-                let bases = self.d_items(&bases.collect::<Vec<u32>>(), depth);
-                Expr::nested(self.d_inside(&parts, "call_arguments", depth), bases, self.d_inside(&parts, "block", depth), line, end)
+                let mut bases = Vec::new();
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if !matches!(self.kind(child), "call_arguments" | "block") && self.d_is_value(child) {
+                        bases.push(self.d_nested(child, depth));
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                Expr::nested(self.d_inside_child(id, "call_arguments", depth), bases, self.d_inside_child(id, "block", depth), line, end)
             }
-            "signature" => return self.d_routine(&parts, line, end, depth),
             "lambda" => {
-                let given = self.d_find(&parts, "parameter_name").map(|name| Expr::declared(self.text(name), line));
-                let params = given.map_or_else(|| self.d_inside(&parts, "lambda_parameters", depth), |name| vec![name]);
-                Node::Routine(Box::new(Routine { params, body: self.d_definition(&parts, depth), ..Routine::default() }))
+                let given = self.d_find_child(id, "parameter_name").map(|name| Expr::declared(self.text(name), line));
+                let params = given.map_or_else(|| self.d_inside_child(id, "lambda_parameters", depth), |name| vec![name]);
+                Node::Routine(Box::new(Routine { params, body: self.d_definition_child(id, depth), ..Routine::default() }))
             }
             "import_declaration" => {
-                let colon = parts.iter().position(|part| self.kind(*part) == ":");
-                let names = colon.map(|colon| self.d_items(&parts[colon..], depth));
-                let modules = self.d_items(&parts[..colon.unwrap_or(parts.len())], depth);
-                imported(parts.first().map_or(&b""[..], |word| self.text(*word)), &modules, names.as_deref())
+                let first = self.node(id).first_child;
+                let word = if first != NONE { self.text(first) } else { &b""[..] };
+                let mut modules = Vec::new();
+                let mut names = None;
+                let mut after_colon = false;
+                let mut child = first;
+                while child != NONE {
+                    if self.kind(child) == ":" {
+                        after_colon = true;
+                        names = Some(Vec::new());
+                    } else if self.d_is_value(child) {
+                        let expr = self.d_nested(child, depth);
+                        if after_colon {
+                            if let Some(ref mut list) = names {
+                                list.push(expr);
+                            }
+                        } else {
+                            modules.push(expr);
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                imported(word, &modules, names.as_deref())
             }
             "aggregate_definition" => {
-                let mut of = self.d_header(&parts, depth);
-                of.body = self.d_inside(&parts, "block", depth);
+                let mut of = self.d_header(id, depth);
+                of.body = self.d_inside_child(id, "block", depth);
                 Node::Type(Box::new(of))
             }
             "enum_definition" => {
-                let mut of = self.d_header(&parts, depth);
-                of.body = values(self.d_inside(&parts, "members", depth));
+                let mut of = self.d_header(id, depth);
+                of.body = values(self.d_inside_child(id, "members", depth));
                 Node::Type(Box::new(of))
             }
-            "while_statement" => Node::While(Box::new(self.d_test(&parts, depth)), Box::new(body())),
-            "do_statement" => Expr::repeated(body(), self.d_find(&parts, "head").map(|_| self.d_test(&parts, depth)), line),
-            "for_statement" => Expr::counted(self.d_head(&parts, depth), body(), line),
+            "while_statement" => Node::While(Box::new(self.d_test_child(id, depth)), Box::new(self.d_body_child(id, depth))),
+            "do_statement" => Expr::repeated(self.d_body_child(id, depth), self.d_find_child(id, "head").map(|_| self.d_test_child(id, depth)), line),
+            "for_statement" => Expr::counted(self.d_head_child(id, depth), self.d_body_child(id, depth), line),
             "foreach_statement" => {
-                let head = self.d_head(&parts, depth);
+                let head = self.d_head_child(id, depth);
                 let targets = head.first().map_or(0, Vec::len);
-                Expr::walked(head.into_iter().flatten().collect(), targets, body(), line)
+                Expr::walked(head.into_iter().flatten().collect(), targets, self.d_body_child(id, depth), line)
             }
-            "switch_statement" => Expr::switched(self.d_test(&parts, depth), body(), line, end),
+            "switch_statement" => Expr::switched(self.d_test_child(id, depth), self.d_body_child(id, depth), line, end),
             "with_statement" => {
-                let of = Expr::new(Node::Merge(vec![self.d_test(&parts, depth)]), line, line);
-                Node::Body(vec![of, body()])
+                let of = Expr::new(Node::Merge(vec![self.d_test_child(id, depth)]), line, line);
+                Node::Body(vec![of, self.d_body_child(id, depth)])
             }
-            "try_statement" => self.d_attempt(&parts, depth),
+            "try_statement" => self.d_attempt(id, depth),
             _ => Node::Constant,
         };
         Expr::new(node, line, end)
     }
 
-    fn d_attempt(&self, parts: &[u32], depth: u32) -> Node {
-        let mut found = Try { body: self.d_body(parts, depth), handlers: Vec::new(), last: None };
-        for part in parts.iter().copied() {
-            match self.kind(part) {
+    fn d_attempt(&self, parent: u32, depth: u32) -> Node {
+        let mut found = Try { body: self.d_body_child(parent, depth), handlers: Vec::new(), last: None };
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            match self.kind(child) {
                 "catch_clause" => {
-                    let inner = self.children(part);
                     let mut names = Vec::new();
-                    self.d_inside(&inner, "head", depth).iter().for_each(|item| item.names(&mut names));
-                    found.handlers.push((names.pop(), self.d_body(&inner, depth)));
+                    self.d_inside_child(child, "head", depth).iter().for_each(|item| item.names(&mut names));
+                    found.handlers.push((names.pop(), self.d_body_child(child, depth)));
                 }
                 "finally_clause" => {
-                    let inner = self.children(part);
-                    found.last = Some(self.d_body(&inner, depth));
+                    found.last = Some(self.d_body_child(child, depth));
                 }
                 _ => {}
             }
+            child = self.node(child).next_sibling;
         }
         Node::Try(Box::new(found))
     }
 
     /// The name and the bases of a type.
-    fn d_header(&self, parts: &[u32], depth: u32) -> Type {
-        let name = self.d_find(parts, "declared_name").map(|name| routine_name(self.text(name)));
-        let bases = parts.iter().filter(|part| self.kind(**part) == "bases");
-        Type { name, bases: bases.flat_map(|bases| self.d_children_items(*bases, depth)).collect(), body: Vec::new() }
-    }
-
-    /// `parts` are the name of a function and what follows it.
-    fn d_routine(&self, parts: &[u32], line: u32, end: u32, depth: u32) -> Expr {
-        let mut found = Routine { name: parts.first().map(|name| routine_name(self.text(*name))), ..Routine::default() };
-        for part in parts.iter().copied() {
-            match self.kind(part) {
-                "parameters" => found.params = self.d_children_items(part, depth),
-                "contract" => {
-                    let inner = self.children(part);
-                    found.body.extend(self.d_inside(&inner, "head", depth));
-                    found.body.extend(self.d_inside(&inner, "checks", depth));
-                }
+    fn d_header(&self, parent: u32, depth: u32) -> Type {
+        let mut name = None;
+        let mut bases = Vec::new();
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            match self.kind(child) {
+                "declared_name" if name.is_none() => name = Some(routine_name(self.text(child))),
+                "bases" => bases.extend(self.d_children_items(child, depth)),
                 _ => {}
             }
+            child = self.node(child).next_sibling;
         }
-        found.body.extend(self.d_definition(parts, depth));
+        Type { name, bases, body: Vec::new() }
+    }
+
+    /// `parent` holds the name of a function and what follows it.
+    fn d_routine(&self, parent: u32, line: u32, end: u32, depth: u32) -> Expr {
+        let first = self.node(parent).first_child;
+        let mut found = Routine {
+            name: (first != NONE).then(|| routine_name(self.text(first))),
+            ..Routine::default()
+        };
+        let mut def_node = NONE;
+        let mut child = first;
+        while child != NONE {
+            match self.kind(child) {
+                "parameters" => found.params = self.d_children_items(child, depth),
+                "contract" => {
+                    found.body.extend(self.d_inside_child(child, "head", depth));
+                    found.body.extend(self.d_inside_child(child, "checks", depth));
+                }
+                "block" | "function_body" | "result" if def_node == NONE => def_node = child,
+                _ => {}
+            }
+            child = self.node(child).next_sibling;
+        }
+        if def_node != NONE {
+            found.body.extend(self.d_definition_from(def_node, depth));
+        }
         Expr::new(Node::Routine(Box::new(found)), line, end)
     }
 
     /// The statements of a function, or the one value it hands on.
-    fn d_definition(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
-        let Some(id) = parts.iter().copied().find(|part| matches!(self.kind(*part), "block" | "function_body" | "result")) else {
-            return Vec::new();
-        };
+    fn d_definition_child(&self, parent: u32, depth: u32) -> Vec<Expr> {
+        let mut child = self.node(parent).first_child;
+        while child != NONE {
+            if matches!(self.kind(child), "block" | "function_body" | "result") {
+                return self.d_definition_from(child, depth);
+            }
+            child = self.node(child).next_sibling;
+        }
+        Vec::new()
+    }
+
+    fn d_definition_from(&self, id: u32, depth: u32) -> Vec<Expr> {
         let (line, end) = (self.line(id), self.end_line(id));
         let node = match self.kind(id) {
             "result" => Node::Return(self.d_children_items(id, depth).pop().map(Box::new)),
