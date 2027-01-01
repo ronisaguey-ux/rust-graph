@@ -3,11 +3,18 @@
 
 use super::*;
 
+/// A type name referenced in C++ source; borrows a byte span from `self.src`
+/// on the hot path to avoid per-identifier heap allocations.
+pub(crate) enum TypeName {
+    Span(u32, u32),
+    Owned(String),
+}
+
 /// A type name in the source.
 pub(crate) struct TypeUse {
     symbol: usize,
     line: u32,
-    name: String,
+    name: TypeName,
     made_with: Option<usize>,
 }
 
@@ -45,26 +52,43 @@ impl<'a> Walker<'a> {
             // `Flag<fits()>`: a call as a template argument reads like the type
             // of a function that returns `fits`. The name is used in both.
             "template_arguments" => {
-                let parts = self.children(id);
-                for pair in parts.windows(2) {
-                    let typed = matches!(self.kind(pair[0]), "plain_type_name" | "user_type_name" | "scoped_type_name");
-                    if let (true, "parameter_list", Some(path)) = (typed, self.kind(pair[1]), self.c_path(pair[0])) {
-                        self.push_call(path, self.line(pair[0]));
+                let mut prev = NONE;
+                let mut part = self.node(id).first_child;
+                while part != NONE {
+                    if prev != NONE
+                        && self.kind(part) == "parameter_list"
+                        && matches!(self.kind(prev), "plain_type_name" | "user_type_name" | "scoped_type_name")
+                    {
+                        if let Some(path) = self.c_path(prev) {
+                            self.push_call(path, self.line(prev));
+                        }
                     }
+                    prev = part;
+                    part = self.node(part).next_sibling;
                 }
             }
             // `CHECK(<, operator<(a, b))`: arguments that are no expressions.
             "arguments" | "raw_group" => {
-                let parts = self.children(id);
-                for (at, &part) in parts.iter().enumerate() {
-                    if self.kind(part) != "operator" {
-                        continue;
+                let mut part = self.node(id).first_child;
+                while part != NONE {
+                    if self.kind(part) == "operator" {
+                        let mut signs = [NONE; 3];
+                        let mut count = 0usize;
+                        let mut cursor = self.node(part).next_sibling;
+                        while cursor != NONE && count < 3 && self.kind(cursor) != "raw_group" {
+                            signs[count] = cursor;
+                            count += 1;
+                            cursor = self.node(cursor).next_sibling;
+                        }
+                        if cursor != NONE && self.kind(cursor) == "raw_group" {
+                            let mut name = String::from("operator");
+                            for &sign in &signs[..count] {
+                                name.push_str(&String::from_utf8_lossy(self.text(sign)));
+                            }
+                            self.push_call(name, self.line(part));
+                        }
                     }
-                    let signs: Vec<u32> = parts[at + 1..].iter().copied().take_while(|&sign| self.kind(sign) != "raw_group").take(3).collect();
-                    if parts.get(at + 1 + signs.len()).is_some_and(|&group| self.kind(group) == "raw_group") {
-                        let name = signs.iter().fold(String::from("operator"), |name, &sign| name + &self.text_string(sign));
-                        self.push_call(name, self.line(part));
-                    }
+                    part = self.node(part).next_sibling;
                 }
                 return false;
             }
@@ -100,7 +124,13 @@ impl<'a> Walker<'a> {
                 let mut part = self.node(id).first_child;
                 while part != NONE {
                     if self.kind(part) == "identifier" {
-                        self.type_uses.push(TypeUse { symbol, line: self.line(part), name: self.text_string(part), made_with: None });
+                        let node = self.node(part);
+                        self.type_uses.push(TypeUse {
+                            symbol,
+                            line: self.line(part),
+                            name: TypeName::Span(node.start, node.end),
+                            made_with: None,
+                        });
                     }
                     part = self.node(part).next_sibling;
                 }
@@ -112,15 +142,29 @@ impl<'a> Walker<'a> {
             }
             // A call that no value around it was read for.
             "new_expression" => {
-                if let Some(class) = self.children(id).into_iter().find_map(|part| self.kind(part).ends_with("type_name").then(|| self.c_path(part)).flatten()) {
-                    let arguments = self.child_of_kind(id, "arguments").map_or(0, |list| self.cpp_count(list));
-                    self.cpp_made(&class, self.line(id), arguments);
+                let mut part = self.node(id).first_child;
+                while part != NONE {
+                    if self.kind(part).ends_with("type_name") {
+                        if let Some(class) = self.c_path(part) {
+                            let arguments = self.child_of_kind(id, "arguments").map_or(0, |list| self.cpp_count(list));
+                            self.cpp_made(&class, self.line(id), arguments);
+                            break;
+                        }
+                    }
+                    part = self.node(part).next_sibling;
                 }
                 return false;
             }
             "call_expression" => {
                 if let (Some(callee), Some(list)) = (self.child_of_kind(id, "identifier"), self.child_of_kind(id, "arguments")) {
-                    self.cpp_made(&self.text_string(callee), self.line(id), self.cpp_count(list));
+                    let node = self.node(callee);
+                    let args = self.cpp_count(list);
+                    self.type_uses.push(TypeUse {
+                        symbol: self.frame().symbol,
+                        line: self.line(id),
+                        name: TypeName::Span(node.start, node.end),
+                        made_with: Some(args),
+                    });
                     self.cpp_operator_use(id);
                 }
                 if !self.call_texts.contains_key(&id) {
@@ -162,7 +206,18 @@ impl<'a> Walker<'a> {
     /// An object of the type `class` is made, which calls its constructor.
     fn cpp_made(&mut self, class: &str, line: u32, arguments: usize) {
         let name = class.rsplit('.').next().unwrap_or_default().to_string();
-        self.type_uses.push(TypeUse { symbol: self.frame().symbol, line, name, made_with: Some(arguments) });
+        self.type_uses.push(TypeUse { symbol: self.frame().symbol, line, name: TypeName::Owned(name), made_with: Some(arguments) });
+    }
+
+    /// Syncs declared C++ `operator*` symbols into `self.cpp_operators` in O(1) amortized.
+    fn sync_cpp_operators(&mut self) {
+        while self.cpp_operators_upto < self.facts.symbols.len() {
+            let symbol = &self.facts.symbols[self.cpp_operators_upto];
+            if symbol.name.starts_with("operator") {
+                self.cpp_operators.insert((symbol.owner.clone(), symbol.name.clone()));
+            }
+            self.cpp_operators_upto += 1;
+        }
     }
 
     /// `a + b`, `a[0]`, `a(1)`: a use of the operator that this file declares
@@ -171,43 +226,58 @@ impl<'a> Walker<'a> {
         if self.facts.vars.is_empty() {
             return;
         }
+        self.sync_cpp_operators();
+        if self.cpp_operators.is_empty() {
+            return;
+        }
+        if self.var_index_upto > self.facts.vars.len() {
+            self.var_index.clear();
+            self.var_index_upto = 0;
+        }
+        while self.var_index_upto < self.facts.vars.len() {
+            let (var, class) = &self.facts.vars[self.var_index_upto];
+            self.var_index.insert(var.clone(), class.clone());
+            self.var_index_upto += 1;
+        }
         let mut sign_owned: Option<String> = None;
         let mut part = self.node(id).first_child;
         while part != NONE {
             if self.kind(part) == "identifier" {
-                let text = self.text(part);
-                if let Some((_, class)) = self.facts.vars.iter().rev().find(|(name, _)| name.as_bytes() == text) {
-                    let sign: &str = match self.kind(id) {
-                        "subscript_expression" => "operator[]",
-                        "call_expression" => "operator()",
-                        _ => {
-                            if sign_owned.is_none() {
-                                let mut op = self.node(id).first_child;
-                                while op != NONE {
-                                    if self.is_layout(op) && !self.text(op).is_empty() {
-                                        sign_owned = Some(format!("operator{}", self.text_string(op).trim()));
-                                        break;
+                if let Ok(ident) = std::str::from_utf8(self.text(part)) {
+                    if let Some(class) = self.var_index.get(ident) {
+                        let sign: &str = match self.kind(id) {
+                            "subscript_expression" => "operator[]",
+                            "call_expression" => "operator()",
+                            _ => {
+                                if sign_owned.is_none() {
+                                    let mut op = self.node(id).first_child;
+                                    while op != NONE {
+                                        if self.is_layout(op) && !self.text(op).is_empty() {
+                                            sign_owned = Some(format!("operator{}", self.text_string(op).trim()));
+                                            break;
+                                        }
+                                        op = self.node(op).next_sibling;
                                     }
-                                    op = self.node(op).next_sibling;
+                                }
+                                match sign_owned.as_deref() {
+                                    Some(s) => s,
+                                    None => return,
                                 }
                             }
-                            match sign_owned.as_deref() {
-                                Some(s) => s,
-                                None => return,
-                            }
-                        }
-                    };
-                    let path = if self.facts.symbols.iter().any(|symbol| symbol.name == sign && symbol.owner == *class) {
-                        format!("{class}.{sign}")
-                    } else if self.facts.symbols.iter().any(|symbol| symbol.name == sign && symbol.owner.is_empty()) {
-                        sign.to_string()
-                    } else {
-                        part = self.node(part).next_sibling;
-                        continue;
-                    };
-                    let line = self.line(id);
-                    self.push_call(path, line);
-                    return;
+                        };
+                        let sign_key = sign.to_string();
+                        let path = if self.cpp_operators.contains(&(class.clone(), sign_key.clone())) {
+                            format!("{class}.{sign}")
+                        } else if self.cpp_operators.contains(&(String::new(), sign_key)) {
+                            sign.to_string()
+                        } else {
+                            part = self.node(part).next_sibling;
+                            continue;
+                        };
+                        let line = self.line(id);
+                        self.push_call(path, line);
+                        return;
+                    }
                 }
             }
             part = self.node(part).next_sibling;
@@ -228,18 +298,31 @@ impl<'a> Walker<'a> {
                 ctor_arities.insert((symbol.name.clone(), symbol.params.len()));
             }
         }
-        let mut filed = std::collections::HashSet::new();
-        for TypeUse { symbol, line, name, made_with } in std::mem::take(&mut self.type_uses) {
-            let Some(&class_idx) = class_indices.get(&name) else {
+        if class_indices.is_empty() {
+            self.type_uses.clear();
+            return;
+        }
+        let mut filed: std::collections::HashSet<(usize, u32, usize)> = std::collections::HashSet::new();
+        let type_uses = std::mem::take(&mut self.type_uses);
+        for TypeUse { symbol, line, name, made_with } in type_uses {
+            let name_cow: std::borrow::Cow<'_, str> = match &name {
+                TypeName::Span(s, e) => String::from_utf8_lossy(&self.src[*s as usize..*e as usize]),
+                TypeName::Owned(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            };
+            let Some(&class_idx) = class_indices.get(name_cow.as_ref()) else {
                 continue;
             };
             let target_symbol = match made_with {
                 None => symbol,
-                Some(count) if ctor_arities.contains(&(name.clone(), count)) => class_idx,
+                Some(count) if ctor_arities.contains(&(name_cow.as_ref().to_string(), count)) => class_idx,
                 Some(_) => continue,
             };
-            if filed.insert((target_symbol, line, name.clone())) {
-                self.facts.symbols[target_symbol].calls.push(Call { path: name, line });
+            if filed.insert((target_symbol, line, class_idx)) {
+                let path = match name {
+                    TypeName::Owned(s) => s,
+                    TypeName::Span(_, _) => name_cow.into_owned(),
+                };
+                self.facts.symbols[target_symbol].calls.push(Call { path, line });
             }
         }
         for at in 0..self.facts.symbols.len() {
@@ -259,7 +342,8 @@ impl<'a> Walker<'a> {
     /// The parameters whose types this file names, each with its type.
     pub(crate) fn cpp_param_types(&mut self, list: u32) -> Vec<(String, String)> {
         let (mut out, mut class) = (Vec::new(), None);
-        for part in self.children(list) {
+        let mut part = self.node(list).first_child;
+        while part != NONE {
             match self.kind(part) {
                 "," => class = None,
                 "plain_type_name" | "user_type_name" | "scoped_type_name" => {
@@ -272,6 +356,7 @@ impl<'a> Walker<'a> {
                 }
                 _ => {}
             }
+            part = self.node(part).next_sibling;
         }
         out.retain(|(_, class)| self.type_is_known(class));
         out
@@ -284,7 +369,15 @@ impl<'a> Walker<'a> {
     /// `for (const auto& item : items())`: what the loop runs over.
     fn cpp_range(&mut self, id: u32) {
         let Some(header) = self.c_descendant(id, "range_for_header") else { return };
-        let (Some(name), Some(&range)) = (self.declarator_name(header), self.children(header).iter().rfind(|&&part| !self.is_layout(part))) else {
+        let mut last_range = None;
+        let mut part = self.node(header).first_child;
+        while part != NONE {
+            if !self.is_layout(part) {
+                last_range = Some(part);
+            }
+            part = self.node(part).next_sibling;
+        }
+        let (Some(name), Some(range)) = (self.declarator_name(header), last_range) else {
             return;
         };
         let (line, mut value) = (self.line(id), String::from("[\"m\",[[\"n\","));
@@ -309,30 +402,33 @@ impl<'a> Walker<'a> {
     /// The names under `id`: those joined by `::` make up one path, which ends
     /// where template arguments start.
     fn cpp_names(&mut self, id: u32, path: &mut String, parts: &mut Vec<String>) {
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
             match self.kind(child) {
                 "identifier" => {
                     if !path.is_empty() {
                         path.push('.');
                     }
-                    path.push_str(&self.text_string(child));
+                    path.push_str(&String::from_utf8_lossy(self.text(child)));
                 }
                 "template_arguments" => {
                     cpp_end_name(path, parts);
-                    for argument in self.children(child) {
+                    let mut argument = self.node(child).first_child;
+                    while argument != NONE {
                         match self.kind(argument) {
-                            "identifier" | "nullptr" => path.push_str(&self.text_string(argument)),
+                            "identifier" | "nullptr" => path.push_str(&String::from_utf8_lossy(self.text(argument))),
                             "type_specifier" | "declaration_specifiers"
                                 if self.c_has_kind(argument, "decltype_arguments")
                                     || self.c_has_kind(argument, "template_arguments") =>
                             {
                                 self.cpp_names(argument, path, parts);
                             }
-                            "type_specifier" | "declaration_specifiers" => path.push_str(self.text_string(argument).trim()),
+                            "type_specifier" | "declaration_specifiers" => path.push_str(String::from_utf8_lossy(self.text(argument)).trim()),
                             kind if kind.ends_with("expression") => parts.push(self.form(argument)),
                             _ => self.cpp_names(argument, path, parts),
                         }
                         cpp_end_name(path, parts);
+                        argument = self.node(argument).next_sibling;
                     }
                 }
                 // `decltype(make<T>(0))::value`, `decltype(Box<T>::Val)::N`
@@ -345,6 +441,7 @@ impl<'a> Walker<'a> {
                 }
                 _ => self.cpp_names(child, path, parts),
             }
+            child = self.node(child).next_sibling;
         }
     }
 
@@ -501,13 +598,14 @@ impl<'a> Walker<'a> {
     /// that an override links to.
     fn cpp_prototype(&mut self, id: u32, list: u32) {
         let Some(name) = self.declarator_name(id) else { return };
-        let (line, text) = (self.line(id), self.text_string(id));
-        if text.trim_start().starts_with("typedef") {
+        let line = self.line(id);
+        let raw = self.text(id);
+        if raw.trim_ascii_start().starts_with(b"typedef") {
             let known = self.facts.symbols.iter().any(|symbol| symbol.name == name && symbol.owner.is_empty());
             if self.c_has_kind(id, "parenthesized_declarator") && !known {
                 self.add_symbol(name, String::new(), KIND_CLASS, line, Vec::new());
             }
-        } else if text.contains("= 0") && self.frame().container && !self.frame().class.is_empty() {
+        } else if raw.windows(3).any(|w| w == b"= 0") && self.frame().container && !self.frame().class.is_empty() {
             let owner = self.frame().class.clone();
             let params = self.c_params(list);
             let index = self.add_symbol(name, owner, KIND_FUNCTION, line, params);

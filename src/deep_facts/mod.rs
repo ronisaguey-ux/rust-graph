@@ -689,6 +689,10 @@ struct Walker<'a> {
     /// type is made with. The class may be written after them, so they are told
     /// from other types once all are read.
     type_uses: Vec<cpp::TypeUse>,
+    /// Declared C++ `(owner, operator_name)` symbols synced lazily from
+    /// `facts.symbols[..cpp_operators_upto]` so `cpp_operator_use` stays O(1).
+    cpp_operators: std::collections::HashSet<(String, String)>,
+    cpp_operators_upto: usize,
     /// The same for Kotlin, by the symbol the call is written for: a block that
     /// is a value and holds a function of its own is read under both.
     kotlin_calls: std::collections::HashMap<(usize, u32), String>,
@@ -987,6 +991,8 @@ impl<'a> Walker<'a> {
             call_texts: std::collections::HashMap::new(),
             java_call_nodes: std::collections::HashMap::new(),
             type_uses: Vec::new(),
+            cpp_operators: std::collections::HashSet::new(),
+            cpp_operators_upto: 0,
             kotlin_calls: std::collections::HashMap::new(),
             export_depth: 0,
             pending_annotations: Vec::new(),
