@@ -29,7 +29,12 @@ const CARD: usize = 72;
 
 /// The byte at which column `at` (from 0) of the line starts, and whether the
 /// line gets that far. A tab goes on to the next multiple of eight.
+#[inline]
 fn column(line: &[u8], at: usize) -> usize {
+    let limit = at.min(line.len());
+    if !line[..limit].iter().any(|&b| b == b'\t' || b >= 0x80) {
+        return limit;
+    }
     let mut seen = 0;
     for (index, byte) in line.iter().enumerate() {
         if seen >= at {
@@ -76,54 +81,55 @@ fn stated(line: &[u8]) -> Option<bool> {
     }
 }
 
-/// True if the file is of the fixed format: more of its lines start with a
-/// number or a mark in its column than with code before that column.
-fn is_fixed(src: &[u8]) -> bool {
-    let (mut fixed, mut free) = (0, 0);
-    for (_, line) in split(src) {
-        if let Some(stated) = stated(line) {
-            return stated;
-        }
-        let at = column(line, NUMBERED);
-        let (number, rest) = (trimmed(&line[..at]), &line[at..]);
-        let mark = rest.first().copied().unwrap_or(b' ');
-        if number.is_empty() {
-            match mark {
-                b'*' | b'/' | b'-' | b'$' => fixed += 1,
-                b'D' | b'd' if rest.get(1) == Some(&b' ') => fixed += 1,
-                b' ' | b'\t' => {}
-                _ => free += 1,
-            }
-        } else if number.contains(&b' ') || !matches!(mark, b'*' | b'/' | b'-' | b'D' | b'd' | b' ' | b'$') {
-            free += 1;
-        } else if !number.iter().all(u8::is_ascii_digit) && line[0] == b' ' {
-            free += 1;
-        } else if at == NUMBERED && line[0] != b' ' {
-            fixed += 1;
-        }
-    }
-    fixed >= free
-}
-
 /// True for what a card has after its code: a name or a number, no code.
 fn is_label(text: &[u8]) -> bool {
     text.last() != Some(&b'.') && text.iter().all(|byte| byte.is_ascii_alphanumeric() || b".#@$*-_+/<>=".contains(byte))
 }
 
-/// True if what stands after the code of most lines is a label. Else the lines
-/// are longer than a card.
-fn has_labels(src: &[u8]) -> bool {
-    let (mut labels, mut all) = (0, 0);
+/// Detects `(is_fixed, has_labels)` in a single pass over `src`.
+fn detect_layout(src: &[u8]) -> (bool, bool) {
+    let (mut fixed, mut free) = (0usize, 0usize);
+    let (mut labels, mut all) = (0usize, 0usize);
+    let mut explicit: Option<bool> = None;
     for (_, line) in split(src) {
-        let mark = line.get(column(line, NUMBERED)).copied().unwrap_or(b'*');
-        let tail = trimmed(&line[column(line, CARD)..]);
-        if tail.is_empty() || matches!(mark, b'*' | b'/') {
-            continue;
+        if explicit.is_none() {
+            if let Some(s) = stated(line) {
+                explicit = Some(s);
+                if !s {
+                    return (false, false);
+                }
+            }
         }
-        all += 1;
-        labels += usize::from(is_label(tail));
+        let at = column(line, NUMBERED);
+        let rest = &line[at..];
+        let mark = rest.first().copied().unwrap_or(b' ');
+        if explicit.is_none() {
+            let number = trimmed(&line[..at]);
+            if number.is_empty() {
+                match mark {
+                    b'*' | b'/' | b'-' | b'$' => fixed += 1,
+                    b'D' | b'd' if rest.get(1) == Some(&b' ') => fixed += 1,
+                    b' ' | b'\t' => {}
+                    _ => free += 1,
+                }
+            } else if number.contains(&b' ') || !matches!(mark, b'*' | b'/' | b'-' | b'D' | b'd' | b' ' | b'$') {
+                free += 1;
+            } else if !number.iter().all(u8::is_ascii_digit) && line[0] == b' ' {
+                free += 1;
+            } else if at == NUMBERED && line[0] != b' ' {
+                fixed += 1;
+            }
+        }
+        if line.len() > CARD && !matches!(mark, b'*' | b'/') {
+            let tail = trimmed(&line[column(line, CARD)..]);
+            if !tail.is_empty() {
+                all += 1;
+                labels += usize::from(is_label(tail));
+            }
+        }
     }
-    labels * 2 >= all
+    let is_fixed = explicit.unwrap_or(fixed >= free);
+    (is_fixed, is_fixed && labels * 2 >= all)
 }
 
 /// True for a line that tells the compiler something: `CBL LIB`, `>>IF A`, `EJECT`.
@@ -167,12 +173,11 @@ pub fn has_continuation(src: &[u8]) -> bool {
 
 /// The lines, and whether they are of the fixed format.
 pub fn lines(src: &[u8]) -> (Vec<Line>, bool) {
-    let fixed = is_fixed(src);
-    let cut = fixed && has_labels(src);
+    let (fixed, cut) = detect_layout(src);
     let mut out = Vec::with_capacity(src.len() / 48 + 1);
     for (start, line) in split(src) {
         let end = start + line.len();
-        let mark = column(line, if fixed { NUMBERED } else { 0 });
+        let mark = if fixed { column(line, NUMBERED) } else { 0 };
         let to = if cut { column(line, CARD) } else { line.len() };
         let first = line.get(mark).copied().unwrap_or(b' ');
         // ACUCOBOL terminal format uses `\D` at column 1 for debugging lines.
