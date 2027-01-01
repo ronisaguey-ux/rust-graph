@@ -253,3 +253,53 @@ class Service {
     ];
     both("casts_mocks_fields", body, &facts, &[]);
 }
+
+#[test]
+fn method_return_types_anonymous_classes_and_chained_receivers_resolve_calls() {
+    let body = "class Helper {
+    void work() {}
+}
+class Other {
+    void work() {}
+}
+class Service {
+    def fieldFromHelper = makeLater()
+    void run() {
+        def fromMethod = makeLater()
+        def fromThis = this.makeLater()
+        def anon = new Helper() { void extra() {} }
+        def ambig = overloaded()
+        fromMethod.work()
+        fromThis.work()
+        fieldFromHelper.work()
+        this.fieldFromHelper.work()
+        anon.work()
+        makeLater().work()
+        new Helper().work()
+        Mock(Helper).work()
+        (new Helper() { void extra() {} }).work()
+        fromMethod.with { it.work() }
+        fromMethod.tap { it.work() }
+        ambig.work()
+    }
+    Helper makeLater() { new Helper() }
+    Helper overloaded() { new Helper() }
+    Other overloaded(int n) { new Other() }
+}
+";
+    let facts = [
+        r#"["fromMethod.work",14,"a.groovy:Helper.work",null,0]"#,
+        r#"["fromThis.work",15,"a.groovy:Helper.work",null,0]"#,
+        r#"["fieldFromHelper.work",16,"a.groovy:Helper.work",null,0]"#,
+        r#"["self.fieldFromHelper.work",17,"a.groovy:Helper.work",null,0]"#,
+        r#"["anon.work",18,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",19,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",20,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",21,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",22,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",23,"a.groovy:Helper.work",null,0]"#,
+        r#"["Helper.work",24,"a.groovy:Helper.work",null,0]"#,
+        r#"["ambig.work",25,null,null,0]"#,
+    ];
+    both("return_types_and_chains", body, &facts, &[]);
+}
