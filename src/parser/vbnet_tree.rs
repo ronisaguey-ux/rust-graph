@@ -93,6 +93,7 @@ pub(crate) struct Type {
     pub name: String,
     pub private: bool,
     pub is_enum: bool,
+    pub is_module: bool,
     pub bases: Vec<Expr>,
     pub body: Expr,
 }
@@ -371,6 +372,7 @@ impl Expr {
             return Expr::body(items, line, end);
         }
         let is_enum = word.eq_ignore_ascii_case(b"enum");
+        let is_module = word.eq_ignore_ascii_case(b"module");
         let (mut bases, mut rest) = (Vec::new(), Vec::new());
         for item in items {
             match item.node {
@@ -379,7 +381,7 @@ impl Expr {
             }
         }
         let body = Expr::body(rest, line, end);
-        Expr::new(Node::Type(Box::new(Type { name, private: false, is_enum, bases, body })), line, end)
+        Expr::new(Node::Type(Box::new(Type { name, private: false, is_enum, is_module, bases, body })), line, end)
     }
 
     /// The statements before the first clause, and each clause with those up to

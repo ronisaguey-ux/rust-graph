@@ -20,9 +20,32 @@ pub(crate) struct Writer<'s, S: Sink> {
     /// The name of the function being read, and whether it is stored into: that
     /// is what the function results in.
     result: (String, bool),
+    /// Public `Module` names declared in this file: their members are callable
+    /// bare across VB files.
+    modules: Vec<String>,
+    /// Reusable scratch buffer for formatting event JSON without per-event allocations.
+    buf: String,
 }
 
 /// True for a word that turns its first argument into another type.
+fn push_quoted(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 fn converts(name: &str) -> bool {
     matches!(
         name,
@@ -73,10 +96,16 @@ impl<'s, S: Sink> Writer<'s, S> {
             scopes: vec![HashMap::new()],
             subjects: Vec::new(),
             result: (String::new(), false),
+            modules: Vec::new(),
+            buf: String::with_capacity(128),
         };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
-        writer.sink.facts().vars.extend(known);
+        let vars = &mut writer.sink.facts().vars;
+        vars.extend(known);
+        for module in writer.modules {
+            vars.push((format!("module {module}"), module));
+        }
     }
 
     fn typed(&mut self, name: String, class: &str) {
@@ -159,7 +188,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             Node::Return(value) => {
                 let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
-                self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{},{value}]", expr.line);
+                self.sink.event(&self.buf);
             }
             Node::Assign(target, value, keeps) => self.assign(expr.line, target, value, *keeps),
             Node::Routine(routine) if routine.name.is_some() => self.define(routine, expr),
@@ -188,7 +219,9 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(&self.buf);
         }
     }
 
@@ -196,16 +229,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let mut buf = String::with_capacity(24 + value.len() + names.len() * 16);
-        let _ = write!(buf, "[\"a\",{line},[");
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
-                buf.push(',');
+                self.buf.push(',');
             }
-            buf.push_str(&quoted(name));
+            push_quoted(&mut self.buf, name);
         }
-        let _ = write!(buf, "],{value},{}]", u8::from(weak));
-        self.sink.event(&buf);
+        let _ = write!(self.buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&self.buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -318,6 +351,9 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// A type holds its routines; what else runs in it belongs around it.
     fn contain(&mut self, of: &Type, expr: &Expr) {
         let bases = of.bases.iter().filter_map(Expr::path).collect();
+        if of.is_module && !of.private && !of.name.is_empty() && !self.modules.contains(&of.name) {
+            self.modules.push(of.name.clone());
+        }
         self.sink.contain(of.name.clone(), bases, expr.line);
         self.expose(of.private);
         self.scopes.push(HashMap::new());
@@ -415,7 +451,11 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.scopes.pop();
         let (name, stored) = std::mem::replace(&mut self.result, around);
         if stored {
-            self.sink.event(&format!("[\"r\",{},{}]", expr.end, atom(&name)));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"r\",{},[\"n\",", expr.end);
+            push_quoted(&mut self.buf, &name);
+            self.buf.push_str("]]");
+            self.sink.event(&self.buf);
         }
         self.sink.close(expr.end);
     }
