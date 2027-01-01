@@ -311,6 +311,14 @@ rust_graph_deep::grammar! { SQL {
         KW_PREPARED = "PREPARED",
         KW_WORK = "WORK",
         KW_WITHOUT = "WITHOUT",
+        KW_CALL = "CALL",
+        KW_LOCK = "LOCK",
+        KW_LOAD = "LOAD",
+        KW_REASSIGN = "REASSIGN",
+        KW_ACCESS = "ACCESS",
+        KW_COMPRESSION = "COMPRESSION",
+        KW_STORAGE = "STORAGE",
+        KW_RESTART = "RESTART",
     }
 
     program: (_statement | ";")*,
@@ -388,15 +396,22 @@ rust_graph_deep::grammar! { SQL {
             | create_event_trigger_statement
             | create_tablespace_statement
             | create_language_statement
+            | create_group_statement
+            | create_access_method_statement
+            | call_statement
+            | lock_statement
+            | load_statement
+            | security_label_statement
+            | reassign_statement
         ),
 
     // ---- statements ----
 
     with_statement: "WITH" ["RECURSIVE"] (common_table_expression % ",") _with_body,
     _with_body:
-        select_statement | values_statement | insert_statement | update_statement | delete_statement,
+        select_statement | values_statement | table_statement | insert_statement | update_statement | delete_statement,
     common_table_expression: _entity [column_list] "AS" [["NOT"] "MATERIALIZED"] cte_body,
-    cte_body: "(" (select_statement | values_statement | insert_statement | update_statement | delete_statement) ")",
+    cte_body: "(" (with_statement | select_statement | values_statement | table_statement | insert_statement | update_statement | delete_statement) ")",
 
     select_statement:
         "SELECT"
@@ -408,18 +423,19 @@ rust_graph_deep::grammar! { SQL {
         [group_clause]
         [having_clause]
         [window_clause]
-        [set_operator select_statement]
+        [set_operator _set_term]
         [order_clause]
         [limit_clause]
         [locking_clause],
+    _set_term: select_statement | values_statement | table_statement | paren_expression,
     locking_clause:
         "FOR" ("UPDATE" | "NO" "KEY" "UPDATE" | _entity [_entity])
         ["OF" (table_name % ",")] [_entity [_entity]],
     select_item: "*" | qualified_star | _expression ["AS"] [alias],
-    into_clause: "INTO" ["TEMP" | "TEMPORARY" | "UNLOGGED"] ["TABLE"] _entity,
+    into_clause: "INTO" ["TEMP" | "TEMPORARY" | "UNLOGGED"] ["TABLE"] qualified_entity,
     qualified_star: _entity "." "*",
     alias: _entity | "TRUE" | "FALSE" | "CONSTRAINT",
-    set_operator: "UNION" ["ALL"] | "INTERSECT" | "EXCEPT",
+    set_operator: "UNION" ["ALL" | "DISTINCT"] | "INTERSECT" ["ALL" | "DISTINCT"] | "EXCEPT" ["ALL" | "DISTINCT"],
 
     from_clause: "FROM" (table_reference % ","),
     table_reference:
@@ -493,17 +509,19 @@ rust_graph_deep::grammar! { SQL {
         [
             "PARTITION" "OF" qualified_entity [table_body]
             [("FOR" "VALUES" partition_bound | "DEFAULT")] [partition_by]
-            | "OF" _entity [table_body]
+            | "OF" (qualified_entity | "NOTHING") [table_body]
             | table_body [partition_by] [inherits_clause] [create_table_tail]
+              ["AS" (select_statement | with_statement | values_statement | table_statement) ["WITH" ["NO"] _entity]]
             | [partition_by] [inherits_clause] [create_table_tail]
-              "AS" (select_statement | with_statement | values_statement) ["WITH" ["NO"] _entity]
+              "AS" (select_statement | with_statement | values_statement | table_statement) ["WITH" ["NO"] _entity]
         ],
     partition_by: "PARTITION" "BY" _entity partition_values,
-    partition_values: "(" (_expression % ",") ")",
+    partition_values: "(" (partition_key_item % ",") ")",
+    partition_key_item: _expression [_entity],
     partition_bound:
         "IN" partition_values
         | "FROM" partition_values "TO" partition_values
-        | "WITH" partition_values,
+        | "WITH" storage_params,
     inherits_clause: "INHERITS" parent_list,
     parent_list: "(" (table_name % ",") ")",
     create_table_tail:
@@ -519,24 +537,26 @@ rust_graph_deep::grammar! { SQL {
         (
             "PRIMARY" "KEY" column_list
             | "UNIQUE" ["NULLS" "NOT" "DISTINCT"] column_list
-            | "FOREIGN" "KEY" column_list "REFERENCES" _entity [column_list] (referential_action)*
+            | "FOREIGN" "KEY" column_list "REFERENCES" qualified_entity [column_list] (referential_action)*
             | "EXCLUDE" ["USING" _entity] exclusion_list [where_clause]
             | "CHECK" check_body
         ) constraint_attrs,
     constraint_attrs:
-        (["NOT"] "DEFERRABLE" ["INITIALLY" _entity] | "NO" _entity | "NOT" _entity)*,
+        (["NOT"] "DEFERRABLE" ["INITIALLY" _entity] | "NO" _entity | "NOT" _entity | _entity)*,
     exclusion_list: "(" (exclusion_item % ",") ")",
     exclusion_item: _expression "WITH" operator_name,
-    column_definition: _column [data_type] (column_constraint)*,
+    column_definition: _column ["WITH" _entity] [data_type] (column_constraint)*,
     column_constraint:
         "PRIMARY" "KEY" ["AUTOINCREMENT"]
         | "NOT" "NULL"
         | "NULL"
         | "UNIQUE"
-        | "REFERENCES" _entity [column_list] (referential_action)*
+        | "REFERENCES" qualified_entity [column_list] (referential_action)*
         | "DEFAULT" _expression
-        | "CHECK" check_body
+        | "CHECK" check_body constraint_attrs
         | "COLLATE" _entity
+        | "COMPRESSION" _entity
+        | "STORAGE" _entity
         | "GENERATED" ("ALWAYS" | "BY" "DEFAULT") "AS"
           ("IDENTITY" [identity_options] | generated_expr _entity)
         | "CONSTRAINT" _entity
@@ -547,14 +567,14 @@ rust_graph_deep::grammar! { SQL {
     check_body: "(" _expression ")",
     identity_options: "(" ((identity_option)*) ")",
     identity_option:
-        "START" ["WITH"] NUMBER
+        "START" ["WITH"] [MINUS] NUMBER
         | "NO" _entity
         | "AS" data_type
-        | _entity ["="] [_explain_option_value],
+        | _entity ["BY" | "WITH" | "="] [_explain_option_value],
     generated_expr: "(" _expression ")",
 
-    data_type: _type_name (_type_word | type_arguments)* [array_suffixes],
-    _type_name: IDENT | QUOTED_IDENT | "TEXT" | "INTERVAL",
+    data_type: _type_name ("." _type_name)* (_type_word | type_arguments)* [array_suffixes],
+    _type_name: IDENT | QUOTED_IDENT | "TEXT" | "INTERVAL" | "TIME",
     _type_word:
         WITH_TIME_ZONE
         | "PRECISION" | "VARYING" | "UNSIGNED" | "SIGNED" | "ZEROFILL",
@@ -562,51 +582,68 @@ rust_graph_deep::grammar! { SQL {
     array_suffixes: ARRAY_SUFFIX [array_suffixes],
 
     create_view_statement:
-        "CREATE" [OR_REPLACE] ["TEMP" | "TEMPORARY"] "VIEW" ["IF" "NOT" "EXISTS"] _entity [column_list]
+        "CREATE" [OR_REPLACE] ["TEMP" | "TEMPORARY"] ["RECURSIVE"] "VIEW" ["IF" "NOT" "EXISTS"] qualified_entity [column_list]
         ["WITH" storage_params]
-        "AS" (select_statement | with_statement | values_statement)
+        "AS" (select_statement | with_statement | values_statement | table_statement)
         ["WITH" [_entity] "CHECK" _entity],
     create_index_statement:
-        "CREATE" ["UNIQUE"] "INDEX" ["CONCURRENTLY"] ["IF" "NOT" "EXISTS"] [_entity] "ON" ["ONLY"] _entity ["USING" _entity]
+        "CREATE" ["UNIQUE"] "INDEX" ["CONCURRENTLY"] ["IF" "NOT" "EXISTS"] [_entity] "ON" ["ONLY"] qualified_entity ["USING" _entity]
         index_column_list [_entity column_list] ["NULLS" "NOT" "DISTINCT"]
         ["WITH" storage_params] ["TABLESPACE" _entity] [where_clause],
     index_column_list: "(" (index_item % ",") ")",
     index_item: _expression ["ASC" | "DESC"] [_entity [call_arguments]] [nulls_order],
 
-    create_schema_statement: "CREATE" "SCHEMA" ["IF" "NOT" "EXISTS"] _entity,
-    create_sequence_statement: "CREATE" "SEQUENCE" ["IF" "NOT" "EXISTS"] _entity (sequence_option)*,
+    create_schema_statement:
+        "CREATE" "SCHEMA" ["IF" "NOT" "EXISTS"]
+        _entity [_entity [_entity]]
+        (_statement_body)*,
+    create_sequence_statement:
+        "CREATE" ["TEMP" | "TEMPORARY" | "UNLOGGED"] "SEQUENCE" ["IF" "NOT" "EXISTS"] qualified_entity (sequence_option)*,
     sequence_option:
-        "START" ["WITH"] NUMBER
+        "START" ["WITH"] [MINUS] NUMBER
         | "AS" data_type
         | "NO" _entity
-        | _entity ["BY" | "WITH"] [NUMBER | _entity],
+        | _entity ["BY" | "WITH"] [[MINUS] NUMBER | qualified_entity],
     create_type_statement:
-        "CREATE" "TYPE" _entity
-        ["AS" ("ENUM" enum_values | "RANGE" range_options | table_body)],
+        "CREATE" "TYPE" qualified_entity
+        ["AS" ("ENUM" enum_values | "RANGE" range_options | table_body) | range_options],
     range_options: "(" (vacuum_option % ",") ")",
     enum_values: "(" (STRING % ",") ")",
     create_extension_statement:
         "CREATE" "EXTENSION" ["IF" "NOT" "EXISTS"] _entity
         ["WITH" ["SCHEMA" _entity] [_entity STRING] ["FROM" _entity]] ["CASCADE"],
     create_function_statement:
-        "CREATE" [OR_REPLACE] ("FUNCTION" | "PROCEDURE") _entity [function_parameters]
+        "CREATE" [OR_REPLACE] ("FUNCTION" | "PROCEDURE") qualified_entity [function_parameters]
         (function_body_atomic | function_loose_word)*,
     /// A parameter list is not a call: it holds `name type [DEFAULT expr]`,
     /// `OUT`/`INOUT` modes and types with their own parens. Read loosely inside
     /// the parens; nothing follows it that a word could be mistaken for.
     function_parameters: "(" (parameter_word)* ")",
     parameter_word:
-        _entity | NUMBER | STRING | "," | "=" | "DEFAULT" | "IN" | "TABLE" | parameter_parens,
+        _entity | NUMBER | STRING | "," | "." | "=" | ARRAY_SUFFIX | MINUS | PLUS
+        | "DEFAULT" | "IN" | "TABLE" | WITH_TIME_ZONE
+        | "INTERVAL" | "NOT" | "NULL" | "TRUE" | "FALSE" | "ANY" | "ARRAY"
+        | "ALL" | "ORDER" | "BY" | STAR
+        | parameter_parens,
     parameter_parens: "(" (parameter_word)* ")",
     function_loose_word:
-        _entity | STRING | NUMBER | "," | "=" | function_parens
-        | "RETURNS" | "TABLE" | "SET" | "TO" | "FROM" | "CURRENT" | "AS" | "NOT" | "NULL"
-        | "ON" | "DEFINER" | "INVOKER" | "WINDOW" | "COST",
+        _entity | STRING | NUMBER | "," | "." | "=" | ARRAY_SUFFIX | COLON2
+        | PLUS | MINUS | STAR | SLASH | PERCENT | CONCAT | NE | NE2 | LT | GT | LE | GE | OP
+        | ARROW | ARROW2 | LBRACKET | RBRACKET | PLACEHOLDER | function_parens
+        | "RETURNS" | "TABLE" | "TRIGGER" | "SET" | "TO" | "FROM" | "CURRENT" | "AS" | "NOT" | "NULL"
+        | "ON" | "DEFINER" | "INVOKER" | "WINDOW" | "COST" | WITH_TIME_ZONE
+        | "INTERVAL" | "TRUE" | "FALSE" | "DEFAULT" | "IN"
+        | "SELECT" | "VALUES" | "WHERE" | "AND" | "OR" | "IS" | "CASE" | "WHEN" | "THEN" | "ELSE" | "END"
+        | "ORDER" | "BY" | "GROUP" | "HAVING" | "LIMIT" | "OFFSET" | "DISTINCT" | "ALL" | "ANY" | "ARRAY"
+        | "CAST" | "EXISTS" | "UNION" | "INTERSECT" | "EXCEPT" | "INTO" | "OVER" | "PARTITION" | "FILTER"
+        | "COLLATE" | "AT" | "ZONE" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "OUTER" | "FULL" | "CROSS"
+        | "USING" | "WITH" | "RECURSIVE" | "LIKE" | "ILIKE" | "BETWEEN" | "INSERT" | "UPDATE" | "DELETE"
+        | "RETURNING" | "DO" | "NOTHING" | "RESET" | "SHOW",
     function_parens: "(" (function_loose_word)* ")",
     function_body_atomic: "BEGIN" _entity ((_statement_body [";"])*) "END",
 
     alter_statement:
-        "ALTER" "TABLE" ["IF" "EXISTS"] ["ONLY"] _entity
+        "ALTER" "TABLE" ["IF" "EXISTS"] ["ONLY"] qualified_entity
         [(alter_action % ",")] alter_post_action_tail
         | "ALTER" (alter_target_word)+ alter_loose_tail,
     alter_target_word:
@@ -619,7 +656,8 @@ rust_graph_deep::grammar! { SQL {
     /// the optional action list and this tail never compete for one token.
     alter_post_action_tail: (alter_word_after_action)*,
     alter_word_after_action:
-        _entity | NUMBER | STRING | "," | alter_parens | "=" | COLON2 | "."
+        _entity | NUMBER | STRING | "," | alter_parens | COLON2 | "." | ARRAY_SUFFIX
+        | "TRUE" | "FALSE" | operator_name
         | "TABLE" | "TO" | "USING" | "VALUES" | "IN" | "ON" | "PARTITION"
         | "NO" | "NOT" | "IF" | "EXISTS" | "DEFAULT" | "BY" | "WITH" | "FROM"
         | "CASCADE" | "RESTRICT" | "CONCURRENTLY" | "DEFERRABLE" | "INITIALLY"
@@ -629,7 +667,8 @@ rust_graph_deep::grammar! { SQL {
     alter_loose_tail: (alter_word)*,
     alter_parens: "(" (alter_word)* ")",
     alter_word:
-        _entity | NUMBER | STRING | "," | alter_parens | "=" | COLON2 | "."
+        _entity | NUMBER | STRING | "," | alter_parens | COLON2 | "." | ARRAY_SUFFIX
+        | "TRUE" | "FALSE" | operator_name
         | "TABLE" | "SET" | "ADD" | "DROP" | "ALTER" | "RENAME" | "TO"
         | "USING" | "VALUES" | "IN" | "ON" | "PARTITION"
         | "NO" | "NOT" | "IF" | "EXISTS" | "DEFAULT" | "BY" | "WITH" | "FROM"
@@ -644,6 +683,7 @@ rust_graph_deep::grammar! { SQL {
         | rename_column_action
         | rename_object_action
         | alter_column_action
+        | alter_constraint_action
         | set_action,
     add_column_action: "ADD" ["COLUMN"] ["IF" "NOT" "EXISTS"] column_definition,
     add_constraint_action: "ADD" table_constraint,
@@ -652,18 +692,62 @@ rust_graph_deep::grammar! { SQL {
     rename_object_action: "RENAME" "TO" _entity,
     alter_column_action:
         "ALTER" ["COLUMN"] _column
-        ("SET" ("DEFAULT" _expression | "NOT" "NULL" | "TYPE" data_type | "STATISTICS" NUMBER)
+        ("SET" ("DEFAULT" _expression | "NOT" "NULL" | "TYPE" data_type ["USING" _expression] | "STATISTICS" [MINUS] NUMBER
+                | "STORAGE" _entity | "COMPRESSION" _entity
+                | "GENERATED" ("ALWAYS" | "BY" "DEFAULT")
+                | IDENT "TYPE" data_type ["USING" _expression]
+                | storage_params)
             | "TYPE" data_type ["USING" _expression]
-            | "DROP" ("DEFAULT" | "NOT" "NULL")),
-    set_action: "SET" ("SCHEMA" _entity | "TABLESPACE" _entity | "LOGGED" | "UNLOGGED"),
+            | "ADD" "GENERATED" ("ALWAYS" | "BY" "DEFAULT") "AS" "IDENTITY" [identity_options]
+            | "RESTART" [["WITH"] [MINUS] NUMBER]
+            | "DROP" ("DEFAULT" | "NOT" "NULL" | "IDENTITY" ["IF" "EXISTS"] | IDENT ["IF" "EXISTS"])),
+    alter_constraint_action:
+        "ALTER" "CONSTRAINT" _entity constraint_attrs,
+    set_action: "SET" ("SCHEMA" _entity | "TABLESPACE" _entity | "LOGGED" | "UNLOGGED" | storage_params),
 
     drop_statement:
-        "DROP" (drop_head)* ["IF" "EXISTS"] ((_entity [call_arguments]) % ",")
-        ["CASCADE" | "RESTRICT"] (drop_tail)*,
-    drop_head:
-        _entity
-        | "TABLE" | "FUNCTION" | "TRIGGER" | "POLICY" | "DOMAIN" | "AGGREGATE" | "OPERATOR"
-        | "CAST" | "FOREIGN" | "GROUP" | "PROCEDURE" | "CONCURRENTLY",
+        "DROP" "OWNED" "BY" role_list ["CASCADE" | "RESTRICT"]
+        | "DROP" "CAST" ["IF" "EXISTS"] drop_cast_target ["CASCADE" | "RESTRICT"]
+        | "DROP" "OPERATOR"
+          (
+              &(_entity ("IF" | _entity)) _entity ["IF" "EXISTS"] qualified_entity "USING" _entity
+              | ["IF" "EXISTS"] qualified_operator_name function_parameters ("," qualified_operator_name function_parameters)*
+          ) ["CASCADE" | "RESTRICT"]
+        | "DROP" drop_object_kind ["IF" "EXISTS"] ((qualified_entity [function_parameters]) % ",")
+          ["CASCADE" | "RESTRICT"] (drop_tail)*,
+    drop_object_kind:
+        "TABLE"
+        | "MATERIALIZED" "VIEW"
+        | "VIEW"
+        | "INDEX" ["CONCURRENTLY"]
+        | "SEQUENCE"
+        | "SCHEMA"
+        | "TYPE"
+        | "DOMAIN"
+        | "EXTENSION"
+        | "FUNCTION"
+        | "PROCEDURE"
+        | "AGGREGATE"
+        | "EVENT" "TRIGGER"
+        | "TRIGGER"
+        | "POLICY"
+        | "RULE"
+        | "ROLE"
+        | "USER" [_entity]
+        | "GROUP"
+        | "DATABASE"
+        | "TABLESPACE"
+        | "SERVER"
+        | "PUBLICATION"
+        | "SUBSCRIPTION"
+        | "COLLATION"
+        | "CONVERSION"
+        | "LANGUAGE"
+        | "STATISTICS"
+        | "FOREIGN" ("TABLE" | _entity _entity)
+        | "TEXT" _entity _entity
+        | "ACCESS" _entity,
+    qualified_operator_name: [_entity "."] operator_name,
     drop_tail: "ON" table_name | "USING" _entity | "FROM" _entity | drop_cast_target,
     drop_cast_target: "(" data_type "AS" data_type ")",
     cast_targets: "(" data_type "AS" data_type ")",
@@ -673,19 +757,19 @@ rust_graph_deep::grammar! { SQL {
     comment_object: (comment_word)+,
     comment_parens: "(" (comment_word)* ")",
     comment_word:
-        _entity | "." | comment_parens | operator_name
+        _entity | "." | "," | comment_parens | operator_name | ARRAY_SUFFIX
         | "ON" | "COLUMN" | "CONSTRAINT" | "FUNCTION"
         | "DOMAIN" | "TRIGGER" | "POLICY"
         | "AGGREGATE" | "OPERATOR" | "CAST"
         | "FOREIGN" | "TABLE" | "PROCEDURE"
-        | "DEFAULT" | "AS" | NUMBER,
+        | "DEFAULT" | "AS" | "RULE" | NUMBER,
     set_statement:
         "SET"
         (
             "TIME" "ZONE" _expression
-            | "ROLE" _entity
-            | "SESSION" "AUTHORIZATION" _entity
-            | ("SESSION" | "LOCAL") _column "=" (_expression % ",")
+            | "ROLE" (_entity | STRING)
+            | "SESSION" "AUTHORIZATION" (_entity | STRING | "DEFAULT")
+            | ("SESSION" | "LOCAL") _column ("=" | "TO") (set_value % ",")
             | _column "=" (set_value % ",")
             | column_list "=" _expression
             | _column "TO" (set_value % ",")
@@ -726,7 +810,7 @@ rust_graph_deep::grammar! { SQL {
     release_statement: "RELEASE" ["SAVEPOINT"] _entity,
 
     reindex_statement: "REINDEX" [storage_params] (reindex_word)*,
-    reindex_word: _entity | "TABLE" | "CONCURRENTLY",
+    reindex_word: _entity | "." | "TABLE" | "CONCURRENTLY",
 
     vacuum_statement: "VACUUM" [storage_params] (vacuum_word)*,
     /// A word of a maintenance command's tail: legacy options (`FULL FREEZE
@@ -752,10 +836,11 @@ rust_graph_deep::grammar! { SQL {
     do_statement: "DO" ["LANGUAGE" _entity] STRING ["LANGUAGE" _entity],
 
     values_statement:
-        "VALUES" (value_row % ",") [set_operator (select_statement | values_statement)]
+        "VALUES" (value_row % ",") [set_operator _set_term]
         [order_clause] [limit_clause],
 
-    table_statement: "TABLE" ["ONLY"] table_name,
+    table_statement:
+        "TABLE" ["ONLY"] table_name [set_operator _set_term] [order_clause] [limit_clause],
 
     copy_statement:
         "COPY" copy_source [column_list] ("FROM" | "TO") copy_target [copy_options] [where_clause],
@@ -767,23 +852,25 @@ rust_graph_deep::grammar! { SQL {
     copy_option: (_entity | "NULL") [_explain_option_value],
 
     grant_statement:
-        "GRANT" (grant_privilege % ",") ["ON" grant_objects] "TO" role_list [grant_options],
+        "GRANT" (grant_privilege % ",") ["ON" grant_objects] "TO" role_list [grant_options] [granted_by],
     grant_privilege: grant_privilege_word [column_list | _entity],
     grant_privilege_word:
         _entity | "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "REFERENCES"
         | "TRIGGER" | "EXECUTE" | "ALL" | "CREATE",
     grant_objects: (grant_object_word)*,
     grant_object_word:
-        _entity | NUMBER | "," | "TABLE" | "FUNCTION" | "ALL" | "IN" | "FOREIGN",
+        _entity | NUMBER | "," | "." | "TABLE" | "FUNCTION" | "PROCEDURE" | "ALL" | "IN" | "FOREIGN"
+        | "DOMAIN" | function_parameters,
     role_list: role_name % ",",
     role_name: "CURRENT" [_entity] | "SESSION" [_entity] | "GROUP" _entity | plain_entity,
     plain_entity: IDENT | QUOTED_IDENT,
-    grant_options: ["WITH" (grant_option % ",")],
-    grant_option: ("GRANT" | _entity) [_entity],
+    grant_options: "WITH" (grant_option % ","),
+    grant_option: ("GRANT" | "SET" | _entity) [_entity],
+    granted_by: _entity "BY" role_name,
 
     revoke_statement:
-        "REVOKE" ["GRANT" _entity "FOR"] (grant_privilege % ",") ["ON" grant_objects] "FROM" role_list
-        ["CASCADE" | "RESTRICT"],
+        "REVOKE" [("GRANT" | _entity) _entity "FOR"] (grant_privilege % ",") ["ON" grant_objects] "FROM" role_list
+        [granted_by] ["CASCADE" | "RESTRICT"],
 
     declare_statement:
         "DECLARE" _entity ("NO" | _entity)* "CURSOR" [("WITH" | "WITHOUT") _entity] "FOR" declare_body,
@@ -808,13 +895,13 @@ rust_graph_deep::grammar! { SQL {
         | "DO" "NOTHING",
 
     create_trigger_statement:
-        "CREATE" [OR_REPLACE] ["CONSTRAINT"] "TRIGGER" _entity trigger_word* "EXECUTE" ("FUNCTION" | "PROCEDURE") _entity call_arguments,
+        "CREATE" [OR_REPLACE] ["CONSTRAINT"] "TRIGGER" _entity trigger_word* "EXECUTE" ("FUNCTION" | "PROCEDURE") qualified_entity call_arguments,
     trigger_word:
         "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "OR" | "ON" | "TABLE"
         | "AS" | "USING" | "SET" | "WITH" | "BY" | "FROM" | "IN" | "NOT" | "NULL"
         | "DEFAULT" | "ADD" | "DROP" | "WHERE" | "THEN" | "AND" | "IS" | "TRUE" | "FALSE" | "WHEN"
         | "OPERATOR" | "FUNCTION" | "PROCEDURE" | "JOIN"
-        | "," | NUMBER | STRING
+        | "," | "." | NUMBER | STRING
         | trigger_when
         | _entity,
     trigger_when: "(" _expression ")",
@@ -827,67 +914,76 @@ rust_graph_deep::grammar! { SQL {
     policy_check: "(" _expression ")",
 
     create_domain_statement:
-        "CREATE" "DOMAIN" _entity ["AS"] data_type (domain_constraint)*,
+        "CREATE" "DOMAIN" qualified_entity ["AS"] data_type (domain_constraint)*,
     domain_constraint:
         ["CONSTRAINT" _entity]
         ("CHECK" check_body | "NOT" "NULL" | "NULL" | "DEFAULT" _expression | "COLLATE" _entity),
 
     create_aggregate_statement:
-        "CREATE" [OR_REPLACE] "AGGREGATE" _entity aggregate_options [aggregate_options],
-    aggregate_option: (_entity | "FUNCTION" | "PROCEDURE") ["=" _expression],
+        "CREATE" [OR_REPLACE] "AGGREGATE" qualified_entity [function_parameters] aggregate_options,
+    aggregate_option: (_entity | "FUNCTION" | "PROCEDURE" | "RESTRICT" | "JOIN") ["=" operator_option_value],
+    operator_option_value:
+        &(operator_name ("," | ")") | _entity "." operator_name) qualified_operator_name
+        | _expression [data_type],
     aggregate_options: "(" (aggregate_option % ",") ")",
 
     create_operator_statement:
-        "CREATE" "OPERATOR" operator_name aggregate_options
-        | "CREATE" "OPERATOR" _entity _entity (trigger_word)*,
+        "CREATE" "OPERATOR"
+        (
+            &(_entity _entity) _entity qualified_entity (trigger_word | operator_name)*
+            | qualified_operator_name aggregate_options
+        ),
     create_cast_statement:
         "CREATE" "CAST" cast_targets
-        [("WITH" ("FUNCTION" _entity [call_arguments] | _entity) | _entity "FUNCTION")]
+        [("WITH" ("FUNCTION" qualified_entity [call_arguments] | _entity) | _entity "FUNCTION")]
         ["AS" _entity],
 
     create_materialized_view_statement:
-        "CREATE" "MATERIALIZED" "VIEW" ["IF" "NOT" "EXISTS"] _entity [column_list]
+        "CREATE" "MATERIALIZED" "VIEW" ["IF" "NOT" "EXISTS"] qualified_entity [column_list]
         ["USING" _entity] ["WITH" storage_params]
-        "AS" (select_statement | with_statement | values_statement) ["WITH" ["NO"] _entity],
+        "AS" (select_statement | with_statement | values_statement | table_statement) ["WITH" ["NO"] _entity],
 
     create_statistics_statement:
-        "CREATE" "STATISTICS" ["IF" "NOT" "EXISTS"] _entity [storage_params]
-        "ON" (_expression % ",") "FROM" table_reference,
+        "CREATE" "STATISTICS" ["IF" "NOT" "EXISTS"] qualified_entity [storage_params]
+        ["ON" (_expression % ",")] ["FROM" (table_reference % ",")],
 
     create_foreign_table_statement:
-        "CREATE" "FOREIGN" "TABLE" ["IF" "NOT" "EXISTS"] _entity (foreign_table_word)*,
+        "CREATE" "FOREIGN" "TABLE" ["IF" "NOT" "EXISTS"] qualified_entity (foreign_table_word)*,
     create_foreign_data_statement:
         "CREATE" "FOREIGN" _entity _entity _entity create_tail,
     foreign_table_word:
-        _entity | STRING | NUMBER | "," | table_body
+        _entity | STRING | NUMBER | "," | "." | table_body
         | "PARTITION" | "VALUES" | "IN" | "DEFAULT"
         | "WITH" | "NOT" | "NULL" | "ON" | "COMMIT" | "DROP",
 
     create_text_search_statement:
-        "CREATE" "TEXT" _entity _entity _entity text_search_body,
+        "CREATE" "TEXT" _entity _entity qualified_entity text_search_body,
     text_search_body: "(" (text_search_item*) ")",
-    text_search_item: _entity | STRING | NUMBER | "," | "=" | "." | text_search_body,
+    text_search_item: _entity | STRING | NUMBER | "," | "=" | "." | "COPY" | text_search_body,
 
     /// The long tail of a CREATE the specific rules do not model: one object
     /// kind word, then everything up to the statement's `;` read loosely, so a
     /// statement shape the grammar has no rule for is still a tree with the
     /// right words in it instead of one recovery node.
-    create_publication_statement: "CREATE" "PUBLICATION" _entity create_tail,
+    create_publication_statement: "CREATE" "PUBLICATION" qualified_entity create_tail,
     create_subscription_statement: "CREATE" "SUBSCRIPTION" _entity create_tail,
-    create_collation_statement: "CREATE" "COLLATION" _entity create_tail,
-    create_conversion_statement: "CREATE" ["DEFAULT"] "CONVERSION" _entity create_tail,
-    create_server_statement: "CREATE" "SERVER" _entity create_tail,
+    create_collation_statement: "CREATE" "COLLATION" ["IF" "NOT" "EXISTS"] qualified_entity create_tail,
+    create_conversion_statement: "CREATE" ["DEFAULT"] "CONVERSION" qualified_entity create_tail,
+    create_server_statement: "CREATE" "SERVER" ["IF" "NOT" "EXISTS"] _entity create_tail,
     create_database_statement: "CREATE" "DATABASE" _entity create_tail,
     create_user_statement: "CREATE" "USER" _entity create_tail,
     create_role_statement: "CREATE" "ROLE" _entity create_tail,
+    create_group_statement: "CREATE" "GROUP" _entity create_tail,
+    create_access_method_statement: "CREATE" "ACCESS" _entity _entity create_tail,
     create_rule_statement: "CREATE" [OR_REPLACE] "RULE" _entity create_tail,
     create_event_trigger_statement: "CREATE" "EVENT" "TRIGGER" _entity create_tail,
     create_tablespace_statement: "CREATE" "TABLESPACE" _entity create_tail,
     create_language_statement: "CREATE" [OR_REPLACE] "LANGUAGE" _entity create_tail,
-    create_tail_parens: "(" (create_tail_word)* ")",
+    create_tail_parens: "(" (create_tail_word | ";")* ")",
     create_tail: (create_tail_word)*,
     create_tail_word:
-        _entity | NUMBER | STRING | "," | "." | "=" | create_tail_parens
+        _entity | NUMBER | STRING | "," | "." | "=" | ARRAY_SUFFIX | COLON2 | create_tail_parens
+        | "TRUE" | "FALSE" | "FOREIGN" | "NOTHING" | "RULE" | "NO"
         | "TABLE" | "FUNCTION" | "TRIGGER" | "DOMAIN" | "AGGREGATE"
         | "OPERATOR" | "CAST" | "SET" | "AS"
         | "ON" | "TO" | "BY" | "WITH" | "IN" | "FROM" | "WHERE" | "NOT" | "NULL"
@@ -904,6 +1000,14 @@ rust_graph_deep::grammar! { SQL {
         | "RETURNING" | "CONFLICT" | "PARTITION" | "LIKE"
         | "COLLATE" | "AT" | "ZONE" | "INTERVAL" | "SIMILAR" | "VERBOSE"
         | "PROCEDURE",
+
+    call_statement: "CALL" qualified_entity call_arguments,
+    lock_statement:
+        "LOCK" ["TABLE"] (table_name % ",") ["IN" (_entity | "UPDATE")+] [_entity],
+    load_statement: "LOAD" STRING,
+    security_label_statement:
+        "SECURITY" _entity ["FOR" (_entity | STRING)] "ON" comment_object "IS" (STRING | "NULL"),
+    reassign_statement: "REASSIGN" "OWNED" "BY" role_list "TO" role_name,
 
     // ---- expressions ----
 
@@ -973,13 +1077,13 @@ rust_graph_deep::grammar! { SQL {
     /// The operand of `AT TIME ZONE`: a string, an interval, a column.
     _at_zone: _primary,
     array_expression: "ARRAY" array_body,
-    array_body: array_brackets | array_query,
+    array_body: ARRAY_SUFFIX | array_brackets | array_query,
     array_brackets: "[" [_array_element ("," _array_element)*] "]",
     array_query: "(" select_statement ")",
     _array_element: _expression | array_brackets,
 
     paren_expression:
-        "(" (select_statement | values_statement | table_statement | _expression ("," _expression)*) ")",
+        "(" (with_statement | select_statement | values_statement | table_statement | _expression ("," _expression)*) ")",
     column_list: "(" (column_ref % ",") ")",
     case_expression: "CASE" [ _expression] (case_when)+ ["ELSE" _expression] "END",
     case_when: "WHEN" _expression "THEN" _expression,
@@ -1018,7 +1122,8 @@ rust_graph_deep::grammar! { SQL {
         | "ROLE" | "ONLY" | "OF" | "FOR" | "WITHOUT"
         | "INHERITS" | "PARALLEL" | "RETURN" | "PUBLICATION" | "SUBSCRIPTION" | "COLLATION" | "WORK"
         | "CONVERSION"
-        | "SERVER" | "DATABASE" | "USER" | "EVENT",
+        | "SERVER" | "DATABASE" | "USER" | "EVENT"
+        | "CALL" | "LOCK" | "LOAD" | "REASSIGN" | "ACCESS" | "COMPRESSION" | "STORAGE" | "RESTART",
 } }
 
 pub fn lex_sql(c: &mut Cursor) -> Kind {
@@ -1090,6 +1195,19 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
             c.bump();
             PLACEHOLDER
         }
+        // A psql variable inside a statement: `:'regresslib'`, `:"ident"`, `:dlsuffix`.
+        // The interpolation is text substitution, so the quoted forms are a
+        // string / quoted identifier and the bare form a placeholder.
+        b':' if c.peek_at(1) == b'\'' => {
+            c.bump();
+            if sql_string(c) { STRING } else { BAD_STRING }
+        }
+        b':' if c.peek_at(1) == b'"' => {
+            c.bump();
+            c.bump();
+            c.quoted(b'"', true);
+            QUOTED_IDENT
+        }
         b':' if c.peek_at(1).is_ascii_alphabetic() || c.peek_at(1) == b'_' => {
             c.bump();
             c.eat_while(lex::is_word_byte);
@@ -1106,13 +1224,6 @@ pub fn lex_sql(c: &mut Cursor) -> Kind {
         b':' => {
             c.bump();
             COLON
-        }
-        // A psql variable inside a statement: `:'regresslib'`, `:dlsuffix`.
-        // The interpolation is text substitution, so the quoted form is a
-        // string and the bare form a placeholder.
-        b':' if c.peek_at(1) == b'\'' => {
-            c.bump();
-            if sql_string(c) { STRING } else { BAD_STRING }
         }
         b'0'..=b'9' => {
             lex::number(c);
@@ -1471,6 +1582,10 @@ fn keyword(upper: &[u8]) -> Kind {
         b"SERVER" => KW_SERVER, b"DATABASE" => KW_DATABASE, b"USER" => KW_USER,
         b"EVENT" => KW_EVENT, b"RULE" => KW_RULE, b"PREPARED" => KW_PREPARED,
         b"WORK" => KW_WORK, b"WITHOUT" => KW_WITHOUT,
+        b"CALL" => KW_CALL, b"LOCK" => KW_LOCK, b"LOAD" => KW_LOAD,
+        b"REASSIGN" => KW_REASSIGN, b"ACCESS" => KW_ACCESS,
+        b"COMPRESSION" => KW_COMPRESSION, b"STORAGE" => KW_STORAGE,
+        b"RESTART" => KW_RESTART,
         _ => IDENT,
     }
 }
