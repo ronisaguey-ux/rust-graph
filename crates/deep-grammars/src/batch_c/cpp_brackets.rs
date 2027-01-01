@@ -41,12 +41,23 @@ struct Branch {
 /// if each holds whole statements. If they are pieces of one statement, such as
 /// two headers of the same function, only the first is read. A branch that
 /// takes a function away (`= delete;`) gives way to the one that defines it.
-fn branch(src: &[u8], directive: &[u8], code: &mut Vec<Code>, gaps: &mut Vec<Code>, branches: &mut Vec<Branch>) {
+fn branch(
+    src: &[u8],
+    directive: &[u8],
+    code: &mut Vec<Code>,
+    gaps: &mut Vec<Code>,
+    branches: &mut Vec<Branch>,
+    skip_depth: &mut u32,
+) {
     let word = directive[1..].trim_ascii_start();
     if word.starts_with(b"if") {
         branches.push(Branch { start: code.len(), skips: false });
     } else if word.starts_with(b"endif") {
-        branches.pop();
+        if let Some(popped) = branches.pop() {
+            if popped.skips {
+                *skip_depth -= 1;
+            }
+        }
     } else if word.starts_with(b"el") {
         if let Some(branch) = branches.last_mut() {
             let start = branch.start.min(code.len());
@@ -62,7 +73,11 @@ fn branch(src: &[u8], directive: &[u8], code: &mut Vec<Code>, gaps: &mut Vec<Cod
             let balanced = count(LBRACE) == count(RBRACE) && count(LPAREN) == count(RPAREN);
             let before = whole(before) || is_macro_line(src, before, false);
             let first_whole = whole(first) || is_macro_line(src, first, true);
-            branch.skips |= !first.is_empty() && !(before && first_whole && balanced);
+            let should_skip = !first.is_empty() && !(before && first_whole && balanced);
+            if should_skip && !branch.skips {
+                branch.skips = true;
+                *skip_depth += 1;
+            }
         }
     }
 }
@@ -95,19 +110,23 @@ fn is_macro_line(src: &[u8], tokens: &[Code], called: bool) -> bool {
 
 impl<'a> Brackets<'a> {
     pub fn new(src: &'a [u8]) -> Self {
-        let (mut code, mut gaps, mut cursor) = (Vec::new(), Vec::new(), Cursor::new(src));
+        let (mut code, mut gaps, mut cursor) = (
+            Vec::with_capacity(src.len() / 5),
+            Vec::with_capacity(src.len() / 6),
+            Cursor::new(src),
+        );
         let mut branches = Vec::new();
+        let mut skip_depth = 0u32;
         while !cursor.at_end() {
             let start = cursor.pos();
             let kind = spell(&mut cursor);
             let token = Code { kind, start, end: cursor.pos() };
             if kind == DIRECTIVE {
-                branch(src, &src[start..token.end], &mut code, &mut gaps, &mut branches);
+                branch(src, &src[start..token.end], &mut code, &mut gaps, &mut branches, &mut skip_depth);
             }
-            let skipped = branches.iter().any(|branch| branch.skips);
             match kind {
                 WHITESPACE | COMMENT | DIRECTIVE => gaps.push(token),
-                _ if skipped => gaps.push(Code { kind: COMMENT, ..token }),
+                _ if skip_depth > 0 => gaps.push(Code { kind: COMMENT, ..token }),
                 _ => code.push(token),
             }
         }

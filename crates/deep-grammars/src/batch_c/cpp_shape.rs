@@ -34,14 +34,17 @@ pub(super) struct Shaper<'a> {
 
 /// The tokens of `src` one after the other, without gaps, and the marks.
 pub(super) fn shape(src: &[u8]) -> Vec<Token> {
-    let mut shaper = Shaper { code: Brackets::new(src), marks: Vec::new(), depth: 0 };
+    let code = Brackets::new(src);
+    let marks_cap = code.code.len() / 8;
+    let mut shaper = Shaper { code, marks: Vec::with_capacity(marks_cap), depth: 0 };
     shaper.settle();
     let end = shaper.code.code.len();
     shaper.items(0, end, Place::Space);
     let Shaper { code: Brackets { code, gaps, .. }, mut marks, .. } = shaper;
     marks.sort_by_key(|&(index, _)| index);
+    let total = code.len() + gaps.len() + marks.len();
     let (mut gaps, mut marks) = (gaps.into_iter().peekable(), marks.into_iter().peekable());
-    let mut tokens = Vec::with_capacity(code.len() * 3);
+    let mut tokens = Vec::with_capacity(total);
     for (index, token) in code.iter().enumerate() {
         while let Some(gap) = gaps.next_if(|gap| gap.start < token.start) {
             tokens.push(Token { kind: gap.kind, end: gap.end });
