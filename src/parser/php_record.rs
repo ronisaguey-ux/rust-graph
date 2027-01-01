@@ -8,7 +8,7 @@ use super::dart_tree::is_class;
 use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
@@ -17,6 +17,9 @@ pub(crate) struct Writer<'s, S: Sink> {
     types: BTreeMap<String, Option<String>>,
     /// The types around what is read, the innermost last.
     owners: Vec<String>,
+    /// Per-routine local variable types, so `$this->prop = $param` propagates
+    /// the parameter's class without leaking across unrelated methods.
+    locals: Vec<HashMap<String, Option<String>>>,
 }
 
 /// The class of what `new A(b)` makes.
@@ -37,7 +40,7 @@ fn callee_path(callee: &Expr) -> Option<String> {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new(), owners: Vec::new() };
+        let mut writer = Writer { sink, types: BTreeMap::new(), owners: Vec::new(), locals: Vec::new() };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
         writer.sink.facts().vars.extend(known);
@@ -51,10 +54,48 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn typed(&mut self, name: &str, class: Option<String>) {
         let class = if class.as_deref() == Some("self") { self.class() } else { class };
         let Some(class) = class else { return };
-        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.clone()));
-        if known.as_ref() != Some(&class) {
-            *known = None;
+        if let Some(known) = self.types.get_mut(name) {
+            if known.as_ref() != Some(&class) {
+                *known = None;
+            }
+        } else {
+            self.types.insert(name.to_string(), Some(class));
         }
+    }
+
+    fn set_local(&mut self, name: &str, class: Option<String>) {
+        if self.locals.is_empty() {
+            return;
+        }
+        let class = if class.as_deref() == Some("self") { self.class() } else { class };
+        let Some(scope) = self.locals.last_mut() else { return };
+        if let Some(slot) = scope.get_mut(name) {
+            *slot = class;
+        } else {
+            scope.insert(name.to_string(), class);
+        }
+    }
+
+    /// The known class of `value`: `new A(...)`, `$this`, a typed local/param
+    /// in the current routine, or a typed property `$this->prop`.
+    fn expr_class(&self, value: &Expr) -> Option<String> {
+        if let Some(class) = made(value) {
+            return if class == "self" { self.class() } else { Some(class) };
+        }
+        if let Node::Assign(_, inner, false) = &value.node {
+            return self.expr_class(inner);
+        }
+        let path = value.path()?;
+        if path == "self" {
+            return self.class();
+        }
+        if path.starts_with("self.") {
+            return self.types.get(&path).and_then(|c| c.clone());
+        }
+        if let Some(scope) = self.locals.last() {
+            return scope.get(&path).and_then(|c| c.clone());
+        }
+        self.types.get(&path).and_then(|c| c.clone())
     }
 
     /// Reads an expression for its events.
@@ -228,9 +269,11 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.sink.contain(name.clone(), bases, expr.line);
         self.expose(true);
         self.owners.push(name);
+        for item in &items {
+            self.field(item);
+        }
         for item in items {
             self.statement(item);
-            self.field(item);
         }
         self.owners.pop();
         self.sink.close(expr.end);
@@ -262,6 +305,12 @@ impl<'s, S: Sink> Writer<'s, S> {
         let name = name.unwrap_or_else(|| format!("<anonymous>@{}", expr.line));
         self.sink.open_in(name, owner, names, expr.line);
         self.expose(expr.shown && routine.name.is_some());
+        let scope = if routine.name.is_some() {
+            HashMap::new()
+        } else {
+            self.locals.last().cloned().unwrap_or_default()
+        };
+        self.locals.push(scope);
         self.params(&routine.params);
         match &routine.body[..] {
             [value] if !routine.silent => {
@@ -271,6 +320,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
             body => body.iter().for_each(|item| self.statement(item)),
         }
+        self.locals.pop();
         self.sink.close(expr.end);
     }
 
@@ -278,26 +328,28 @@ impl<'s, S: Sink> Writer<'s, S> {
     /// a constructor may be a field as well.
     fn params(&mut self, params: &[Expr]) {
         for param in params {
-            let target = match &param.node {
+            let (target, default_class) = match &param.node {
                 // A hook of a field that a constructor declares.
                 Node::Routine(_) => {
                     self.statement(param);
                     continue;
                 }
                 Node::Assign(target, value, _) => {
+                    let default_class = self.expr_class(value);
                     let value = self.merge(value);
                     let mut names = Vec::new();
                     target.names(&mut names);
                     if value != "0" {
                         self.bind(&names, &value, param.line, true);
                     }
-                    target
+                    (target.as_ref(), default_class)
                 }
-                _ => param,
+                _ => (param, None),
             };
             let Node::Declared(of, name) = &target.node else { continue };
-            let class = of.as_deref().and_then(Expr::path);
+            let class = of.as_deref().and_then(Expr::path).or(default_class);
             self.typed(name, class.clone());
+            self.set_local(name, class.clone());
             if param.shown {
                 let field = format!("self.{name}");
                 self.typed(&field, class);
@@ -353,14 +405,21 @@ impl<'s, S: Sink> Writer<'s, S> {
             self.define(Some(name), routine, value);
             return vec![path];
         }
-        let class = made(value);
+        let class = if reads { None } else { self.expr_class(value) };
         let value = self.merge(value);
         let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
         self.targets(target, &mut names, &mut calls, &mut weak);
         self.effect(&merged(calls), expr.line);
         self.bind(&names, &value, expr.line, weak);
         if let Some(path) = target.path() {
-            self.typed(&path, class);
+            if let Some(class) = class {
+                self.typed(&path, Some(class.clone()));
+                if !path.starts_with("self.") {
+                    self.set_local(&path, Some(class));
+                }
+            } else if !reads && !path.starts_with("self.") {
+                self.set_local(&path, None);
+            }
         }
         names
     }
