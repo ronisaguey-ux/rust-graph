@@ -309,3 +309,73 @@ end
     ];
     all("package", &files, &facts, &[]);
 }
+
+#[test]
+fn class_folders_and_private_helpers_resolve_methods_and_calls() {
+    let widget = r##"classdef Widget
+  methods
+    function r = run (obj, x)
+      r = obj.ext_method (x);
+      r = nested (r);
+      function y = nested (z)
+        y = obj.ext_method (z);
+      end
+    end
+    function r = inline_helper (obj, x)
+      r = x + 1;
+    end
+    r = ext_method (obj, x)
+  end
+  methods (Static)
+    function r = build (x)
+      r = Widget.static_ext (x);
+    end
+    r = static_ext (x)
+  end
+end
+"##;
+    let ext_method = r##"function r = ext_method (obj, x)
+  r = obj.inline_helper (x);
+  r = Widget.static_ext (r);
+  r = secret_helper (r);
+end
+"##;
+    let static_ext = "function r = static_ext (x)\n  r = secret_helper (x);\nend\n";
+    let priv_fn = "function r = secret_helper (x)\n  r = Widget.build (x);\nend\n";
+    let pkg_cls = r##"classdef Box
+  methods (Static)
+    r = make (x)
+  end
+end
+"##;
+    let pkg_make = "function r = make (x)\n  r = x;\nend\n";
+    let other_priv = "function r = secret_helper (x)\n  r = x;\nend\n";
+    let caller = r##"function out = main (x)
+  w = Widget ();
+  out = w.ext_method (x);
+  out = pkg.Box.make (out);
+end
+"##;
+    let files = [
+        ("@Widget/Widget.m", widget),
+        ("@Widget/ext_method.m", ext_method),
+        ("@Widget/static_ext.m", static_ext),
+        ("@Widget/private/secret_helper.m", priv_fn),
+        ("other/private/secret_helper.m", other_priv),
+        ("+pkg/@Box/Box.m", pkg_cls),
+        ("+pkg/@Box/make.m", pkg_make),
+        ("main.m", caller),
+    ];
+    let facts = [
+        r#"{"caller":"@Widget/Widget.m:Widget.run","callee":"@Widget/ext_method.m:ext_method","line":4,"kind":"call","tag":"INFERRED","strategy":"same-class"}"#,
+        r#"{"caller":"@Widget/Widget.m:nested","callee":"@Widget/ext_method.m:ext_method","line":7,"kind":"call","tag":"INFERRED","strategy":"same-class"}"#,
+        r#"{"caller":"@Widget/Widget.m:Widget.build","callee":"@Widget/static_ext.m:static_ext","line":17,"kind":"call","tag":"INFERRED","strategy":"same-class"}"#,
+        r#"{"caller":"@Widget/ext_method.m:ext_method","callee":"@Widget/Widget.m:Widget.inline_helper","line":2,"kind":"call","tag":"INFERRED","strategy":"same-class"}"#,
+        r#"{"caller":"@Widget/ext_method.m:ext_method","callee":"@Widget/static_ext.m:static_ext","line":3,"kind":"call","tag":"INFERRED","strategy":"same-class"}"#,
+        r#"{"caller":"@Widget/ext_method.m:ext_method","callee":"@Widget/private/secret_helper.m:secret_helper","line":4,"kind":"call","tag":"INFERRED","strategy":"same-directory"}"#,
+        r#"{"caller":"@Widget/private/secret_helper.m:secret_helper","callee":"@Widget/Widget.m:Widget.build","line":2,"kind":"call","tag":"INFERRED","strategy":"same-class"}"#,
+        r#"{"caller":"main.m:main","callee":"@Widget/ext_method.m:ext_method","line":3,"kind":"call","tag":"INFERRED","strategy":"typed-variable"}"#,
+        r#"{"caller":"main.m:main","callee":"+pkg/@Box/make.m:make","line":4,"kind":"call","tag":"INFERRED","strategy":"package"}"#,
+    ];
+    all("class_folder", &files, &facts, &[]);
+}

@@ -1927,6 +1927,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             if let Some(row) = self.vb_member(file, key.1, key.2) {
                 return Some(row);
             }
+        } else if fam == family("M") {
+            if let Some(row) = self.matlab_class_folder_method(file, class, name, key.2) {
+                return Some(row);
+            }
         }
         // A member written as a dotted declaration keeps its whole path as
         // its name: `F.prototype.m = function` is the row `F.prototype.m`,
@@ -2902,24 +2906,112 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
     }
 
+    /// When `path` is inside a MATLAB `@Class` folder, returns `(dir, Class)`.
+    fn matlab_class_folder(path: &str) -> Option<(&str, &str)> {
+        let dir = parent(path);
+        let seg = dir.rsplit('/').next().unwrap_or(dir);
+        let class = seg.strip_prefix('@')?;
+        (!class.is_empty()).then_some((dir, class))
+    }
+
+    /// An external method file `@class/name.m` alongside `@class/class.m`.
+    fn matlab_class_folder_method(&self, file: u32, class: &str, name: &str, name_hash: u64) -> Option<Row> {
+        let (dir, folder_class) = Self::matlab_class_folder(&self.index.paths[file as usize])?;
+        if folder_class != class {
+            return None;
+        }
+        let sibling = format!("{dir}/{name}.m");
+        let sibling_file = self.index.file_at(&sibling)?;
+        self.index.top_level(sibling_file, name_hash)
+    }
+
+    /// A private MATLAB helper `{dir}/private/{name}.m` visible to `{dir}/*.m`.
+    fn matlab_private_function(&self, file: u32, name: &str) -> Option<Row> {
+        let dir = parent(&self.index.paths[file as usize]);
+        let path = if dir.is_empty() { format!("private/{name}.m") } else { format!("{dir}/private/{name}.m") };
+        let priv_file = self.index.file_at(&path)?;
+        self.index.top_level(priv_file, hash(name))
+    }
+
+    /// Resolves `head.method` in MATLAB for `@Class` folder external methods
+    /// (`obj.m`, `Class.m`), `private/` helpers calling their parent class
+    /// (`Class.m`), and cross-file static calls (`Class.m`).
+    fn matlab_class_member(&mut self, file: u32, facts: &Facts, head: &str, method: &str) -> Option<(Row, &'static str)> {
+        let path = self.index.paths[file as usize].as_str();
+        if let Some((dir, folder_class)) = Self::matlab_class_folder(path) {
+            let is_receiver = head == folder_class
+                || facts.symbols.iter().any(|s| s.owner.is_empty() && s.params.first().is_some_and(|p| p == head));
+            if is_receiver {
+                let class_path = format!("{dir}/{folder_class}.m");
+                if let Some(class_file) = self.index.file_at(&class_path) {
+                    if let Some(row) = self.method(class_file, folder_class, method, 0) {
+                        return Some((row, "same-class"));
+                    }
+                }
+                let sibling_path = format!("{dir}/{method}.m");
+                if let Some(sibling_file) = self.index.file_at(&sibling_path) {
+                    if let Some(row) = self.index.top_level(sibling_file, hash(method)) {
+                        return Some((row, "same-class"));
+                    }
+                }
+            }
+        }
+        let dir = parent(path);
+        if dir == "private" || dir.ends_with("/private") {
+            let up = parent(dir);
+            let candidates = if up.is_empty() {
+                [format!("{head}.m"), format!("@{head}/{head}.m")]
+            } else {
+                [format!("{up}/{head}.m"), format!("{up}/@{head}/{head}.m")]
+            };
+            for cand in candidates {
+                if let Some(class_file) = self.index.file_at(&cand) {
+                    if self.index.class_in(class_file, hash(head)) {
+                        if let Some(row) = self.method(class_file, head, method, 0) {
+                            return Some((row, "same-class"));
+                        }
+                    }
+                }
+            }
+            if let Some((_, folder_class)) = Self::matlab_class_folder(&format!("{up}/x.m")) {
+                if folder_class == head {
+                    let class_path = format!("{up}/{head}.m");
+                    if let Some(class_file) = self.index.file_at(&class_path) {
+                        if let Some(row) = self.method(class_file, head, method, 0) {
+                            return Some((row, "same-class"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Outcome::Bound(found) = self.global(file, head, true) {
+            if found.row.kind == KIND_CLASS {
+                if let Some(row) = self.method(found.row.file, head, method, 0) {
+                    return Some((row, "same-class"));
+                }
+            }
+        }
+        None
+    }
+
     /// The MATLAB file in the package folder `package` whose name is `name`:
-    /// `a.b` finds `+a/+b/name.m`. The package root nearest above `from` wins;
-    /// otherwise a unique package file in the tree is used.
+    /// `a.b` finds `+a/+b/name.m` or `+a/+b/@name/name.m`. The package root
+    /// nearest above `from` wins; otherwise a unique package file in the tree
+    /// is used.
     fn matlab_package_file(&mut self, from: u32, package: &[&str], name: &str) -> Option<u32> {
         if package.is_empty() || name.is_empty() {
             return None;
         }
-        let mut suffix = String::new();
+        let mut prefix = String::new();
         for part in package {
-            if !suffix.is_empty() {
-                suffix.push('/');
+            if !prefix.is_empty() {
+                prefix.push('/');
             }
-            suffix.push('+');
-            suffix.push_str(part);
+            prefix.push('+');
+            prefix.push_str(part);
         }
-        suffix.push('/');
-        suffix.push_str(name);
-        suffix.push_str(".m");
+        let suffix = format!("{prefix}/{name}.m");
+        let class_suffix = format!("{prefix}/@{name}/{name}.m");
         let key = (from, suffix);
         if let Some(found) = self.matlab_packages.get(&key) {
             return *found;
@@ -2936,9 +3028,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 continue;
             }
             let file = index.paths[candidate as usize].as_str();
-            let root = if file == key.1.as_str() {
+            let root = if file == key.1.as_str() || file == class_suffix.as_str() {
                 ""
-            } else if let Some(root) = file.strip_suffix(key.1.as_str()).and_then(|root| root.strip_suffix('/')) {
+            } else if let Some(root) = file
+                .strip_suffix(key.1.as_str())
+                .or_else(|| file.strip_suffix(class_suffix.as_str()))
+                .and_then(|root| root.strip_suffix('/'))
+            {
                 root
             } else {
                 continue;
@@ -3490,7 +3586,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-class")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
-                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB") {
+                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "M") {
                         (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
@@ -3518,6 +3614,14 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 if let Some(row) = self.unique_member(file, parts[1]) {
                     return bound(row, Tag::Inferred, "this-member", false);
                 }
+                if facts.tag == "M" {
+                    if let Some((_, folder_class)) = Self::matlab_class_folder(&self.index.paths[file as usize]) {
+                        let folder_class = folder_class.to_string();
+                        if let Some(row) = self.method(file, &folder_class, parts[1], 0) {
+                            return bound(row, Tag::Inferred, "same-class", false);
+                        }
+                    }
+                }
             }
             if parts.len() == 3 {
                 let var = format!("self.{}", parts[1]);
@@ -3539,7 +3643,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     (Tag::Extracted, "same-class")
                 } else if facts.tag == "VB" {
                     (Tag::Inferred, "vb-type")
-                } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB") {
+                } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "M") {
                     (Tag::Inferred, "same-class")
                 } else {
                     (Tag::Inferred, "swift-type")
@@ -3651,7 +3755,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                         (Tag::Extracted, "same-file")
                     } else if facts.tag == "VB" {
                         (Tag::Inferred, "vb-type")
-                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB") {
+                    } else if matches!(facts.tag.as_str(), "DART" | "D" | "RB" | "M") {
                         (Tag::Inferred, "same-class")
                     } else {
                         (Tag::Inferred, "swift-type")
@@ -3678,6 +3782,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if facts.tag == "M" && parts.len() > 1 {
             if let Some((row, constructor)) = self.matlab_package(file, &parts) {
                 return bound(row, Tag::Inferred, "package", constructor);
+            }
+            if parts.len() == 2 {
+                if let Some((row, strategy)) = self.matlab_class_member(file, facts, parts[0], parts[1]) {
+                    return bound(row, Tag::Inferred, strategy, false);
+                }
             }
         }
         // `Box.shared.open()` follows the declared or constructed type of `Box.shared`.
@@ -3818,6 +3927,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if parts.len() == 1 && scope.globals {
             if facts.tag == "SWIFT" {
                 return self.swift_global(file, parts[0]);
+            }
+            if facts.tag == "M" {
+                if let Some(row) = self.matlab_private_function(file, parts[0]) {
+                    return bound(row, Tag::Inferred, "same-directory", row.kind == KIND_CLASS);
+                }
             }
             return self.global(file, parts[0], facts.tag == "M");
         }
