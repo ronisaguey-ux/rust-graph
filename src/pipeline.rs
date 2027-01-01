@@ -1471,7 +1471,7 @@ fn resolve_file(
         } else {
             Vec::new()
         };
-        if symbol.kind != KIND_MODULE || !symbol.events.is_empty() {
+        if symbol.kind != KIND_MODULE || !symbol.name.is_empty() || !symbol.events.is_empty() {
             let mut row = symbol_row(path, &facts.tag, symbol);
             // The Coroner fields ride after the row's own: the row is appended to,
             // never rebuilt, so a record without them is byte for byte the old one.
@@ -6547,7 +6547,7 @@ pub fn parse_file_json(path: &str, bytes: &[u8]) -> Result<String, String> {
     out.push_str(",\"symbols\":[");
     let mut first = true;
     for symbol in &facts.symbols {
-        if symbol.kind == KIND_MODULE && symbol.events.is_empty() {
+        if symbol.kind == KIND_MODULE && symbol.name.is_empty() && symbol.events.is_empty() {
             continue;
         }
         if !first {

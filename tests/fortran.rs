@@ -181,3 +181,65 @@ end program main
         r#""id":"main.f90:main","name":"main","owner":"","file":"main.f90","line":1,"end_line":4,"kind":"module","lang":"F90","params":[]"#,
     ]);
 }
+
+#[test]
+fn statement_functions_emit_symbols_and_resolve_calls() {
+    let body = "\
+      SUBROUTINE WORK( N, A, X, Y )
+      INTEGER N, I
+      REAL A( N ), X, Y
+      REAL CABS1, SCALE2
+      CABS1( ZDUM ) = ABS( REAL( ZDUM ) ) + ABS( AIMAG( ZDUM ) )
+      SCALE2( U, V ) = CABS1( U ) + V
+      Y = SCALE2( X, 1.0 )
+      A( I ) = Y
+      END
+";
+    let record = flows("stmtfn.f", body);
+    holds(&record, &[
+        r#""id":"stmtfn.f:work","name":"work","owner":"","file":"stmtfn.f","line":1,"end_line":9,"kind":"function","lang":"F90","params":["n","a","x","y"]"#,
+        r#""id":"stmtfn.f:cabs1","name":"cabs1","owner":"","file":"stmtfn.f","line":5,"end_line":5,"kind":"function","lang":"F90","params":["zdum"]"#,
+        r#""id":"stmtfn.f:scale2","name":"scale2","owner":"","file":"stmtfn.f","line":6,"end_line":6,"kind":"function","lang":"F90","params":["u","v"]"#,
+        r#"["r",5,["m",[["c",0,0,[["c",1,0,[["n","zdum"]]]]],["c",2,0,[["c",3,0,[["n","zdum"]]]]]]]]"#,
+        r#"["r",6,["m",[["c",0,0,[["n","u"]]],["n","v"]]]]"#,
+        r#"["a",7,["y"],["c",0,0,[["n","x"],0]],0],["a",8,["a"],["n","y"],1]"#,
+    ]);
+    // Array element assignment `A( I ) = Y` must not become a function symbol.
+    assert!(!record.contains(r#""id":"stmtfn.f:a""#), "{record}");
+
+    // Verify calls to statement functions resolve as same-file EXTRACTED edges.
+    let dir = std::env::temp_dir().join(format!("rg-fortran-{}-stmtfn-edge", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    std::fs::write(dir.join("stmtfn.f"), body).expect("the sample is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    let graph = String::from_utf8(out.stdout).expect("UTF-8 output");
+    holds(&graph, &[
+        r#"{"caller":"stmtfn.f:scale2","callee":"stmtfn.f:cabs1","line":6"#,
+        r#"{"caller":"stmtfn.f:work","callee":"stmtfn.f:scale2","line":7"#,
+    ]);
+}
+
+#[test]
+fn empty_event_named_module_is_emitted() {
+    let body = "\
+module la_xisnan
+  interface la_isnan
+    module procedure sisnan
+  end interface
+contains
+  logical function sisnan(x)
+    real :: x
+    sisnan = (x /= x)
+  end function sisnan
+end module la_xisnan
+";
+    let record = flows("la_xisnan.f90", body);
+    holds(&record, &[
+        r#""id":"la_xisnan.f90:la_xisnan","name":"la_xisnan","owner":"","file":"la_xisnan.f90","line":1,"end_line":10,"kind":"module","lang":"F90","params":[]"#,
+        r#""id":"la_xisnan.f90:sisnan","name":"sisnan","owner":"","file":"la_xisnan.f90","line":6,"end_line":9,"kind":"function","lang":"F90","params":["x"]"#,
+    ]);
+}
