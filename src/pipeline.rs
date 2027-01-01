@@ -3025,7 +3025,17 @@ pub(crate) fn loses_in(lexer: &Facts, deep: &Facts, src: &str) -> Verdict {
     // the one-pass lexer; keep the CST record instead. No fallback, no loss.
     const LONG_LINE: usize = 16 * 1024;
     if src.as_bytes().split(|&b| b == b'\n').any(|line| line.len() > LONG_LINE) {
-        return Verdict { loss: None, detail: String::new(), accepted: Accepted::default(), losses: 0 };
+        let anonymous_symbols = lexer
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind != KIND_MODULE && (symbol.name.is_empty() || symbol.name.starts_with("<anonymous>@")))
+            .count() as u32;
+        return Verdict {
+            loss: None,
+            detail: String::new(),
+            accepted: Accepted { anonymous_symbols, ..Accepted::default() },
+            losses: 0,
+        };
     }
     let mut accepted = Accepted::default();
     let lines = Lines {
