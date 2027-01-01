@@ -20,7 +20,7 @@
 use std::cell::RefCell;
 
 use super::d_scan::Level;
-use super::d_tokens::{cut, Bracket, Class, Token};
+use super::d_tokens::{cut_into, Bracket, Class, Token};
 use crate::deep::lexer::Cursor;
 use crate::deep::syntax::{Kind, COMMENT, UNKNOWN, WHITESPACE};
 
@@ -266,16 +266,19 @@ pub fn lex_d(c: &mut Cursor) -> Kind {
     let token = TOKENS.with(|tokens| {
         let (tokens, at) = &mut *tokens.borrow_mut();
         if c.pos() == 0 {
-            (*tokens, *at) = (cut(c.source()), 0);
+            cut_into(c.source(), tokens);
+            *at = 0;
         }
         let next = tokens.get(*at).copied();
         *at += 1;
-        if *at >= tokens.len() && tokens.capacity() > 8192 {
-            *tokens = Vec::new();
+        if *at >= tokens.len() && tokens.capacity() > 65_536 {
+            tokens.clear();
+            tokens.shrink_to(65_536);
         }
         next
     });
     let Some(Token { class, start, end }) = token else { return UNKNOWN };
+    let (start, end) = (start as usize, end as usize);
     let text = &c.source()[start..end];
     c.bump_n(end - start);
     match class {
