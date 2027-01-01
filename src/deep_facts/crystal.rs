@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::parser::crystal_record::Writer;
-use crate::parser::crystal_tree::{field, hole, label, omitted, symbol, unquoted, Control, Expr, Node, Try};
+use crate::parser::crystal_tree::{field, hole, label, omitted, symbol, type_name, unquoted, Control, Expr, Node, Try};
 use crate::parser::fortran::MAX_DEPTH;
 
 impl Walker<'_> {
@@ -16,7 +16,7 @@ impl Walker<'_> {
             if self.is_ruby() {
                 Writer::ruby(self, &program);
             } else {
-                Writer::new(self).statement(&program);
+                Writer::crystal(self, &program);
             }
         }
         self.facts.lines = line;
@@ -149,8 +149,9 @@ impl Walker<'_> {
                 return Expr::member(left, self.crystal_field(last, depth), self.text(second) == b"::");
             }
             "declaration" => {
-                let typed = Expr::new(Node::Typed(Box::new(left)), line, end);
-                return match self.crystal_nested(last, depth).node {
+                let rhs = self.crystal_nested(last, depth);
+                let typed = Expr::new(Node::Typed(Box::new(left), type_name(&rhs)), line, end);
+                return match rhs.node {
                     Node::Block(_, params, body) => Expr::block(typed, params, *body, end),
                     _ => typed,
                 };
@@ -168,8 +169,7 @@ impl Walker<'_> {
                 return Expr::call(left, self.crystal_children_items(last, 0, depth), end);
             }
             "command_call" => {
-                let inner = self.children(last);
-                return Expr::call(left, self.crystal_parameters(&inner[1..], depth), end);
+                return Expr::call(left, self.crystal_parameters_of(last, 1, depth), end);
             }
             "element_reference" => Node::Index(Box::new(left), self.crystal_children_items(last, 0, depth)),
             "do_call" | "call_with_block" => {
@@ -229,6 +229,33 @@ impl Walker<'_> {
     fn crystal_parameters(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
         let args = parts.split(|part| matches!(self.kind(*part), "," | "bare_comma"));
         args.filter(|arg| !arg.is_empty()).map(|arg| self.crystal_value(arg, depth)).collect()
+    }
+
+    fn crystal_parameters_of(&self, parent: u32, skip: usize, depth: u32) -> Vec<Expr> {
+        let mut out = Vec::new();
+        let mut seg = Vec::new();
+        let mut child = self.node(parent).first_child;
+        let mut skipped = 0;
+        while child != NONE {
+            if skipped < skip {
+                skipped += 1;
+                child = self.node(child).next_sibling;
+                continue;
+            }
+            if matches!(self.kind(child), "," | "bare_comma") {
+                if !seg.is_empty() {
+                    out.push(self.crystal_value(&seg, depth));
+                    seg.clear();
+                }
+            } else {
+                seg.push(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        if !seg.is_empty() {
+            out.push(self.crystal_value(&seg, depth));
+        }
+        out
     }
 
     /// `a and b`, flat among the children of a clause.

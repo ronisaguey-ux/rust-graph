@@ -7,7 +7,7 @@
 //! in `ruby_record.rs`.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::crystal_tree::{declared, definition, head, parameter, Control, Expr, Node, Try};
@@ -86,20 +86,18 @@ fn accessor(word: &str) -> bool {
 /// The methods an accessor macro writes for one property, and whether the
 /// macro's block is their body.
 fn accessor_methods(word: &str, name: &str) -> Vec<(String, bool)> {
-    let query = format!("{name}?");
-    let setter = format!("{name}=");
-    let getter = name.to_string();
-    let methods = match word {
-        "getter" | "class_getter" => vec![(getter, true)],
-        "getter?" | "class_getter?" => vec![(query, true)],
-        "getter!" | "class_getter!" => vec![(query, false), (getter, false)],
-        "setter" | "class_setter" => vec![(setter, false)],
-        "property" | "class_property" => vec![(getter, true), (setter, false)],
-        "property?" | "class_property?" => vec![(query, true), (setter, false)],
-        "property!" | "class_property!" => vec![(query, false), (getter, false), (setter, false)],
+    let base = || method_name(name.to_string());
+    let query = || format!("{name}?");
+    match word {
+        "getter" | "class_getter" => vec![(base(), true)],
+        "getter?" | "class_getter?" => vec![(query(), true)],
+        "getter!" | "class_getter!" => vec![(query(), false), (base(), false)],
+        "setter" | "class_setter" => vec![(base(), false)],
+        "property" | "class_property" => vec![(base(), true), (base(), false)],
+        "property?" | "class_property?" => vec![(query(), true), (base(), false)],
+        "property!" | "class_property!" => vec![(query(), false), (base(), false), (base(), false)],
         _ => Vec::new(),
-    };
-    methods.into_iter().map(|(name, body)| (method_name(name), body)).collect()
+    }
 }
 
 /// True for the macros whose block is the body of their getter.
@@ -114,7 +112,7 @@ fn accessor_block(word: &str) -> bool {
 fn declaration(expr: &Expr) -> Option<(String, Option<&Expr>)> {
     match &expr.node {
         Node::Name(name) | Node::Symbol(name) if !name.is_empty() => Some((name.clone(), None)),
-        Node::Typed(inner) => declaration(inner).map(|(name, _)| (name, None)),
+        Node::Typed(inner, _) => declaration(inner).map(|(name, _)| (name, None)),
         Node::Assign(target, value, _) => declaration(target).map(|(name, _)| (name, Some(&**value))),
         _ => None,
     }
@@ -184,6 +182,13 @@ impl<'s, S: Sink> Writer<'s, S> {
         Writer { sink, known: None, tagged: false, script: None }
     }
 
+    /// Reads a Crystal program, recording unambiguous variable/field types
+    /// from constructor assignments and type restrictions before walking.
+    pub(crate) fn crystal(sink: &'s mut S, program: &Expr) {
+        sink.facts().vars.extend(crystal_typed(program));
+        Writer::new(sink).statement(program);
+    }
+
     /// A Ruby program has no macros, so what a name means is known everywhere.
     pub(crate) fn of_ruby(sink: &'s mut S, program: &Expr) -> Self {
         Writer { sink, known: Some(HashSet::new()), tagged: false, script: Some(Script::of(program)) }
@@ -231,7 +236,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Type(of, body) => self.contain(expr, of, body),
             Node::Tag(control, items) => self.tag(*control, items),
             // `x : T` and `Red` only declare.
-            Node::Typed(inner) => self.learn(inner),
+            Node::Typed(inner, _) => self.learn(inner),
             Node::Name(name) if self.tagged && !expr.is_type() => {
                 let index = self.sink.call(name.clone(), expr.line);
                 self.effect(&format!("[\"c\",{index},0,[]]"), expr.line);
@@ -564,7 +569,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                 self.value(base, atoms);
                 inner.iter().for_each(|inner| self.calls_in(inner, atoms));
             }
-            Node::Typed(inner) => {
+            Node::Typed(inner, _) => {
                 self.learn(inner);
                 self.value(inner, atoms);
             }
@@ -720,7 +725,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                     self.bind(std::slice::from_ref(name), &value, param.line, true);
                 }
             }
-            Node::Typed(inner) => self.param(inner),
+            Node::Typed(inner, _) => self.param(inner),
             Node::Call(_, args) => args.iter().for_each(|arg| self.param(arg)),
             Node::Tag(control, items) => self.tag(*control, items),
             Node::Written(..) => {
@@ -821,7 +826,7 @@ impl<'s, S: Sink> Writer<'s, S> {
             (Node::Sequence(items) | Node::Merge(items) | Node::Body(items), _) => {
                 items.iter().for_each(|item| self.targets(item, names, calls, weak));
             }
-            (Node::Typed(inner), _) => self.targets(inner, names, calls, weak),
+            (Node::Typed(inner, _), _) => self.targets(inner, names, calls, weak),
             (Node::Written(name, _), _) => names.push(name.clone()),
             (Node::Index(base, inner), _) => {
                 inner.iter().for_each(|inner| self.calls_in(inner, calls));
@@ -835,4 +840,90 @@ impl<'s, S: Sink> Writer<'s, S> {
             _ => self.calls_in(target, calls),
         }
     }
+}
+
+/// The unambiguous class of each Crystal variable or instance variable from
+/// `x = Foo.new`, `x : Foo`, `@x : Foo`, `def f(x : Foo)`, or `getter x : Foo`.
+fn crystal_typed(program: &Expr) -> Vec<(String, String)> {
+    fn record(found: &mut HashMap<String, Option<String>>, path: String, class: Option<String>) {
+        if path.is_empty() || path == "_" {
+            return;
+        }
+        found
+            .entry(path)
+            .and_modify(|known| *known = known.take().filter(|known| Some(known) == class.as_ref()))
+            .or_insert(class);
+    }
+
+    fn var_path(expr: &Expr) -> Option<String> {
+        match &expr.node {
+            Node::Name(name) if !expr.is_type() && name != "_" => Some(name.clone()),
+            Node::Field(name) => Some(format!("self.{name}")),
+            Node::Typed(inner, _) => var_path(inner),
+            _ => None,
+        }
+    }
+
+    fn see(expr: &Expr, found: &mut HashMap<String, Option<String>>) {
+        match &expr.node {
+            Node::Method(signature, body) => {
+                if let Some(defined) = definition(signature) {
+                    for param in defined.params {
+                        see(param, found);
+                    }
+                }
+                see(body, found);
+                return;
+            }
+            Node::Call(callee, args) => {
+                if let Node::Name(word) = &callee.node {
+                    if accessor(word) {
+                        for arg in args {
+                            let inner = match &arg.node {
+                                Node::Block(call, _, _) => &**call,
+                                _ => arg,
+                            };
+                            let target = match &inner.node {
+                                Node::Assign(lhs, _, _) => &**lhs,
+                                _ => inner,
+                            };
+                            if let Node::Typed(lhs, Some(ty)) = &target.node {
+                                if let Some((name, _)) = declaration(lhs) {
+                                    record(found, format!("self.{name}"), Some(ty.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Node::Typed(inner, Some(ty)) => {
+                if let Some(path) = var_path(inner) {
+                    record(found, path, Some(ty.clone()));
+                }
+            }
+            Node::Assign(target, value, _) => {
+                let made = match &value.node {
+                    Node::Call(callee, _) => &**callee,
+                    _ => &**value,
+                };
+                let class = match &made.node {
+                    Node::Member(base, name, _) if name == "new" && base.is_type() => head(base),
+                    _ => None,
+                };
+                if let Some(path) = target.path().filter(|_| !target.is_type()) {
+                    if class.is_some() || !matches!(&target.node, Node::Typed(_, Some(_))) {
+                        record(found, path, class);
+                    }
+                }
+            }
+            _ => {}
+        }
+        expr.node.each(&mut |inner| see(inner, found));
+    }
+
+    let mut found = HashMap::new();
+    see(program, &mut found);
+    let mut out: Vec<(String, String)> = found.into_iter().filter_map(|(path, class)| Some((path, class?))).collect();
+    out.sort_unstable();
+    out
 }
