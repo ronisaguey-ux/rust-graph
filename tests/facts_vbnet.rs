@@ -476,3 +476,116 @@ End Namespace
     ];
     both("basic_dialect", body, &facts, &[r#"["ptr""#, r#"["or""#, r#"["next""#]);
 }
+
+#[test]
+fn vb_type_imports_and_alias_imports_resolve_and_stay_honest() {
+    let files = [
+        (
+            "ExceptionUtils.vb",
+            "Namespace Demo.Services
+    Friend NotInheritable Class ExceptionUtils
+        Friend Shared Function MakeErr(x As Integer) As Exception
+            Return Nothing
+        End Function
+        Friend Shared Function SharedName() As Integer
+            Return 1
+        End Function
+        Private Shared Function Secret() As Integer
+            Return 0
+        End Function
+    End Class
+End Namespace
+",
+        ),
+        (
+            "OtherUtils.vb",
+            "Namespace Demo.Services
+    Friend NotInheritable Class OtherUtils
+        Friend Shared Function SharedName() As Integer
+            Return 2
+        End Function
+    End Class
+End Namespace
+",
+        ),
+        (
+            "Caller.vb",
+            "Imports Demo.Services.ExceptionUtils
+Imports Demo.Services.OtherUtils
+Imports ExAlias = Demo.Services.ExceptionUtils
+Class Caller
+    Sub Run()
+        MakeErr(1)
+        ExAlias.MakeErr(2)
+        SharedName()
+        Secret()
+    End Sub
+End Class
+",
+        ),
+    ];
+    let facts = [
+        r#"["makeerr",6,"ExceptionUtils.vb:exceptionutils.makeerr",null,0]"#,
+        r#"["exalias.makeerr",7,"ExceptionUtils.vb:exceptionutils.makeerr",null,0]"#,
+        r#"["sharedname",8,null,null,0]"#,
+        r#"["secret",9,null,null,0]"#,
+    ];
+    both_many("vb_type_imports", &files, &facts, &[]);
+}
+
+#[test]
+fn vb_module_bare_calls_resolve_across_files_and_leave_ambiguity_unresolved() {
+    let files = [
+        (
+            "ModHex.vb",
+            "Public Module ModHex
+    Public Function GetHex(x As Integer) As String
+        Return \"\"
+    End Function
+    Public Function GetHex(x As Long) As String
+        Return \"\"
+    End Function
+    Public Sub Collide()
+    End Sub
+    Private Sub HiddenHelper()
+    End Sub
+End Module
+",
+        ),
+        (
+            "ModOther.vb",
+            "Public Module ModOther
+    Public Sub Collide()
+    End Sub
+End Module
+",
+        ),
+        (
+            "PlainClass.vb",
+            "Public Class PlainClass
+    Public Shared Sub ClassOnly()
+    End Sub
+End Class
+",
+        ),
+        (
+            "User.vb",
+            "Class User
+    Sub Run()
+        GetHex(1)
+        Collide()
+        HiddenHelper()
+        ClassOnly()
+    End Sub
+End Class
+",
+        ),
+    ];
+    let facts = [
+        r#"["gethex",3,"ModHex.vb:modhex.gethex",null,0]"#,
+        r#"["collide",4,null,null,0]"#,
+        r#"["hiddenhelper",5,null,null,0]"#,
+        r#"["classonly",6,null,null,0]"#,
+    ];
+    both_many("vb_module_bare", &files, &facts, &[]);
+}
