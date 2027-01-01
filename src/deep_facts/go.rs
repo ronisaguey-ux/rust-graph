@@ -1901,16 +1901,8 @@ impl<'a> Walker<'a> {
                 // JdbcClientQueryTests). A cast receiver keeps the descent: the
                 // lexer writes the cast's own names beside the member, and Go's
                 // selectors are its own shape.
-                if self.language.name == "java" && !self.decl_has_call(id) {
-                    let leaves: Vec<String> =
-                        self.children(id).iter().filter_map(|&child| self.leaf_name(child)).collect();
-                    let base_named = self
-                        .children(id)
-                        .first()
-                        .is_some_and(|&first| !self.decl_path_seg(first, true).is_empty());
-                    if base_named && !leaves.is_empty() && leaves.join(".") == path {
-                        return parts.pop().unwrap_or_else(|| "0".to_string());
-                    }
+                if self.language.name == "java" && self.java_is_pure_dotted(id) {
+                    return parts.pop().unwrap_or_else(|| "0".to_string());
                 }
             }
         }

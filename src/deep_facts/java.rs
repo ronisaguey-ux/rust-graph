@@ -2,7 +2,77 @@
 
 use super::*;
 
+/// Build `["m",[p0,p1,...]]` in one pre-sized allocation instead of `parts.join(",")` + `format!`.
+fn java_join_merge(mut parts: Vec<String>, empty: &str) -> String {
+    match parts.len() {
+        0 => empty.to_string(),
+        1 => parts.pop().unwrap_or_else(|| empty.to_string()),
+        len => {
+            let cap = 7 + (len - 1) + parts.iter().map(String::len).sum::<usize>();
+            let mut out = String::with_capacity(cap);
+            out.push_str("[\"m\",[");
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(part);
+            }
+            out.push_str("]]");
+            out
+        }
+    }
+}
+
 impl<'a> Walker<'a> {
+    /// True when `id` is a pure dotted/method-reference chain of identifiers,
+    /// `this`, `super`, `class`, or `new` (no cast, call, subscript, or parens).
+    /// Checked in one zero-allocation pass so `this.x`, `this::m`, `Outer.this.x`,
+    /// and multi-segment `a.b.c` emit `["n", path]` instead of duplicating every
+    /// segment in a merge.
+    pub(crate) fn java_is_pure_dotted(&self, id: u32) -> bool {
+        let mut seen = false;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            let kind = self.kind(child);
+            if matches!(kind, "." | "::" | "whitespace" | "comment") {
+                child = self.node(child).next_sibling;
+                continue;
+            }
+            if self.node(child).first_child == NONE {
+                let text = self.text(child);
+                let ok = text
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$')
+                    && text
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
+                if !ok {
+                    return false;
+                }
+                seen = true;
+            } else if matches!(
+                kind,
+                "field_access"
+                    | "scoped_identifier"
+                    | "qualified_type"
+                    | "dotted_name"
+                    | "scoped_type_identifier"
+                    | "nested_type_identifier"
+                    | "qualified_this"
+                    | "qualified_super"
+            ) {
+                if !self.java_is_pure_dotted(child) {
+                    return false;
+                }
+                seen = true;
+            } else {
+                return false;
+            }
+            child = self.node(child).next_sibling;
+        }
+        seen
+    }
+
     pub(crate) fn java_enter(&mut self, id: u32) {
         match self.kind(id) {
             // `package com.example.web;`, `open module a.b {`: the lexer reads
@@ -41,11 +111,7 @@ impl<'a> Walker<'a> {
                 parts.push(value);
             }
         }
-        let value = match parts.len() {
-            0 => String::new(),
-            1 => parts.pop().unwrap_or_default(),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        };
+        let value = java_join_merge(parts, "");
         // The header line: the keyword after the modifiers where a language
         // writes attributes on their own line, the declaration's own line
         // everywhere else.
@@ -64,19 +130,27 @@ impl<'a> Walker<'a> {
         let Some(body) = self.child_of_kind(id, "enum_body") else {
             return;
         };
-        for constant in self.children(body) {
-            if self.kind(constant) != "enum_constant" {
-                continue;
+        let mut values = Vec::new();
+        let mut constant = self.node(body).first_child;
+        while constant != NONE {
+            if self.kind(constant) == "enum_constant" {
+                if let Some(list) = self.child_of_kind(constant, "arguments") {
+                    values.clear();
+                    let mut child = self.node(list).first_child;
+                    while child != NONE {
+                        if !self.is_layout(child) {
+                            values.push(child);
+                        }
+                        child = self.node(child).next_sibling;
+                    }
+                    let value = self.decl_values(&values);
+                    if value.contains("[\"c\",") {
+                        let line = self.line(constant);
+                        self.lexer_event(b'x', line, &[], &value, false);
+                    }
+                }
             }
-            let Some(list) = self.child_of_kind(constant, "arguments") else {
-                continue;
-            };
-            let values: Vec<u32> = self.children(list).into_iter().filter(|&child| !self.is_layout(child)).collect();
-            let value = self.decl_values(&values);
-            if value.contains("[\"c\",") {
-                let line = self.line(constant);
-                self.lexer_event(b'x', line, &[], &value, false);
-            }
+            constant = self.node(constant).next_sibling;
         }
     }
 
@@ -118,18 +192,19 @@ impl<'a> Walker<'a> {
             }
         }
         flush(&mut path, &mut parts);
-        let value = match parts.len() {
-            0 => return,
-            1 => parts.pop().unwrap_or_default(),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        };
+        if parts.is_empty() {
+            return;
+        }
+        let value = java_join_merge(parts, "");
         let line = self.line(id);
         self.lexer_event(b'x', line, &[], &value, false);
     }
 
     pub(crate) fn java_statements(&mut self, body: u32) {
-        for child in self.children(body) {
+        let mut child = self.node(body).first_child;
+        while child != NONE {
             self.java_statement(child);
+            child = self.node(child).next_sibling;
         }
     }
 
@@ -183,7 +258,24 @@ impl<'a> Walker<'a> {
             // an `x` whose value is the names and calls in it.
             "requires_module_directive" | "exports_module_directive" | "opens_module_directive"
             | "uses_module_directive" | "provides_module_directive" => self.java_dotted_declaration(id),
-            "throw_statement" | "assert_statement" | "break_statement" | "continue_statement" | "yield_statement" => {
+            "throw_statement" | "assert_statement" | "yield_statement" => {
+                let mut parts = Vec::new();
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    let kind = self.kind(child);
+                    if !self.is_layout(child) && !matches!(kind, "throw" | "assert" | "yield") {
+                        let v = self.decl_value(child);
+                        if !v.is_empty() {
+                            parts.push(v);
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                let value = java_join_merge(parts, "0");
+                let line = self.line(id);
+                self.lexer_event(b'x', line, &[], &value, false);
+            }
+            "break_statement" | "continue_statement" => {
                 let value = self.decl_value(id);
                 let line = self.line(id);
                 self.lexer_event(b'x', line, &[], &value, false);
@@ -255,24 +347,27 @@ impl<'a> Walker<'a> {
     /// the lexer reads the annotation as a call of its name, and nothing wrote
     /// it - only the annotations in front of a class were read.
     pub(crate) fn java_field_annotations(&mut self, id: u32) {
-        for child in self.children(id) {
-            if self.kind(child) != "modifiers" {
-                continue;
-            }
-            for mark in self.children(child) {
-                if !matches!(self.kind(mark), "annotation" | "marker_annotation") {
-                    continue;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.kind(child) == "modifiers" {
+                let mut mark = self.node(child).first_child;
+                while mark != NONE {
+                    if matches!(self.kind(mark), "annotation" | "marker_annotation") {
+                        let mut node = self.node(mark).first_child;
+                        while node != NONE {
+                            if self.kind(node) == "identifier" {
+                                let name = self.text_string(node);
+                                let line = self.line(mark);
+                                self.java_push_call(mark, name, line);
+                                break;
+                            }
+                            node = self.node(node).next_sibling;
+                        }
+                    }
+                    mark = self.node(mark).next_sibling;
                 }
-                let name = self
-                    .children(mark)
-                    .into_iter()
-                    .find(|&node| matches!(self.kind(node), "identifier"))
-                    .map(|node| self.text_string(node));
-                if let Some(name) = name {
-                    let line = self.line(mark);
-                    self.java_push_call(mark, name, line);
-                }
             }
+            child = self.node(child).next_sibling;
         }
     }
 
@@ -455,11 +550,7 @@ impl<'a> Walker<'a> {
                 parts.push(value);
             }
         }
-        match parts.len() {
-            0 => "0".to_string(),
-            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        }
+        java_join_merge(parts, "0")
     }
 
     /// `@Override public void handle(String s) throws E { … }` in an anonymous
@@ -502,11 +593,7 @@ impl<'a> Walker<'a> {
                 parts.push(value);
             }
         }
-        match parts.len() {
-            0 => "0".to_string(),
-            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        }
+        java_join_merge(parts, "0")
     }
 
     /// The exclusive end of the JSON array that starts at `start`.
@@ -544,46 +631,49 @@ impl<'a> Walker<'a> {
     pub(crate) fn java_targets(&self, id: u32) -> Vec<String> {
         // Commas inside generic type arguments (`Map<Class<?>, Class<?>> m = ...`)
         // or annotations sit inside `<>` / `()` and are not declarator separators.
-        let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+        let mut targets = Vec::with_capacity(2);
+        let mut current: Option<&[u8]> = None;
         let mut leaves = Vec::new();
         self.collect_leaves(id, &mut leaves);
         let mut depth = 0i32;
         for leaf in leaves {
-            let text = self.text_string(leaf);
-            match text.as_str() {
-                "(" | "[" | "{" | "<" => {
+            let bytes = self.text(leaf);
+            match bytes {
+                b"(" | b"[" | b"{" | b"<" => {
                     depth += 1;
                     continue;
                 }
-                ")" | "]" | "}" | ">" => {
+                b")" | b"]" | b"}" | b">" => {
                     depth = (depth - 1).max(0);
                     continue;
                 }
-                ">>" => {
+                b">>" => {
                     depth = (depth - 2).max(0);
                     continue;
                 }
-                ">>>" => {
+                b">>>" => {
                     depth = (depth - 3).max(0);
                     continue;
                 }
-                "=" if depth == 0 => break,
-                "," if depth == 0 => {
-                    parts.push(Vec::new());
+                b"=" if depth == 0 => break,
+                b"," if depth == 0 => {
+                    if let Some(ident) = current.take() {
+                        targets.push(String::from_utf8_lossy(ident).into_owned());
+                    }
                     continue;
                 }
                 _ => {}
             }
-            let bytes = text.as_bytes();
             if bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte == b'$')
                 && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$')
             {
-                if let Some(last) = parts.last_mut() {
-                    last.push(text);
-                }
+                current = Some(bytes);
             }
         }
-        parts.into_iter().filter_map(|part| part.into_iter().next_back()).collect()
+        if let Some(ident) = current {
+            targets.push(String::from_utf8_lossy(ident).into_owned());
+        }
+        targets
     }
 
     /// The path segment a Java node names where the shared arms stop short:
@@ -624,18 +714,21 @@ impl<'a> Walker<'a> {
             }
         };
         let name = *children.get(at)?;
+        if self.node(name).first_child != NONE {
+            return None;
+        }
         let text = self.text_string(name);
-        (self.node(name).first_child == NONE
-            && !text.is_empty()
-            && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'))
-        .then_some(text)
+        (!text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')).then_some(text)
     }
 
     pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {
         let children = self.children(id);
         let split = children.iter().position(|&child| {
             self.node(child).first_child == NONE
-                && matches!(self.text_string(child).as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">" | ">=")
+                && matches!(
+                    self.text(child),
+                    b"=" | b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"&=" | b"|=" | b"^=" | b"<<=" | b">" | b">="
+                )
         });
         let Some(at) = split else {
             let value = self.decl_value(id);
@@ -643,7 +736,7 @@ impl<'a> Walker<'a> {
             self.lexer_event(b'x', line, &[], &value, false);
             return if !value.is_empty() && value != "0" { vec![value] } else { Vec::new() };
         };
-        let operator = self.text_string(children[at]);
+        let compound = self.text(children[at]) != b"=";
         // `x >>= 1`: the grammar reads the operator as `>` and `>=`.
         let end = at + children[at..].iter().take_while(|&&child| matches!(self.kind(child), ">joined" | ">" | ">=")).count().max(1);
         let targets: Vec<String> = children[..at]
@@ -670,7 +763,7 @@ impl<'a> Walker<'a> {
             None => self.decl_values(&children[end..]),
         };
         let line = self.line(id);
-        self.lexer_event(b'a', line, &targets, &value, operator != "=");
+        self.lexer_event(b'a', line, &targets, &value, compound);
         if let Some((_, rest)) = split {
             self.java_chain_statement(line, &rest);
         }
@@ -919,11 +1012,7 @@ impl<'a> Walker<'a> {
                 parts.push(value);
             }
         }
-        let value = match parts.len() {
-            0 => String::new(),
-            1 => parts.pop().unwrap_or_default(),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        };
+        let value = java_join_merge(parts, "");
         if !value.is_empty() {
             // `do { … } while (c);` has its condition behind the body.
             let head = match self.kind(id) {
@@ -938,8 +1027,10 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn java_case(&mut self, id: u32) {
         self.event("[\"e\"]");
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
             self.java_statement(child);
+            child = self.node(child).next_sibling;
         }
     }
 
@@ -971,11 +1062,7 @@ impl<'a> Walker<'a> {
                 parts.push(value);
             }
         }
-        match parts.len() {
-            0 => "0".to_string(),
-            1 => parts.pop().unwrap_or_else(|| "0".to_string()),
-            _ => format!("[\"m\",[{}]]", parts.join(",")),
-        }
+        java_join_merge(parts, "0")
     }
 
     /// The Java CST nests one `import_declaration` per dotted segment, so
@@ -988,8 +1075,8 @@ impl<'a> Walker<'a> {
     pub(crate) fn normalize_java_calls(&mut self) {
         for symbol in self.facts.symbols.iter_mut() {
             for call in symbol.calls.iter_mut() {
-                if let Some(rest) = call.path.strip_prefix("this.") {
-                    call.path = format!("self.{rest}");
+                if call.path.starts_with("this.") {
+                    call.path.replace_range(..4, "self");
                 }
             }
         }
@@ -1009,54 +1096,68 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn prune_java_import_prefixes(&mut self) {
-        let imports = std::mem::take(&mut self.facts.imports);
-        let mut kept: Vec<Import> = Vec::with_capacity(imports.len());
-        for row in imports.iter() {
-            let shadowed = imports.iter().any(|other| {
-                if other.line != row.line || other.module.len() <= row.module.len() {
-                    return false;
-                }
-                let deeper = other.module.starts_with(&row.module)
-                    && other.module[row.module.len()..].starts_with('.');
-                let named = !row.name.is_empty()
-                    && other.module.len() == row.module.len() + row.name.len() + 1
-                    && other.module[row.module.len()..] == format!(".{}", row.name);
-                deeper || named
-            });
-            if !shadowed {
-                kept.push(row.clone());
-            }
+        if self.facts.imports.len() <= 1 {
+            return;
         }
-        self.facts.imports = kept;
+        let imports = &self.facts.imports;
+        let keep: Vec<bool> = imports
+            .iter()
+            .map(|row| {
+                !imports.iter().any(|other| {
+                    if other.line != row.line || other.module.len() <= row.module.len() {
+                        return false;
+                    }
+                    let tail = &other.module.as_bytes()[row.module.len()..];
+                    let deeper = other.module.starts_with(&row.module) && tail.first() == Some(&b'.');
+                    let named = !row.name.is_empty()
+                        && tail.len() == row.name.len() + 1
+                        && tail[0] == b'.'
+                        && &tail[1..] == row.name.as_bytes();
+                    deeper || named
+                })
+            })
+            .collect();
+        let mut idx = 0;
+        self.facts.imports.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
     }
 
     pub(crate) fn java_import(&mut self, id: u32) {
         let line = self.line(id);
-        let mut parts = Vec::new();
+        let mut module = String::new();
         let mut star = false;
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
             if self.kind(child) == "*" {
                 star = true;
+                child = self.node(child).next_sibling;
                 continue;
             }
             // The segments are read by their text, not their kind: `when`,
             // `module` and `record` are contextual keywords this grammar gives
             // their own kind, and an import of `Mockito.when` names one.
             if let Some(name) = self.leaf_name(child) {
-                if name == "import" || (name == "static" && parts.is_empty()) {
+                if name == "import" || (name == "static" && module.is_empty()) {
+                    child = self.node(child).next_sibling;
                     continue;
                 }
-                parts.push(name);
+                if !module.is_empty() {
+                    module.push('.');
+                }
+                module.push_str(&name);
             }
+            child = self.node(child).next_sibling;
         }
-        let module = parts.join(".");
         if module.is_empty() {
             return;
         }
         if star {
             self.facts.imports.push(Import { line, module, kind: IMPORT_STAR, ..Import::default() });
         } else {
-            let alias = parts.last().cloned().unwrap_or_default();
+            let alias = module.rsplit('.').next().unwrap_or(&module).to_string();
             self.facts.imports.push(Import { line, module, alias, kind: IMPORT_MODULE, ..Import::default() });
         }
     }
