@@ -1878,6 +1878,25 @@ impl<'a> Lexer<'a> {
             self.pos += 2;
             return self.token(Kind::Op, start, line, col);
         }
+        // SQL single-line tagged dollar-quoted strings (`$re$(barbeque$re$`):
+        // multi-line `$$ ... $$` / `$fn$ ... $fn$` routine bodies stay open so
+        // calls inside procedural SQL remain visible, while a single-line
+        // `$tag$...$tag$` literal never leaves an unbalanced `(` in the lexer.
+        if self.lang.tag == "SQL" && byte == b'$' {
+            let rest = &self.src[start..];
+            let mut tag_end = 1usize;
+            while tag_end < rest.len() && (rest[tag_end].is_ascii_alphanumeric() || rest[tag_end] == b'_') {
+                tag_end += 1;
+            }
+            if tag_end > 1 && rest.get(tag_end) == Some(&b'$') {
+                let tag = &rest[..=tag_end];
+                let line_end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                if let Some(rel) = rest[tag.len()..line_end].windows(tag.len()).position(|w| w == tag) {
+                    self.pos = start + tag.len() + rel + tag.len();
+                    return self.token(Kind::Str, start, line, col);
+                }
+            }
+        }
         if self.lang.tag == "SH" && byte == b'$' {
             if matches!(self.peek(1), b'#' | b'?' | b'!' | b'$' | b'*' | b'@' | b'-') {
                 self.pos += 2;

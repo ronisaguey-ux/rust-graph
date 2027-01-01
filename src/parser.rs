@@ -10016,10 +10016,10 @@ impl<'a> Parser<'a> {
                 match self.raw(token) {
                     b"(" | b"[" | b"<" => depth += 1,
                     b")" | b"]" | b">" => depth -= 1,
-                    // Tcl has no `name: type = value` annotation syntax; a single `:`
-                    // before `=` (e.g., prose inside a critcl C comment or braced word
-                    // continued into `int r = TCL_OK;`) must not truncate the target.
-                    b":" if depth == 0 && self.lang.tag != "TCL" => {
+                    // Tcl and SQL have no `name: type = value` annotation syntax; a single
+                    // `:` before `=` (e.g., prose inside a critcl comment or a psql `:var`
+                    // bind parameter in `UPDATE :clt SET col = val`) must not truncate the target.
+                    b":" if depth == 0 && !matches!(self.lang.tag, "TCL" | "SQL") => {
                         end = index;
                         break;
                     }
