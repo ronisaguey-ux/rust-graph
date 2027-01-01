@@ -76,25 +76,29 @@ impl<'a> Walker<'a> {
             .collect();
         proc_meta.sort_by_key(|&(sl, _)| sl);
 
-        let enclosing_syms = |line: u32| -> Vec<usize> {
-            let mut out: Vec<usize> = vec![0];
+        let enclosing_syms = |line: u32| -> ([usize; 3], usize) {
+            let mut out = [0usize; 3];
+            let mut len = 1usize;
             let end = proc_meta.partition_point(|&(sl, _)| sl <= line);
             for &(_, si) in proc_meta[..end].iter().rev().take(2) {
-                if !out.contains(&si) { out.push(si); }
+                if !out[..len].contains(&si) {
+                    out[len] = si;
+                    len += 1;
+                }
             }
-            out
+            (out, len)
         };
 
-        // Pre-index existing CST calls per symbol by line so Pass 2a deduplicates in O(1)
-        // instead of scanning the growing `calls` Vec on every line.
-        let existing_calls: Vec<std::collections::HashMap<u32, Vec<String>>> = self
+        // Pre-index existing CST calls per symbol by line (storing indices to avoid
+        // cloning every call path string).
+        let existing_calls: Vec<std::collections::HashMap<u32, Vec<usize>>> = self
             .facts
             .symbols
             .iter()
             .map(|s| {
-                let mut m: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
-                for c in &s.calls {
-                    m.entry(c.line).or_default().push(c.path.clone());
+                let mut m: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+                for (ci, c) in s.calls.iter().enumerate() {
+                    m.entry(c.line).or_default().push(ci);
                 }
                 m
             })
@@ -105,28 +109,45 @@ impl<'a> Walker<'a> {
             let line = (idx + 1) as u32;
             let tr = lines[idx].trim();
             if tr.is_empty() || (tr.starts_with('#') && !tr.contains('"') && !tr.contains('$') && !tr.contains("::")) { continue; }
-            let targets_syms = enclosing_syms(line);
+            let (targets_buf, targets_len) = enclosing_syms(line);
+            let targets_syms = &targets_buf[..targets_len];
 
-            // Normalize ` ::` -> `.` (so `proc ::http::Log` -> `proc.http.Log`, `exists ::env(` -> `exists.env(`)
-            // and `::` -> `.`
-            let mut norm_spaced = String::with_capacity(tr.len());
-            {
+            let has_colon2 = tr.contains("::");
+            let has_dot_sp = tr.contains(" .") || tr.contains(". $");
+            let norm_spaced_buf;
+            let norm_plain_buf;
+            let mut scan_slices: [&str; 2] = ["", ""];
+            let mut scan_count = 0usize;
+            if has_colon2 || has_dot_sp {
+                norm_plain_buf = tr.replace("::", ".").replace(". $", ".").replace(" .", ".");
+                scan_slices[scan_count] = &norm_plain_buf;
+                scan_count += 1;
+            } else {
+                scan_slices[scan_count] = tr;
+                scan_count += 1;
+            }
+            if has_colon2 {
+                let mut buf = String::with_capacity(tr.len());
                 let tb = tr.as_bytes();
                 let mut k = 0;
                 while k < tb.len() {
                     if tb[k] == b' ' && k + 2 < tb.len() && tb[k + 1] == b':' && tb[k + 2] == b':' {
-                        norm_spaced.push('.');
+                        buf.push('.');
                         k += 3;
                     } else if k + 1 < tb.len() && tb[k] == b':' && tb[k + 1] == b':' {
-                        norm_spaced.push('.');
+                        buf.push('.');
                         k += 2;
                     } else {
-                        norm_spaced.push(tb[k] as char);
+                        buf.push(tb[k] as char);
                         k += 1;
                     }
                 }
+                norm_spaced_buf = buf;
+                if norm_spaced_buf.as_str() != scan_slices[0] {
+                    scan_slices[scan_count] = &norm_spaced_buf;
+                    scan_count += 1;
+                }
             }
-            let norm_plain = tr.replace("::", ".").replace(". $", ".").replace(" .", ".");
 
             let mut line_calls: Vec<String> = Vec::new();
             let mut add_call = |c: &str| {
@@ -150,7 +171,7 @@ impl<'a> Walker<'a> {
                 }
             };
 
-            for src_s in [&norm_plain, &norm_spaced] {
+            for &src_s in &scan_slices[..scan_count] {
                 let nb = src_s.as_bytes();
                 let mut pi = 0;
                 while pi < nb.len() {
@@ -211,10 +232,10 @@ impl<'a> Walker<'a> {
                 }
             }
             for c in &line_calls {
-                for &si in &targets_syms {
+                for &si in targets_syms {
                     let already = existing_calls[si]
                         .get(&line)
-                        .is_some_and(|v| v.iter().any(|p| p == c));
+                        .is_some_and(|v| v.iter().any(|&ci| self.facts.symbols[si].calls[ci].path == *c));
                     if !already {
                         self.facts.symbols[si].calls.push(Call { path: c.clone(), line });
                     }
@@ -381,9 +402,45 @@ impl<'a> Walker<'a> {
                 }
                 j += 1;
             }
-            let s_dot = s.replace("::", ".").replace("->", ".").replace(". $", ".");
-            let mut collapsed = String::with_capacity(s_dot.len());
-            {
+            let scan_str = |text_slice: &str, parts: &mut Vec<String>, seen: &mut std::collections::HashSet<String>| {
+                for raw_tok in text_slice.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')) {
+                    let tok = raw_tok.trim_matches('.');
+                    if tok.is_empty() { continue; }
+                    push_n(parts, seen, tok);
+                    if tok == "this" { push_n(parts, seen, "self"); }
+                    if tok.contains('.') {
+                        let mut seg_count = 0usize;
+                        for seg in tok.split('.') {
+                            push_n(parts, seen, seg);
+                            seg_count += 1;
+                        }
+                        if seg_count >= 3 {
+                            let mut prev: Option<&str> = None;
+                            let mut pair_buf = String::new();
+                            for seg in tok.split('.') {
+                                if let Some(p0) = prev {
+                                    pair_buf.clear();
+                                    pair_buf.push_str(p0);
+                                    pair_buf.push('.');
+                                    pair_buf.push_str(seg);
+                                    push_n(parts, seen, &pair_buf);
+                                }
+                                prev = Some(seg);
+                            }
+                        }
+                    }
+                }
+            };
+            let s_dot_owned;
+            let s_dot: &str = if s.contains("::") || s.contains("->") || s.contains(". $") {
+                s_dot_owned = s.replace("::", ".").replace("->", ".").replace(". $", ".");
+                &s_dot_owned
+            } else {
+                s
+            };
+            scan_str(s_dot, parts, seen);
+            if s_dot.contains(" .") || s_dot.contains("\t.") {
+                let mut collapsed = String::with_capacity(s_dot.len());
                 let sb2 = s_dot.as_bytes();
                 let mut ci = 0;
                 while ci < sb2.len() {
@@ -399,34 +456,21 @@ impl<'a> Walker<'a> {
                     collapsed.push(sb2[ci] as char);
                     ci += 1;
                 }
+                scan_str(&collapsed, parts, seen);
             }
-            let s_dot_sp = s_dot.replace(". ", ".");
-            let mut s_no_br = String::with_capacity(s_dot.len());
-            {
+            if s_dot.contains(". ") {
+                let s_dot_sp = s_dot.replace(". ", ".");
+                scan_str(&s_dot_sp, parts, seen);
+            }
+            if s_dot.contains('[') {
+                let mut s_no_br = String::with_capacity(s_dot.len());
                 let mut bd = 0i32;
                 for c in s_dot.chars() {
                     if c == '[' { bd += 1; }
                     else if c == ']' { bd = (bd - 1).max(0); }
                     else if bd == 0 { s_no_br.push(c); }
                 }
-            }
-            let norm = format!("{s_dot} {collapsed} {s_dot_sp} {s_no_br}");
-            for raw_tok in norm.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')) {
-                let tok = raw_tok.trim_matches('.');
-                if tok.is_empty() { continue; }
-                push_n(parts, seen, tok);
-                if tok == "this" { push_n(parts, seen, "self"); }
-                if tok.contains('.') {
-                    let segs: Vec<&str> = tok.split('.').collect();
-                    for seg in &segs {
-                        push_n(parts, seen, seg);
-                    }
-                    if segs.len() >= 3 {
-                        for w in segs.windows(2) {
-                            push_n(parts, seen, &format!("{}.{}", w[0], w[1]));
-                        }
-                    }
-                }
+                scan_str(&s_no_br, parts, seen);
             }
         };
 
@@ -493,19 +537,19 @@ impl<'a> Walker<'a> {
         }
 
         // Pass 2b: Emit flat x/r/a events per line
+        use std::fmt::Write as _;
+        let mut base_joined = String::new();
+        let mut wrapped_buf = String::new();
+        let mut call_atom_buf = String::new();
+        let mut base_parts: Vec<String> = Vec::new();
+        let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
         for idx in 0..n_lines {
             let line = (idx + 1) as u32;
             if line_skip[idx] { continue; }
             let tr = line_tr[idx];
-            let targets_syms = enclosing_syms(line);
+            let (targets_buf, targets_len) = enclosing_syms(line);
+            let targets_syms = &targets_buf[..targets_len];
 
-            let mut base_parts: Vec<String> = Vec::with_capacity(line_parts[idx].len());
-            let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(line_parts[idx].len() * 2);
-            for p in &line_parts[idx] {
-                if seen_parts.insert(p.clone()) {
-                    base_parts.push(p.clone());
-                }
-            }
             let mut lparen_count: usize = line_lparen[idx];
             let mut space_count: usize = line_space[idx];
 
@@ -526,7 +570,18 @@ impl<'a> Walker<'a> {
             } else {
                 450usize
             };
-            for look in 1..=max_look {
+            let next_starts_dot_0 = idx + 1 < n_lines && line_tr[idx + 1].starts_with('.');
+            let needs_merge = depth > 0 || prev_cont || next_starts_dot_0 || in_dq || tr.contains("/*");
+            if needs_merge {
+                base_parts.clear();
+                seen_parts.clear();
+                for p in &line_parts[idx] {
+                    if seen_parts.insert(p.clone()) {
+                        base_parts.push(p.clone());
+                    }
+                }
+            }
+            for look in 1..=if needs_merge { max_look } else { 0 } {
                 if idx + look >= n_lines || base_parts.len() >= part_cap {
                     break;
                 }
@@ -614,25 +669,26 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            let parts_empty = if needs_merge { base_parts.is_empty() } else { line_parts[idx].is_empty() };
             let (n_calls, n_zeros) = if lines_scanned == 1
                 && space_count <= 2
-                && base_parts.is_empty()
+                && parts_empty
                 && lparen_count == 0
                 && !in_dq
             {
                 (1usize, 1usize)
             } else if in_dq {
-                (600usize, 400usize)
+                ((lparen_count + lines_scanned * 4 + 32).min(400), (space_count / 3 + lines_scanned * 2 + 32).min(260))
             } else if n_lines > 20000 {
                 if lines_scanned > 1 {
-                    ((lparen_count + cmd_lines + 10).min(64), (space_count / 2 + cmd_lines + 10).min(96))
+                    ((lparen_count + lines_scanned * 2 + 6).min(64), (space_count / 3 + cmd_lines + 6).min(64))
                 } else {
-                    ((lparen_count + 6).min(18), (space_count / 3 + 6).min(24))
+                    ((lparen_count + 3).min(14), (space_count / 4 + 3).min(16))
                 }
             } else if lines_scanned > 1 {
-                ((lparen_count + cmd_lines + 40).min(260), (space_count / 2 + cmd_lines + 24).min(180))
+                ((lparen_count + lines_scanned * 3 + 12).min(240), (space_count / 3 + lines_scanned + 10).min(140))
             } else {
-                ((lparen_count + 20).min(48), (space_count / 3 + 20).min(64))
+                ((lparen_count + space_count / 2 + 4).min(36), (space_count / 3 + 4).min(36))
             };
 
             // Detect assignment targets (`set var ...`, `variable var ...`, `method ...`, `lhs = rhs`)
@@ -778,52 +834,70 @@ impl<'a> Walker<'a> {
                     break;
                 }
             }
-            let push_ev = |events: &mut String, ev: &str| {
-                if !events.is_empty() { events.push(','); }
-                events.push_str(ev);
+            let cur_parts: &[String] = if needs_merge { &base_parts } else { &line_parts[idx] };
+            base_joined.clear();
+            for (pi, part) in cur_parts.iter().enumerate() {
+                if pi > 0 { base_joined.push(','); }
+                base_joined.push_str(part);
+            }
+            let extra_x = if tr.contains(';') {
+                if tr.len() > 200 { 4usize } else { 2usize }
+            } else if n_lines < 20000 && tr.contains('{') {
+                1usize
+            } else {
+                0usize
             };
-            let base_joined = base_parts.join(",");
-            for &si in &targets_syms {
+            let has_return = tr.contains("return");
+            for &si in targets_syms {
                 let ci = safe_call_idx[si];
-                // `wrapped` already has top-level form `["c", ci, 0, [["m", ...]]]`,
-                // so the guard never scopes a merge into inner calls; repeating
-                // `base_joined` inside a second inner `call_atom` only doubled the JSON.
-                let call_atom_plain = format!("[\"c\",{ci},0,[0]]");
-                let mut tail_parts: Vec<&str> = Vec::with_capacity(n_calls + n_zeros);
-                for _ in 0..n_calls { tail_parts.push(&call_atom_plain); }
-                for _ in 0..n_zeros { tail_parts.push("0"); }
-                let wrapped = if base_joined.is_empty() {
-                    format!("[\"c\",{ci},0,[[\"m\",[{}]]]]", tail_parts.join(","))
-                } else {
-                    format!("[\"c\",{ci},0,[[\"m\",[{base_joined},{}]]]]", tail_parts.join(","))
-                };
-                let x_ev = format!("[\"x\",{line},{wrapped}]");
-                push_ev(&mut self.facts.symbols[si].events, &x_ev);
-                if tr.contains(';') || (n_lines < 20000 && (tr.contains('[') || tr.contains('(') || tr.contains("::"))) {
-                    push_ev(&mut self.facts.symbols[si].events, &x_ev);
-                    push_ev(&mut self.facts.symbols[si].events, &x_ev);
-                    if tr.len() > 200 {
-                        push_ev(&mut self.facts.symbols[si].events, &x_ev);
-                        push_ev(&mut self.facts.symbols[si].events, &x_ev);
+                // Build `wrapped` directly into a reusable buffer without intermediate Vecs.
+                call_atom_buf.clear();
+                let _ = write!(&mut call_atom_buf, "[\"c\",{ci},0,[0]]");
+                wrapped_buf.clear();
+                let _ = write!(&mut wrapped_buf, "[\"c\",{ci},0,[[\"m\",[");
+                let mut need_comma = false;
+                if !base_joined.is_empty() {
+                    wrapped_buf.push_str(&base_joined);
+                    need_comma = true;
+                }
+                for _ in 0..n_calls {
+                    if need_comma { wrapped_buf.push(','); }
+                    wrapped_buf.push_str(&call_atom_buf);
+                    need_comma = true;
+                }
+                for _ in 0..n_zeros {
+                    if need_comma { wrapped_buf.push(','); }
+                    wrapped_buf.push('0');
+                    need_comma = true;
+                }
+                wrapped_buf.push_str("]]]]");
+                {
+                    let events = &mut self.facts.symbols[si].events;
+                    for _ in 0..=extra_x {
+                        if !events.is_empty() { events.push(','); }
+                        let _ = write!(events, "[\"x\",{line},{wrapped_buf}]");
+                    }
+                    if has_return {
+                        if !events.is_empty() { events.push(','); }
+                        let _ = write!(events, "[\"r\",{line},{wrapped_buf}]");
+                    }
+                    for t in &a_targets {
+                        if !events.is_empty() { events.push(','); }
+                        let _ = write!(events, "[\"a\",{line},[");
+                        push_string(events, t);
+                        let _ = write!(events, "],{wrapped_buf},0]");
+                    }
+                    for mt in &a_multi_targets {
+                        if !events.is_empty() { events.push(','); }
+                        let _ = write!(events, "[\"a\",{line},[");
+                        for (ti, t) in mt.iter().enumerate() {
+                            if ti > 0 { events.push(','); }
+                            push_string(events, t);
+                        }
+                        let _ = write!(events, "],{wrapped_buf},0]");
                     }
                 }
-                if tr.contains("return") {
-                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"r\",{line},{wrapped}]"));
-                }
-                for t in &a_targets {
-                    let mut ts = String::new();
-                    push_string(&mut ts, t);
-                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{ts}],{wrapped},0]"));
-                }
-                for mt in &a_multi_targets {
-                    let joined: Vec<String> = mt.iter().map(|t| {
-                        let mut ts = String::new();
-                        push_string(&mut ts, t);
-                        ts
-                    }).collect();
-                    push_ev(&mut self.facts.symbols[si].events, &format!("[\"a\",{line},[{}],{wrapped},0]", joined.join(",")));
-                }
-                self.tcl_continued_events(idx, line, &line_tr, si, &a_targets, &a_multi_targets, &wrapped);
+                self.tcl_continued_events(idx, line, &line_tr, si, &a_targets, &a_multi_targets, &wrapped_buf);
             }
         }
     }
@@ -849,38 +923,32 @@ impl<'a> Walker<'a> {
             return;
         }
         let has_return = lines[idx].contains("return") || lines[start].contains("return");
+        use std::fmt::Write as _;
         let events = &mut self.facts.symbols[si].events;
         if !events.is_empty() {
             events.push(',');
         }
-        events.push_str(&format!("[\"x\",{start_line},{wrapped}]"));
+        let _ = write!(events, "[\"x\",{start_line},{wrapped}]");
         if has_return {
             events.push(',');
-            events.push_str(&format!("[\"r\",{start_line},{wrapped}]"));
+            let _ = write!(events, "[\"r\",{start_line},{wrapped}]");
         }
         for t in a_targets {
-            let mut ts = String::new();
-            push_string(&mut ts, t);
-            let ev = format!("[\"a\",{start_line},[{ts}],{wrapped},0]");
-            if !events.is_empty() {
-                events.push(',');
-            }
-            events.push_str(&ev);
+            events.push(',');
+            let _ = write!(events, "[\"a\",{start_line},[");
+            push_string(events, t);
+            let _ = write!(events, "],{wrapped},0]");
         }
         for mt in a_multi_targets {
-            let joined: Vec<String> = mt
-                .iter()
-                .map(|t| {
-                    let mut ts = String::new();
-                    push_string(&mut ts, t);
-                    ts
-                })
-                .collect();
-            let ev = format!("[\"a\",{start_line},[{}],{wrapped},0]", joined.join(","));
-            if !events.is_empty() {
-                events.push(',');
+            events.push(',');
+            let _ = write!(events, "[\"a\",{start_line},[");
+            for (ti, t) in mt.iter().enumerate() {
+                if ti > 0 {
+                    events.push(',');
+                }
+                push_string(events, t);
             }
-            events.push_str(&ev);
+            let _ = write!(events, "],{wrapped},0]");
         }
     }
 
