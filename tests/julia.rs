@@ -297,3 +297,30 @@ Base.include(BaseDocs, "intrinsicsdocs.jl")
         r#""module":"intrinsicsdocs.jl","name":"","alias":"intrinsicsdocs.jl","star":true"#,
     ]);
 }
+
+#[test]
+fn callable_receivers_typeof_callables_and_computed_names_keep_params() {
+    let body = r##"(f::Filter)(x) = f.go(x)
+(::Filter)(x) = x
+function (P::Type{Pair{A, B}})(a, b) where {A, B}
+  Pair(a, b)
+end
+(f::typeof(Typeof))(x) = typeof(x)
+(g::typeof(Base.show))(io, x) = Base.show(io, x)
+function $(esc(name))(x::Int, y = d(x))
+  x + y
+end
+"##;
+    let rec = record("callable_params.jl", body);
+    holds(&rec, &[
+        r#""name":"(::Filter)","owner":"","file":"callable_params.jl","line":1,"end_line":1,"kind":"function","lang":"JL","params":["f","x"]"#,
+        r#""name":"(::Filter)","owner":"","file":"callable_params.jl","line":2,"end_line":2,"kind":"function","lang":"JL","params":["x"]"#,
+        r#""name":"(::Type)","owner":"","file":"callable_params.jl","line":3,"end_line":5,"kind":"function","lang":"JL","params":["P","a","b"]"#,
+        r#""name":"(::typeof(Typeof))","owner":"","file":"callable_params.jl","line":6,"end_line":6,"kind":"function","lang":"JL","params":["f","x"]"#,
+        r#""name":"(::typeof(Base.show))","owner":"","file":"callable_params.jl","line":7,"end_line":7,"kind":"function","lang":"JL","params":["g","io","x"]"#,
+        r#""name":"<anonymous>@8","owner":"","file":"callable_params.jl","line":8,"end_line":10,"kind":"function","lang":"JL","params":["x","y"]"#,
+        r#"["a",8,["y"],["c",0,0,[["n","x"]]],1]"#,
+    ]);
+    assert!(!rec.contains("<anonymous>@6"), "typeof callable fell back to anonymous:\n{rec}");
+    assert!(!rec.contains("<anonymous>@7"), "qualified typeof callable fell back to anonymous:\n{rec}");
+}
