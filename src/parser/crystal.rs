@@ -6,7 +6,7 @@
 //! `src/deep_facts/crystal.rs` builds the same tree off the CST.
 
 use super::crystal_record::Writer;
-use super::crystal_tree::{field, hole, label, omitted, symbol, unquoted, Control, Expr, Node, Try};
+use super::crystal_tree::{field, hole, label, omitted, symbol, type_name, unquoted, Control, Expr, Node, Try};
 use super::fortran::MAX_DEPTH;
 use super::Parser;
 use crate::lexer::crystal_scan::Level;
@@ -64,9 +64,16 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_crystal(&mut self) {
-        let mut cutter = Cutter::default();
-        let program = self.crystal_program(false, |src, start| cutter.next(src, start));
-        Writer::new(self).statement(&program);
+        thread_local! {
+            static CRYSTAL_CUTTER: std::cell::RefCell<Cutter> =
+                std::cell::RefCell::new(Cutter::default());
+        }
+        let program = CRYSTAL_CUTTER.with(|cell| {
+            let mut cutter = cell.borrow_mut();
+            cutter.reset();
+            self.crystal_program(false, |src, start| cutter.next(src, start))
+        });
+        Writer::crystal(self, &program);
     }
 
     pub(super) fn run_ruby(&mut self) {
@@ -83,14 +90,35 @@ impl Parser<'_> {
     }
 
     fn crystal_program(&mut self, ruby: bool, mut cut: impl FnMut(&[u8], usize) -> (Class, usize)) -> Expr {
-        let mut toks = Vec::new();
+        let mut toks = Vec::with_capacity((self.src.len() / 6).max(16));
         let (mut start, mut line) = (0, 1);
         while start < self.src.len() {
             let (class, end) = cut(self.src, start);
             if !matches!(class, Class::Blank | Class::Comment) {
                 toks.push(Token { class, start, end, line });
             }
-            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            match class {
+                Class::Newline if end == start + 1 && self.src[start] == b'\n' => line += 1,
+                Class::Blank
+                | Class::Comment
+                | Class::Newline
+                | Class::Text
+                | Class::Regex
+                | Class::Broken
+                | Class::StringOpen
+                | Class::StringText
+                | Class::StringClose
+                | Class::HeredocOpen
+                | Class::Label
+                | Class::Symbol => {
+                    for &byte in &self.src[start..end] {
+                        if byte == b'\n' {
+                            line += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
             start = end;
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1, ruby };
@@ -260,7 +288,7 @@ impl<'a> Reader<'a> {
                 Class::Typed if TYPED >= least => {
                     self.bump();
                     let typed = self.expression(TYPED + 1);
-                    let decl = self.expr(Node::Typed(Box::new(left)), line);
+                    let decl = self.expr(Node::Typed(Box::new(left), type_name(&typed)), line);
                     // getter value : Int32 { ... }: the brace block is the macro's block.
                     match typed.node {
                         Node::Block(_, params, body) => Expr::block(decl, params, *body, self.line),

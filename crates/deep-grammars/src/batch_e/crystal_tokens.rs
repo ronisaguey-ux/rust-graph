@@ -253,6 +253,29 @@ impl Default for Cutter {
 }
 
 impl Cutter {
+    /// Reset state for a new source file while keeping internal buffers warm.
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.frames.push(Frame {
+            scope: Scope::Block,
+            macros: false,
+            lib: false,
+            asm: false,
+            ternaries: 0,
+            proc: false,
+            skips: false,
+            before: START,
+        });
+        self.blocks = 0;
+        self.state = START;
+        self.spaced = true;
+        self.defines = false;
+        self.lends = false;
+        self.tags.clear();
+        self.waiting.clear();
+        self.skip = false;
+    }
+
     /// The token at `start`, which is where the last one ended.
     pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
         if std::mem::take(&mut self.skip) {
@@ -1052,6 +1075,34 @@ mod tests {
         assert_eq!(count("a +\nb\n  # c\n  .d\ne", Class::Newline), 1);
         assert_eq!(count("f(a,\nb\n)\nreturn\nx", Class::Newline), 2);
         assert_eq!(count("foo a,\n b\nfoo \\\n c\n", Class::Newline), 2);
+    }
+
+    #[test]
+    fn reset_matches_default_cutter() {
+        let first = b"class A\n  {% if flag?(:x) %}\n    def f(x : Int32)\n      \"hi #{x}\"\n    end\n  {% end %}\nend\n";
+        let second = b"require \"./b\"\ngetter name : String\ndef g(y : Foo?)\n  y.bar\nend\n";
+        let mut reused = Cutter::default();
+        let mut pos = 0;
+        while pos < first.len() {
+            let (_, end) = reused.next(first, pos);
+            pos = end;
+        }
+        reused.reset();
+        let mut fresh = Cutter::default();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let mut pos = 0;
+        while pos < second.len() {
+            let tok = reused.next(second, pos);
+            pos = tok.1;
+            a.push(tok);
+        }
+        let mut pos = 0;
+        while pos < second.len() {
+            let tok = fresh.next(second, pos);
+            pos = tok.1;
+            b.push(tok);
+        }
+        assert_eq!(a, b);
     }
 
     #[test]
