@@ -467,7 +467,7 @@ fn dotted_word(c: &mut Cursor) -> Kind {
             if c.peek() == b'_' {
                 c.eat_while(lines::is_word);
             }
-            if text == b"TRUE" { KW_TRUE } else { KW_FALSE }
+            if &text[..] == b"TRUE" { KW_TRUE } else { KW_FALSE }
         }
         _ => DOT_USER,
     }
@@ -487,13 +487,13 @@ fn word(c: &mut Cursor) -> Kind {
     let text = lines::word(src, start);
     let end = start + text.len();
     // `Z'FF'`: a constant in another base.
-    if matches!(&text[..], b"B" | b"O" | b"Z" | b"X") && matches!(c.peek_at(1), b'"' | b'\'') {
+    if matches!(text.as_upper(), b"B" | b"O" | b"Z" | b"X") && matches!(c.peek_at(1), b'"' | b'\'') {
         c.bump();
         return if string(c) == STRING { NUMBER } else { BAD_STRING };
     }
     let next = lines::next_code(src, end);
     // `OPERATOR( + )`, `ASSIGNMENT( = )`: the name of a generic.
-    if matches!(&text[..], b"OPERATOR" | b"ASSIGNMENT") && src.get(next) == Some(&b'(') {
+    if matches!(text.as_upper(), b"OPERATOR" | b"ASSIGNMENT") && src.get(next) == Some(&b'(') {
         if let Some(close) = lines::closing(src, next) {
             if !src[next..close].iter().any(|byte| lines::is_word(*byte)) || src[next..close].contains(&b'.') {
                 c.bump_n(close + 1 - start);
@@ -501,14 +501,14 @@ fn word(c: &mut Cursor) -> Kind {
             }
         }
     }
-    if c.previous() == RPAREN && text == b"THEN" && lines::ends(src, end) {
+    if c.previous() == RPAREN && text.as_upper() == b"THEN" && lines::ends(src, end) {
         c.bump_n(text.len());
         return KW_THEN;
     }
     let opens = match c.previous() {
         UNKNOWN | NEWLINE | LABEL => true,
         RPAREN => lines::after_condition(src, start),
-        COLON => matches!(&text[..], b"DO" | b"IF" | b"SELECT" | b"WHERE" | b"BLOCK" | b"ASSOCIATE" | b"FORALL") && {
+        COLON => matches!(text.as_upper(), b"DO" | b"IF" | b"SELECT" | b"WHERE" | b"BLOCK" | b"ASSOCIATE" | b"FORALL") && {
             let first = lines::statement_start(src, start);
             let colon = lines::next_code(src, first + lines::word_len(src, first));
             src.get(colon) == Some(&b':') && lines::next_code(src, colon + 1) == start
@@ -516,7 +516,7 @@ fn word(c: &mut Cursor) -> Kind {
         _ => false,
     };
     let (width, kind) = if !opens {
-        (text.len(), inner_word(c, &text, next))
+        (text.len(), inner_word(c, text.as_upper(), next))
     } else if lines::assigned(src, end) {
         (text.len(), IDENT)
     } else {
@@ -528,7 +528,8 @@ fn word(c: &mut Cursor) -> Kind {
 
 /// The word that opens a statement, with the bytes it takes: the one-word
 /// spellings give up their first half and leave the rest to [`inner_word`].
-fn opening_word(c: &Cursor, text: &[u8], next: usize) -> (usize, Kind) {
+fn opening_word(c: &Cursor, word: &lines::UpperWord, next: usize) -> (usize, Kind) {
+    let text = word.as_upper();
     let src = c.source();
     if let Some(end) = lines::procedure_prefix(src, c.pos()) {
         return (end - c.pos(), PREFIX);
@@ -549,9 +550,9 @@ fn opening_word(c: &Cursor, text: &[u8], next: usize) -> (usize, Kind) {
         b"INCLUDE" => KW_INCLUDE,
         b"IMPLICIT" => KW_IMPLICIT,
         b"DOUBLEPRECISION" => return (6, KW_DOUBLE),
-        b"TYPE" | b"CLASS" if matches!(&lines::word(src, next)[..], b"IS" | b"DEFAULT") => {
+        b"TYPE" | b"CLASS" if matches!(lines::word(src, next).as_upper(), b"IS" | b"DEFAULT") => {
             let is = lines::word(src, next).len();
-            return if is == 2 { (next + is - c.pos(), KW_CASE) } else { (text.len(), KW_CASE) };
+            return if is == 2 { (next + is - c.pos(), KW_CASE) } else { (word.len(), KW_CASE) };
         }
         b"TYPE" => KW_TYPE,
         b"CLASS" if paren => KW_CLASS,
@@ -596,7 +597,7 @@ fn opening_word(c: &Cursor, text: &[u8], next: usize) -> (usize, Kind) {
         _ if ATTRIBUTES.contains(&text) => ATTR,
         _ => type_kind(text),
     };
-    (text.len(), kind)
+    (word.len(), kind)
 }
 
 /// A word inside a statement: a keyword only after the token that asks for it.
@@ -627,7 +628,7 @@ fn inner_word(c: &Cursor, text: &[u8], next: usize) -> Kind {
         (COMMA, _) if ATTRIBUTES.contains(&text) && lines::declares(src, c.pos()) => ATTR,
         (COMMA, _) if lines::type_word(text) && paren => {
             let first = lines::statement_start(src, c.pos());
-            if lines::word(src, first) == b"IMPLICIT" { type_kind(text) } else { IDENT }
+            if lines::word(src, first).as_upper() == b"IMPLICIT" { type_kind(text) } else { IDENT }
         }
         _ => IDENT,
     }

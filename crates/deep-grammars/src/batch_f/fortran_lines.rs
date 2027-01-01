@@ -29,9 +29,54 @@ pub fn word_len(src: &[u8], start: usize) -> usize {
     src[start..].iter().take_while(|byte| is_word(**byte)).count()
 }
 
+/// Stack-buffered uppercase word so the lexer allocates nothing per token.
+pub struct UpperWord {
+    buf: [u8; 20],
+    full_len: usize,
+}
+
+impl UpperWord {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.full_len
+    }
+
+    #[inline]
+    pub fn as_upper(&self) -> &[u8] {
+        if self.full_len <= self.buf.len() {
+            &self.buf[..self.full_len]
+        } else {
+            b""
+        }
+    }
+}
+
+/// Stack-buffered uppercase dotted operator name (e.g. `AND`, `TRUE`).
+pub struct DottedWord {
+    buf: [u8; 16],
+    len: usize,
+}
+
+impl std::ops::Deref for DottedWord {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
 /// The word at `start` in upper case, empty when none starts there.
-pub fn word(src: &[u8], start: usize) -> Vec<u8> {
-    src[start.min(src.len())..][..word_len(src, start)].to_ascii_uppercase()
+pub fn word(src: &[u8], start: usize) -> UpperWord {
+    let full_len = word_len(src, start);
+    let mut buf = [0u8; 20];
+    if full_len > 0 && full_len <= buf.len() {
+        let slice = &src[start..start + full_len];
+        for (dst, &byte) in buf[..full_len].iter_mut().zip(slice) {
+            *dst = byte.to_ascii_uppercase();
+        }
+    }
+    UpperWord { buf, full_len }
 }
 
 /// The end of the line `start` is on: its line break, or the end of the file.
@@ -50,17 +95,21 @@ pub fn comment_line(src: &[u8], line: usize) -> bool {
     match at(src, line) {
         b'*' | b'!' | b'#' => true,
         first @ (b'c' | b'C') => {
-            let name = word(src, line);
-            if C_WORDS.contains(&&name[..]) {
+            if !is_word(at(src, line + 1)) {
+                return true;
+            }
+            let len = word_len(src, line);
+            let raw = &src[line..line + len];
+            if C_WORDS.iter().any(|w| raw.eq_ignore_ascii_case(w)) {
                 return false;
             }
             // `count = 0` in column 1 is a statement; `C     N = 0` and
             // `CDIR$ IVDEP` are not, and neither is `CWRITE( 6, * )`.
-            let mut next = line + name.len();
+            let mut next = line + len;
             while blank(at(src, next)) {
                 next += 1;
             }
-            !(first == b'c' && name.len() > 1 && matches!(at(src, next), b'=' | b'(' | b'%'))
+            !(first == b'c' && len > 1 && matches!(at(src, next), b'=' | b'(' | b'%'))
         }
         _ => false,
     }
@@ -296,17 +345,18 @@ fn continues_into(src: &[u8], above: usize, line: usize) -> bool {
 /// an `IF`, `WHERE` or `FORALL`, so a statement of its own starts here.
 pub fn after_condition(src: &[u8], start: usize) -> bool {
     let first = statement_start(src, start);
-    let name = word(src, first);
-    if !matches!(&name[..], b"IF" | b"WHERE" | b"FORALL") {
+    let len = word_len(src, first);
+    let raw = &src[first..first + len];
+    if !(raw.eq_ignore_ascii_case(b"IF") || raw.eq_ignore_ascii_case(b"WHERE") || raw.eq_ignore_ascii_case(b"FORALL")) {
         return false;
     }
-    let open = next_code(src, first + name.len());
+    let open = next_code(src, first + len);
     at(src, open) == b'(' && closing(src, open).is_some_and(|close| next_code(src, close + 1) == start)
 }
 
 /// The dotted word at `start` (`.AND.`, `. and .`): its width and its letters in
 /// upper case.
-pub fn dotted(src: &[u8], start: usize) -> Option<(usize, Vec<u8>)> {
+pub fn dotted(src: &[u8], start: usize) -> Option<(usize, DottedWord)> {
     let blanks = |mut next: usize| {
         while blank(at(src, next)) {
             next += 1;
@@ -319,7 +369,20 @@ pub fn dotted(src: &[u8], start: usize) -> Option<(usize, Vec<u8>)> {
         next += 1;
     }
     let close = blanks(next);
-    (next > first && at(src, close) == b'.').then(|| (close + 1 - start, src[first..next].to_ascii_uppercase()))
+    if !(next > first && at(src, close) == b'.') {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    let raw = &src[first..next];
+    let len = if raw.len() <= buf.len() {
+        for (dst, &byte) in buf[..raw.len()].iter_mut().zip(raw) {
+            *dst = byte.to_ascii_uppercase();
+        }
+        raw.len()
+    } else {
+        0
+    };
+    Some((close + 1 - start, DottedWord { buf, len }))
 }
 
 /// The length of the number at `start`: digits, a fraction, an exponent under
@@ -374,7 +437,7 @@ pub fn procedure_prefix(src: &[u8], start: usize) -> Option<usize> {
     loop {
         let name = word(src, next);
         let mut after = next + name.len();
-        match &name[..] {
+        match name.as_upper() {
             b"FUNCTION" | b"SUBROUTINE" => {
                 let named = word_len(src, next_code(src, after)) > 0;
                 return (next > start && named).then_some(end);
@@ -383,7 +446,7 @@ pub fn procedure_prefix(src: &[u8], start: usize) -> Option<usize> {
             kind if type_word(kind) => {
                 if kind == b"DOUBLE" {
                     let second = next_code(src, after);
-                    if !matches!(&word(src, second)[..], b"PRECISION" | b"COMPLEX") {
+                    if !matches!(word(src, second).as_upper(), b"PRECISION" | b"COMPLEX") {
                         return None;
                     }
                     after = second + word_len(src, second);
