@@ -1365,7 +1365,18 @@ impl<'a> Parser<'a> {
             let token = &toks[at];
             match self.raw(token) {
                 b"func" if token.kind == Kind::Ident => return Some(at),
-                b")" | b"]" | b"}" => at = self.go_group_open(toks, at)?,
+                b")" | b"]" => at = self.go_group_open(toks, at)?,
+                b"}" => {
+                    let open = self.go_group_open(toks, at)?;
+                    if open > 0
+                        && toks[open - 1].kind == Kind::Ident
+                        && matches!(self.raw(&toks[open - 1]), b"struct" | b"interface")
+                    {
+                        at = open;
+                    } else {
+                        return None;
+                    }
+                }
                 b"." | b"*" | b"<-" => {}
                 _ if token.kind == Kind::Ident => {}
                 _ => return None,
@@ -2543,7 +2554,8 @@ impl<'a> Parser<'a> {
             if !matches!(
                 first.as_deref(),
                 Some("if" | "for" | "switch" | "select" | "else" | "func" | "type" | "go" | "defer" | "case" | "default")
-            ) {
+            ) && !(self.go_signature_start(&self.stmt).is_some() && !self.go_literal_type_ends())
+            {
                 let mut depth = 0i32;
                 let mut open = None;
                 for j in (0..self.stmt.len()).rev() {
@@ -4684,31 +4696,87 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Record local variable names declared by a Go `var a, b T` statement
-    /// without an initializer.
+    /// Record local variable names declared by a Go `var`/`const` declaration,
+    /// both single (`var a, b T`) and parenthesized (`var ( a T; b U )`).
     fn go_note_var_decl(&mut self, stmt: &[Token]) {
         if self.lang.tag != "GO" || self.top().symbol == 0 {
             return;
         }
-        let mut at = 1usize;
         let mut names = Vec::new();
-        while at < stmt.len() {
-            if stmt[at].kind == Kind::Newline {
-                at += 1;
-                continue;
-            }
-            if stmt[at].kind != Kind::Ident {
-                break;
-            }
-            names.push(self.text(&stmt[at]));
+        let mut at = 1usize;
+        while at < stmt.len() && stmt[at].kind == Kind::Newline {
             at += 1;
-            while at < stmt.len() && stmt[at].kind == Kind::Newline {
-                at += 1;
+        }
+        if at < stmt.len() && self.is_op(&stmt[at], b"(") {
+            if let Some((inner, close)) = self.group_at(stmt, at) {
+                let mut depth = 0i32;
+                let mut in_head = true;
+                let mut expect = true;
+                let mut prev_line = 0u32;
+                for token in &stmt[inner..close] {
+                    if token.kind == Kind::Newline {
+                        if depth == 0 && !expect {
+                            in_head = true;
+                            expect = true;
+                        }
+                        continue;
+                    }
+                    if depth == 0 && prev_line != 0 && token.line != prev_line && !expect {
+                        in_head = true;
+                        expect = true;
+                    }
+                    prev_line = token.line;
+                    if token.kind == Kind::Op {
+                        match self.raw(token) {
+                            b"(" | b"[" | b"{" => {
+                                depth += 1;
+                                in_head = false;
+                                expect = false;
+                            }
+                            b")" | b"]" | b"}" => depth -= 1,
+                            b";" if depth == 0 => {
+                                in_head = true;
+                                expect = true;
+                            }
+                            b"," if depth == 0 && in_head => {
+                                expect = true;
+                            }
+                            _ if depth == 0 && in_head => {
+                                in_head = false;
+                                expect = false;
+                            }
+                            _ => {}
+                        }
+                    } else if depth == 0 && in_head {
+                        if expect && token.kind == Kind::Ident {
+                            names.push(self.text(token));
+                            expect = false;
+                        } else {
+                            in_head = false;
+                            expect = false;
+                        }
+                    }
+                }
             }
-            if at < stmt.len() && self.is_op(&stmt[at], b",") {
+        } else {
+            while at < stmt.len() {
+                if stmt[at].kind == Kind::Newline {
+                    at += 1;
+                    continue;
+                }
+                if stmt[at].kind != Kind::Ident {
+                    break;
+                }
+                names.push(self.text(&stmt[at]));
                 at += 1;
-            } else {
-                break;
+                while at < stmt.len() && stmt[at].kind == Kind::Newline {
+                    at += 1;
+                }
+                if at < stmt.len() && self.is_op(&stmt[at], b",") {
+                    at += 1;
+                } else {
+                    break;
+                }
             }
         }
         for name in names {
@@ -7741,16 +7809,18 @@ impl<'a> Parser<'a> {
         if toks.get(at).is_some_and(|token| self.is_op(token, b"*")) {
             at += 1;
         }
-        // Go: `func (s *Server) Handle(x string)` — only a method has a name
-        // (followed by `(` or `[`) after the receiver `(...)`; `func(x int) T`
-        // is an anonymous function's parameter list, not a receiver.
+        // Go: `func (s *Server) Handle(x string)` — only a top-level method has
+        // a non-keyword name (followed by `(` or `[`) after the receiver `(...)`;
+        // `func(x int) map[K]V` or `func(x int) T[K]` is a function literal.
         if self.lang.tag == "GO"
+            && keyword == 0
+            && self.top().kind == FrameKind::Module
             && toks.get(at).is_some_and(|token| self.is_op(token, b"("))
         {
             let (inner, close) = self.group_at(toks, at)?;
             if toks
                 .get(close + 1)
-                .is_some_and(|token| token.kind == Kind::Ident && self.text(token) != "func")
+                .is_some_and(|token| token.kind == Kind::Ident && !Self::go_is_keyword(&self.text(token)))
                 && toks
                     .get(close + 2)
                     .is_some_and(|token| self.is_op(token, b"(") || self.is_op(token, b"["))
@@ -9035,7 +9105,7 @@ impl<'a> Parser<'a> {
             } else {
                 stmt
             };
-            if self.lang.tag == "GO" && self.word_at(stmt, 0).as_deref() == Some("var") {
+            if self.lang.tag == "GO" && matches!(self.word_at(stmt, 0).as_deref(), Some("var" | "const")) {
                 self.go_note_var_decl(stmt);
             }
             self.expression_event("x", expr);
@@ -10567,6 +10637,9 @@ impl<'a> Parser<'a> {
         let expr = self.values(value);
         if self.lang.tag == "GO" {
             self.go_target_lhs_calls(lhs);
+            if matches!(self.word_at(lhs, 0).as_deref(), Some("var" | "const")) {
+                self.go_note_var_decl(lhs);
+            }
             for name in &names {
                 self.go_note_local(name);
             }
