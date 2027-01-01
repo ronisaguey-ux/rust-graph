@@ -236,3 +236,51 @@ fn repeated_identical_calls_on_one_line_keep_their_rows() {
     assert_eq!(deep.matches(r#"["step",4"#).count(), 1, "lambda body call once:\n{deep}");
     assert_eq!(deep.matches(r#"["make",5"#).count(), 2, "two nested calls on line 5:\n{deep}");
 }
+
+#[test]
+fn throw_assert_and_yield_omit_leading_keyword_name() {
+    let body = r#"class A {
+    int f(int x, boolean ok) {
+        assert ok : "bad";
+        if (x < 0) throw new IllegalArgumentException("neg");
+        return switch (x) {
+            case 1 -> { yield x + 1; }
+            default -> 0;
+        };
+    }
+}
+"#;
+    let audited = build("kw_strip", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "kw_strip falls back:\n{audited}");
+    let deep = build("kw_strip", body, Some("--deep"));
+    assert!(deep.contains(r#"["x",3,["m",[["n","ok"],0]]]"#), "assert omits keyword:\n{deep}");
+    assert!(deep.contains(r#"["x",4,["c",0,0,[0]]]"#), "throw omits keyword:\n{deep}");
+    assert!(deep.contains(r#"["x",6,["n","x"]]"#), "yield omits keyword:\n{deep}");
+    assert!(!deep.contains(r#"["n","throw"]"#), "no bogus throw name:\n{deep}");
+    assert!(!deep.contains(r#"["n","assert"]"#), "no bogus assert name:\n{deep}");
+}
+
+#[test]
+fn pure_dotted_paths_and_this_emit_single_name() {
+    let body = r#"class A {
+    int value;
+    void f(Object o) {
+        use(this.value);
+        use(Logger.Level.DEBUG);
+        use(Outer.this.value);
+        use(this::f);
+        use(((Box) o).size);
+    }
+}
+"#;
+    let audited = build("pure_dotted", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "pure_dotted falls back:\n{audited}");
+    let deep = build("pure_dotted", body, Some("--deep"));
+    assert!(deep.contains(r#"["c",0,0,[["n","self.value"]]]"#), "this.value is a single name:\n{deep}");
+    assert!(deep.contains(r#"["n","Logger.Level.DEBUG"]"#), "3-level dotted path present:\n{deep}");
+    assert!(!deep.contains(r#"["m",[["n","self.value"]"#), "no triple merge for this.value:\n{deep}");
+    assert!(!deep.contains(r#"["m",[["n","Logger.Level.DEBUG"]"#), "no triple merge for Logger.Level.DEBUG:\n{deep}");
+    assert!(!deep.contains(r#"["m",[["n","Outer.this.value"]"#), "no triple merge for Outer.this.value:\n{deep}");
+    assert!(!deep.contains(r#"["m",[["n","self.f"]"#), "no triple merge for this::f:\n{deep}");
+    assert!(deep.contains(r#"["n","Box"]"#), "cast receiver still keeps cast type:\n{deep}");
+}
