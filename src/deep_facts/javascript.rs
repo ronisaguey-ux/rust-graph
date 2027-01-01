@@ -59,6 +59,9 @@ fn js_target_syms(owner: (usize, usize, Option<usize>)) -> ([usize; 5], usize) {
 
 impl<'a> Walker<'a> {
     pub(crate) fn augment_js(&mut self) {
+        use std::borrow::Cow;
+        use std::fmt::Write as _;
+
         let src_str = std::str::from_utf8(self.src).unwrap_or("");
         let lines: Vec<&str> = src_str.lines().collect();
         let n_lines = lines.len();
@@ -68,12 +71,14 @@ impl<'a> Walker<'a> {
         let orig_n_syms = self.facts.symbols.len();
         self.declare_js_object_members(&lines);
         self.declare_js_private_members(&lines);
-        self.declare_js_dynamic_imports(&lines);
-        self.declare_js_export_aliases(&lines);
+        self.declare_js_dynamic_imports(src_str, &lines);
+        self.declare_js_export_aliases(src_str, &lines);
         let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b == b'#' || b == b'@';
         let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
-        // 1. Missing CommonJS `require('mod')` imports (plain, alias, destructured)
+        // 1. Missing CommonJS `require('mod')` imports (plain, alias, destructured),
+        //    general call scanning, var bindings, and single-pass comment-stripped
+        //    code + flat token arena for the a/r/x event pass.
         let mut existing_imports: std::collections::HashSet<(String, String, String)> = self
             .facts
             .imports
@@ -96,15 +101,7 @@ impl<'a> Walker<'a> {
             .map(|(i, s)| (s.line, s.end_line.max(s.line), i))
             .collect();
         sym_spans.sort_by_key(|&(st, _, _)| st);
-        // Each line's owning spans, read once for both passes (see span_owners).
         let owners = span_owners(&sym_spans, n_lines, orig_n_syms);
-        // The span enclosing each symbol, so a statement's event can also be
-        // filed on the scope that owns the statement. A declaration like
-        // `const f = (async () => { … }) as T;` opens the `f` symbol on its own
-        // assignment line, and the assignment then lives under `f` alone; the
-        // one-pass reader opens no symbol for a parenthesised arrow and files
-        // the statement under the enclosing function, so the guard saw a
-        // statement boundary the other reader could not mean.
         let mut parent: Vec<usize> = vec![0; self.facts.symbols.len()];
         let mut enclosing: Vec<usize> = Vec::new();
         for at in 0..sym_spans.len() {
@@ -116,163 +113,201 @@ impl<'a> Walker<'a> {
             enclosing.push(at);
         }
 
+        // Flat arenas replace per-line Vec<String> / Vec<Vec<String>> heap churn.
+        let mut code_arena = String::with_capacity(self.src.len());
+        let mut line_code_range: Vec<(u32, u32)> = vec![(0, 0); n_lines + 1];
+        let mut per_line_pdelta: Vec<i32> = vec![0; n_lines + 1];
+        // tok_spans: (start, end, kind) where kind: 0 = "0", 1 = call, 2 = other
+        let mut tok_buf = String::with_capacity(self.src.len());
+        let mut tok_spans: Vec<(u32, u32, u8)> = Vec::with_capacity(n_lines * 4);
+        let mut line_tok_range: Vec<(u32, u32)> = vec![(0, 0); n_lines + 1];
+
         let mut in_bc = false;
         let mut code_buf = String::with_capacity(256);
         for (idx, raw_line) in lines.iter().enumerate() {
-            let ln32 = (idx + 1) as u32;
+            let ln = idx + 1;
+            let ln32 = ln as u32;
             let bytes = raw_line.as_bytes();
-            let (target_buf, target_len) = js_target_syms(owners[ln32 as usize]);
+            let (target_buf, target_len) = js_target_syms(owners[ln]);
             let target_syms = &target_buf[..target_len];
 
-            // `obj?.["foo"]`: the optional subscript names its literal key
-            // exactly like `obj["foo"]`, which the tree reads on its own.
-            let mut search = 0usize;
-            while let Some(found) = raw_line[search..].find("?.[") {
-                let start = search + found + 3;
-                search = start;
-                let rest = &raw_line[start..];
-                let Some(quote) = rest.chars().next().filter(|ch| matches!(ch, '\'' | '"' | '`')) else { continue };
-                let Some(end) = rest[1..].find(quote) else { continue };
-                let name = rest[1..1 + end].to_string();
-                search = start + end + 2;
-                if name.is_empty() {
-                    continue;
-                }
-                for &si in target_syms {
-                    if existing_calls[si].insert((name.clone(), ln32)) {
-                        self.facts.symbols[si].calls.push(Call { path: name.clone(), line: ln32 });
-                    }
-                }
-            }
-
-            // Scan line for block comments, calls, require(), and var bindings
-            let mut i = 0usize;
-            let mut q: u8 = 0;
-            code_buf.clear();
-            while i < bytes.len() {
-                if in_bc {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' { in_bc = false; i += 2; }
-                    else { i += 1; }
-                    continue;
-                }
-                if q != 0 {
-                    let b = bytes[i];
-                    let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                    code_buf.push(ch);
-                    if b == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        let ch2 = raw_line[i..].chars().next().unwrap_or(' ');
-                        code_buf.push(ch2);
-                        i += ch2.len_utf8();
+            // `obj?.["foo"]`: optional subscript literal key
+            if raw_line.contains("?.[") {
+                let mut search = 0usize;
+                while let Some(found) = raw_line[search..].find("?.[") {
+                    let start = search + found + 3;
+                    search = start;
+                    let rest = &raw_line[start..];
+                    let Some(quote) = rest.chars().next().filter(|ch| matches!(ch, '\'' | '"' | '`')) else { continue };
+                    let Some(end) = rest[1..].find(quote) else { continue };
+                    let name = &rest[1..1 + end];
+                    search = start + end + 2;
+                    if name.is_empty() {
                         continue;
                     }
-                    if b == q { q = 0; }
-                    i += ch.len_utf8();
+                    for &si in target_syms {
+                        if existing_calls[si].insert((name.to_string(), ln32)) {
+                            self.facts.symbols[si].calls.push(Call { path: name.to_string(), line: ln32 });
+                        }
+                    }
+                }
+            }
+
+            // Single-pass comment stripper + bracket depth counter using contiguous byte slices.
+            let mut i = 0usize;
+            let mut q: u8 = 0;
+            let mut pdelta = 0i32;
+            code_buf.clear();
+            let mut run_start = 0usize;
+            let mut flushing = !in_bc;
+            while i < bytes.len() {
+                if in_bc {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        in_bc = false;
+                        i += 2;
+                        run_start = i;
+                        flushing = true;
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' { break; }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' { in_bc = true; i += 2; continue; }
                 let b = bytes[i];
-                if b == b'"' || b == b'\'' || b == b'`' { q = b; }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                code_buf.push(ch);
-                i += ch.len_utf8();
+                if q != 0 {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        let ch_len = if bytes[i] < 0x80 {
+                            1
+                        } else {
+                            raw_line[i..].chars().next().map_or(1, char::len_utf8)
+                        };
+                        i += ch_len;
+                        continue;
+                    }
+                    if b == q {
+                        q = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'/' {
+                        if flushing && i > run_start {
+                            code_buf.push_str(&raw_line[run_start..i]);
+                        }
+                        flushing = false;
+                        break;
+                    }
+                    if bytes[i + 1] == b'*' {
+                        if flushing && i > run_start {
+                            code_buf.push_str(&raw_line[run_start..i]);
+                        }
+                        flushing = false;
+                        in_bc = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+                match b {
+                    b'"' | b'\'' | b'`' => q = b,
+                    b'(' | b'[' | b'{' => pdelta += 1,
+                    b')' | b']' | b'}' => pdelta -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if flushing && bytes.len() > run_start {
+                code_buf.push_str(&raw_line[run_start..]);
             }
             let code = code_buf.trim();
-            if code.is_empty() { continue; }
+            if code.is_empty() {
+                continue;
+            }
+
+            let code_start = code_arena.len() as u32;
+            code_arena.push_str(code);
+            line_code_range[ln] = (code_start, code_arena.len() as u32);
+            per_line_pdelta[ln] = pdelta;
 
             // `require('mod')` / `require("mod")`
-            let mut rpos = 0usize;
-            while let Some(rel) = code[rpos..].find("require(") {
-                let p_req = rpos + rel;
-                rpos = p_req + 8;
-                let after = code[rpos..].trim_start();
-                let qch = after.as_bytes().first().copied().unwrap_or(0);
-                if qch == b'\'' || qch == b'"' {
-                    if let Some(endq) = after[1..].find(qch as char) {
-                        let mod_name = &after[1..1 + endq];
-                        if !mod_name.is_empty() {
-                            let before = code[..p_req].trim_end();
-                            if let Some(eq_p) = before.rfind('=') {
-                                let lhs = before[..eq_p].trim().trim_end_matches(';').trim_end();
-                                // The target is the expression just before `=`: a
-                                // trailing `{…}` is a destructuring pattern, anything
-                                // else is the name path at the end. Minified
-                                // `…}}(),t=e.require("jquery.select2")` has braces
-                                // earlier on the line that are not its pattern.
-                                let pattern = if lhs.ends_with('}') { lhs.find('{').zip(lhs.rfind('}')) } else { None };
-                                if let Some((lb, rb)) = pattern {
-                                    if lb < rb {
-                                        for seg in lhs[lb + 1..rb].split(',') {
-                                            let st = seg.trim();
-                                            if st.is_empty() { continue; }
-                                            let (nm, al) = if let Some((k, v)) = st.split_once(':') {
-                                                (k.trim(), v.trim())
-                                            } else {
-                                                (st, st)
-                                            };
-                                            if !nm.is_empty() && !al.is_empty() {
-                                                if existing_imports.insert((mod_name.to_string(), nm.to_string(), al.to_string())) {
-                                                    self.facts.imports.push(Import {
-                                                        module: mod_name.to_string(), name: nm.to_string(), alias: al.to_string(),
-                                                        kind: 0, line: ln32,
-                                                    });
+            if code.contains("require(") {
+                let mut rpos = 0usize;
+                while let Some(rel) = code[rpos..].find("require(") {
+                    let p_req = rpos + rel;
+                    rpos = p_req + 8;
+                    let after = code[rpos..].trim_start();
+                    let qch = after.as_bytes().first().copied().unwrap_or(0);
+                    if qch == b'\'' || qch == b'"' {
+                        if let Some(endq) = after[1..].find(qch as char) {
+                            let mod_name = &after[1..1 + endq];
+                            if !mod_name.is_empty() {
+                                let before = code[..p_req].trim_end();
+                                if let Some(eq_p) = before.rfind('=') {
+                                    let lhs = before[..eq_p].trim().trim_end_matches(';').trim_end();
+                                    let pattern = if lhs.ends_with('}') { lhs.find('{').zip(lhs.rfind('}')) } else { None };
+                                    if let Some((lb, rb)) = pattern {
+                                        if lb < rb {
+                                            for seg in lhs[lb + 1..rb].split(',') {
+                                                let st = seg.trim();
+                                                if st.is_empty() { continue; }
+                                                let (nm, al) = if let Some((k, v)) = st.split_once(':') {
+                                                    (k.trim(), v.trim())
+                                                } else {
+                                                    (st, st)
+                                                };
+                                                if !nm.is_empty() && !al.is_empty() {
+                                                    if existing_imports.insert((mod_name.to_string(), nm.to_string(), al.to_string())) {
+                                                        self.facts.imports.push(Import {
+                                                            module: mod_name.to_string(), name: nm.to_string(), alias: al.to_string(),
+                                                            kind: 0, line: ln32,
+                                                        });
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                } else {
-                                    let mut st = lhs.len();
-                                    while st > 0 {
-                                        let b = lhs.as_bytes()[st - 1];
-                                        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.') { st -= 1; } else { break; }
-                                    }
-                                    let al = &lhs[st..];
-                                    // Minified `return c?d:d.toString();na||(na=require("fs"))`
-                                    // has no space before the name, so the last word was the
-                                    // whole run `c?d:d.toString();na||(na`. The target is the
-                                    // trailing name path (`fs`, `module.exports.p`, `t` in
-                                    // `t=e.require(…)`) or nothing.
-                                    let name_path = al.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'));
-                                    if !al.is_empty() && is_id_start(al.as_bytes()[0]) && name_path {
-                                        if existing_imports.insert((mod_name.to_string(), String::new(), al.to_string())) {
-                                            self.facts.imports.push(Import {
-                                                module: mod_name.to_string(), name: String::new(), alias: al.to_string(),
-                                                kind: 0, line: ln32,
-                                            });
+                                    } else {
+                                        let mut st = lhs.len();
+                                        while st > 0 {
+                                            let b = lhs.as_bytes()[st - 1];
+                                            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.') { st -= 1; } else { break; }
+                                        }
+                                        let al = &lhs[st..];
+                                        let name_path = al.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'));
+                                        if !al.is_empty() && is_id_start(al.as_bytes()[0]) && name_path {
+                                            if existing_imports.insert((mod_name.to_string(), String::new(), al.to_string())) {
+                                                self.facts.imports.push(Import {
+                                                    module: mod_name.to_string(), name: String::new(), alias: al.to_string(),
+                                                    kind: 0, line: ln32,
+                                                });
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if existing_imports.insert((mod_name.to_string(), String::new(), String::new())) {
-                                // `if (!require('internal/options').get(..))`: a
-                                // require bound to no name is a star import, as
-                                // the CST walk files `require('m')` in statement
-                                // and return position and as the lexer files it
-                                // everywhere. Filed as a module import here, the
-                                // two readers disagreed on every require the walk
-                                // left to this scan (6 of corpus45/javascript's
-                                // 12 fallback files, all node/lib).
-                                // The lexer files every unbound require as a star
-                                // import, even when the same call also named an
-                                // alias on the line (`na||(na=require("fs"))`).
-                                let kind = crate::facts::IMPORT_STAR;
-                                self.facts.imports.push(Import {
-                                    module: mod_name.to_string(), name: String::new(), alias: String::new(),
-                                    kind, line: ln32,
-                                });
+                                if existing_imports.insert((mod_name.to_string(), String::new(), String::new())) {
+                                    let kind = crate::facts::IMPORT_STAR;
+                                    self.facts.imports.push(Import {
+                                        module: mod_name.to_string(), name: String::new(), alias: String::new(),
+                                        kind, line: ln32,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // General JS call scanner (`ident(`, `a.b(`, `a?.b(`)
+            // Combined call scanner + event tokenizer in a single pass over `code`.
             let cb = code.as_bytes();
             let first_lt = code.find('<');
-            let jsx_close = code.contains("</") || code.contains("/>");
+            let jsx_close = first_lt.is_some() && (code.contains("</") || code.contains("/>"));
+            let tok_start_idx = tok_spans.len() as u32;
             let mut j = 0usize;
             while j < cb.len() {
+                if cb[j].is_ascii_digit() {
+                    while j < cb.len() && (cb[j].is_ascii_alphanumeric() || cb[j] == b'_' || cb[j] == b'.') { j += 1; }
+                    tok_spans.push((0, 0, 0));
+                    continue;
+                }
                 if cb[j] == b'"' || cb[j] == b'\'' || cb[j] == b'`' {
                     let qch = cb[j];
                     j += 1;
@@ -281,6 +316,7 @@ impl<'a> Walker<'a> {
                         j += 1;
                     }
                     if j < cb.len() { j += 1; }
+                    tok_spans.push((0, 0, 0));
                     continue;
                 }
                 if is_id_start(cb[j]) {
@@ -293,8 +329,66 @@ impl<'a> Walker<'a> {
                         else { break; }
                     }
                     let raw_id = &code[st..j];
-                    let mut k = j;
-                    while k < cb.len() && (cb[k] == b' ' || cb[k] == b'\t') { k += 1; }
+                    let no_opt: Cow<'_, str> = if raw_id.contains("?.") {
+                        Cow::Owned(raw_id.replace("?.", "."))
+                    } else {
+                        Cow::Borrowed(raw_id)
+                    };
+                    let mut kf = j;
+                    while kf < cb.len() && (cb[kf] == b' ' || cb[kf] == b'\t') { kf += 1; }
+
+                    // Tokenize for event pass (uses `kf` before generic angle skip).
+                    let norm_ev = this_as_self(&no_opt);
+                    if kf < cb.len() && cb[kf] == b':' && (kf + 1 >= cb.len() || cb[kf + 1] != b':') {
+                        let s0 = tok_buf.len() as u32;
+                        tok_buf.push_str(r#"["k","#);
+                        push_string(&mut tok_buf, &norm_ev);
+                        tok_buf.push_str(",0]");
+                        tok_spans.push((s0, tok_buf.len() as u32, 2));
+                    }
+                    if kf < cb.len() && cb[kf] == b'(' {
+                        let s0 = tok_buf.len() as u32;
+                        tok_buf.push_str(r#"["c",0,"#);
+                        if let Some((h, _)) = norm_ev.rsplit_once('.') {
+                            tok_buf.push_str(r#"["n","#);
+                            push_string(&mut tok_buf, h);
+                            tok_buf.push(']');
+                        } else {
+                            tok_buf.push('0');
+                        }
+                        if kf + 1 < cb.len() && cb[kf + 1] == b')' {
+                            tok_buf.push_str(",[]]");
+                        } else {
+                            tok_buf.push_str(",[0]]");
+                        }
+                        tok_spans.push((s0, tok_buf.len() as u32, 1));
+                    }
+                    {
+                        let s0 = tok_buf.len() as u32;
+                        tok_buf.push_str(r#"["n","#);
+                        push_string(&mut tok_buf, &norm_ev);
+                        tok_buf.push(']');
+                        tok_spans.push((s0, tok_buf.len() as u32, 2));
+                    }
+                    if let Some((head, last_seg)) = norm_ev.rsplit_once('.') {
+                        if !head.is_empty() {
+                            let s0 = tok_buf.len() as u32;
+                            tok_buf.push_str(r#"["n","#);
+                            push_string(&mut tok_buf, head);
+                            tok_buf.push(']');
+                            tok_spans.push((s0, tok_buf.len() as u32, 2));
+                        }
+                        if !last_seg.is_empty() {
+                            let s0 = tok_buf.len() as u32;
+                            tok_buf.push_str(r#"["n","#);
+                            push_string(&mut tok_buf, last_seg);
+                            tok_buf.push(']');
+                            tok_spans.push((s0, tok_buf.len() as u32, 2));
+                        }
+                    }
+
+                    // General JS call scanner (`ident(`, `a.b(`, `a?.b(`)
+                    let mut k = kf;
                     if k < cb.len() && cb[k] == b'<' {
                         let mut d = 1i32;
                         let mut g = k + 1;
@@ -1444,7 +1538,10 @@ impl<'a> Walker<'a> {
     /// `import('./a').then(m => m.foo())`: the callback's parameter is the
     /// imported module's namespace, so a member read on it is the module's
     /// export. Record the namespace binding the way `import * as m` does.
-    fn declare_js_dynamic_imports(&mut self, lines: &[&str]) {
+    fn declare_js_dynamic_imports(&mut self, src_str: &str, lines: &[&str]) {
+        if !src_str.contains("import(") {
+            return;
+        }
         let mut pending: Vec<(String, Option<String>, u32)> = Vec::new();
         for (idx, raw) in lines.iter().enumerate() {
             let ln = idx as u32 + 1;
@@ -1497,7 +1594,10 @@ impl<'a> Walker<'a> {
     /// binding `b` already has. When `b` is an import, add `c` as an alias
     /// of the same module and name, so a consumer importing `c` follows the
     /// chain.
-    fn declare_js_export_aliases(&mut self, lines: &[&str]) {
+    fn declare_js_export_aliases(&mut self, src_str: &str, lines: &[&str]) {
+        if !src_str.contains("export") {
+            return;
+        }
         let mut pending: Vec<(String, Import, u32)> = Vec::new();
         for (idx, raw) in lines.iter().enumerate() {
             let ln = idx as u32 + 1;
