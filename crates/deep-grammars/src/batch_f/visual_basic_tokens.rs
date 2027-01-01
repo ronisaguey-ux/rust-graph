@@ -291,6 +291,26 @@ impl Statement {
         }
     }
 
+    fn reset(&mut self, inline: bool) {
+        self.base = Place::new(Bracket::Block);
+        self.base.assigns = true;
+        self.brackets.clear();
+        self.mode = Mode::Expression;
+        self.fresh = true;
+        self.inline = inline;
+        self.modified = false;
+        self.bare = false;
+        self.custom = false;
+        self.naming = false;
+        self.headed = false;
+        self.opens = None;
+        self.path = true;
+        self.commanded = false;
+        self.members = false;
+        self.holds = false;
+        self.queried = false;
+    }
+
     fn starts(&mut self, mode: Mode, opens: Option<Block>) {
         (self.mode, self.opens) = (mode, opens);
         self.base.assigns = matches!(mode, Mode::Names | Mode::For | Mode::Head);
@@ -344,6 +364,22 @@ impl Default for Cutter {
 }
 
 impl Cutter {
+    /// Reset state for a new file while retaining allocated scratch buffers.
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.now.reset(false);
+        self.owed.clear();
+        self.branches.clear();
+        self.last = Class::Newline;
+        self.clause = Clause::Values;
+        self.operand = false;
+        self.first = true;
+        self.starting = false;
+        self.keep = false;
+        self.broken = false;
+    }
+
     /// The token at `start`, which is where the last one ended.
     pub fn next(&mut self, src: &[u8], start: usize) -> (Class, usize) {
         if let Some(bracket) = self.owed.pop() {
@@ -378,7 +414,7 @@ impl Cutter {
         }
         if self.frames.is_empty() || count > 0 {
             closes.extend(self.now.brackets.iter().rev().map(|place| place.bracket));
-            self.now = Statement::new(false);
+            self.now.reset(false);
         }
         closes.reverse();
         self.owed = closes;
@@ -396,7 +432,8 @@ impl Cutter {
             return;
         }
         let leads = self.now.brackets[0].leads;
-        self.owed = self.now.brackets.drain(..).map(|place| place.bracket).collect();
+        self.owed.clear();
+        self.owed.extend(self.now.brackets.drain(..).map(|place| place.bracket));
         self.now.queried = false;
         (self.now.fresh, self.now.path) = (leads, leads);
     }
@@ -413,7 +450,7 @@ impl Cutter {
             self.now = outer;
             return;
         }
-        self.now = Statement::new(outer.inline);
+        self.now.reset(outer.inline);
         self.now.fresh = false;
         self.now.mode = match block {
             Block::For => Mode::Next,
@@ -1024,7 +1061,8 @@ impl Cutter {
 
     /// Another statement begins with no break before it.
     fn begin(&mut self) {
-        self.now = Statement::new(self.now.inline);
+        let inline = self.now.inline;
+        self.now.reset(inline);
         self.keep = true;
     }
 

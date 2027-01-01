@@ -297,16 +297,16 @@ thread_local! {
 }
 
 pub fn lex_visual_basic(c: &mut Cursor) -> Kind {
+    let start = c.pos();
     let (class, end, owes) = CUTTER.with(|cutter| {
         let mut cutter = cutter.borrow_mut();
-        if c.pos() == 0 {
-            *cutter = Cutter::default();
+        if start == 0 {
+            cutter.reset();
         }
-        let (class, end) = cutter.next(c.source(), c.pos());
+        let (class, end) = cutter.next(c.source(), start);
         (class, end, cutter.owes())
     });
-    let (word, length) = lower(c.source(), c.pos());
-    c.bump_n(end - c.pos());
+    c.bump_n(end - start);
     c.owe(owes);
     match class {
         Class::Blank => WHITESPACE,
@@ -318,15 +318,20 @@ pub fn lex_visual_basic(c: &mut Cursor) -> Kind {
         Class::Constant => CONSTANT,
         Class::Text => STRING,
         Class::Broken => BAD_STRING,
-        Class::Keyword => keyword(&word[..length]),
+        Class::Keyword => {
+            let (word, length) = lower(c.source(), start);
+            keyword(&word[..length])
+        }
         Class::ElseIf => ELSEIF,
         Class::Jump => JUMP,
         Class::Modifier => MODIFIER,
         Class::Routine => ROUTINE,
         Class::Type => TYPE,
         Class::Lambda => LAMBDA_WORD,
-        Class::Query if &word[..length] == b"in" => QUERY_IN,
-        Class::Query => QUERY_WORD,
+        Class::Query => {
+            let (word, length) = lower(c.source(), start);
+            if &word[..length] == b"in" { QUERY_IN } else { QUERY_WORD }
+        }
         Class::Open(bracket) => pair(bracket).0,
         Class::Close(bracket) => pair(bracket).1,
         Class::Comma => COMMA,
