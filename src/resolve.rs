@@ -371,6 +371,8 @@ pub struct Links {
     php: RefCell<HashMap<String, Rc<[Row]>>>,
     /// Per class-name hash, the sorted deduplicated Swift files declaring that type or extension.
     swift_types: RefCell<HashMap<u64, Rc<[u32]>>>,
+    /// Per Swift file, `(vars, hash -> index)` for O(1) zero-clone cross-file field/return lookup.
+    swift_vars: RefCell<HashMap<u32, Rc<[(u64, Box<str>)]>>>,
     /// Per class-name hash, the sorted deduplicated Visual Basic files declaring that type or partial part.
     vb_types: RefCell<HashMap<u64, Rc<[u32]>>>,
 }
@@ -2451,6 +2453,130 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
     }
 
+    /// Looks up a cross-file Swift `Owner.field` or `returns ...` type in `file`
+    /// via a compact sorted slice (drops local vars immediately to keep RSS low).
+    fn swift_var_in(&mut self, file: u32, key: &str) -> Option<String> {
+        let cached = self.links.swift_vars.borrow().get(&file).cloned();
+        let entry = if let Some(hit) = cached {
+            hit
+        } else {
+            let vars = self.source.vars_of(file);
+            let mut pairs: Vec<(u64, Box<str>)> = Vec::new();
+            for (k, v) in vars.iter() {
+                if k.starts_with("returns ") || (k.contains('.') && !k.starts_with("self.")) {
+                    pairs.push((hash(k), v.as_str().into()));
+                }
+            }
+            pairs.sort_unstable_by_key(|&(h, _)| h);
+            let rc: Rc<[(u64, Box<str>)]> = Rc::from(pairs);
+            self.links.swift_vars.borrow_mut().insert(file, rc.clone());
+            rc
+        };
+        let pos = entry.binary_search_by_key(&hash(key), |&(h, _)| h).ok()?;
+        Some(entry[pos].1.to_string())
+    }
+
+    /// The declared or inferred type of property/member `field` on Swift type `class`,
+    /// searching the current file, cross-file declarations/extensions of `class`,
+    /// and its base types up to depth 4.
+    fn swift_member_type(&mut self, file: u32, facts: &Facts, class: &str, field: &str, depth: usize) -> Option<String> {
+        if class.is_empty() || field.is_empty() || depth > 4 {
+            return None;
+        }
+        let qualified = format!("{class}.{field}");
+        if let Some(found) = self.type_of(file, facts, &qualified) {
+            return Some(found);
+        }
+        let files = self.swift_type_files(hash(class));
+        if !files.is_empty() {
+            let dir = parent(&self.index.paths[file as usize]);
+            let mut near: Option<String> = None;
+            let mut near_count = 0u32;
+            let mut any: Option<String> = None;
+            let mut any_count = 0u32;
+            for &owner_file in files.iter() {
+                if owner_file == file {
+                    continue;
+                }
+                let Some(found) = self.swift_var_in(owner_file, &qualified) else { continue };
+                any_count += 1;
+                if any_count == 1 {
+                    any = Some(found.clone());
+                } else if any.as_deref() == Some(found.as_str()) {
+                    any_count -= 1;
+                }
+                if parent(&self.index.paths[owner_file as usize]) == dir {
+                    near_count += 1;
+                    if near_count == 1 {
+                        near = Some(found.clone());
+                    } else if near.as_deref() == Some(found.as_str()) {
+                        near_count -= 1;
+                    }
+                }
+            }
+            if near_count == 1 {
+                return near;
+            }
+            if near_count == 0 && any_count == 1 {
+                return any;
+            }
+        }
+        let mut bases = self.source.bases_of(file, class);
+        if files.len() <= 16 {
+            for &owner_file in files.iter() {
+                if owner_file == file {
+                    continue;
+                }
+                for base in self.source.bases_of(owner_file, class) {
+                    if !bases.contains(&base) {
+                        bases.push(base);
+                    }
+                }
+            }
+        }
+        for base in bases {
+            if let Some(found) = self.swift_member_type(file, facts, &base, field, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Walks Swift property segments `rest[..rest.len()-1]` starting from `start_class`
+    /// and resolves the final member `rest[rest.len()-1]` on the resulting type.
+    fn swift_chain_from(&mut self, file: u32, facts: &Facts, start_class: &str, rest: &[&str]) -> Option<Row> {
+        let (&tail, middle) = rest.split_last()?;
+        let mut current = start_class.to_string();
+        for &seg in middle {
+            current = self.swift_member_type(file, facts, &current, seg, 0)?;
+        }
+        self.method(file, &current, tail, 0)
+    }
+
+    /// Resolves a Swift dotted call `parts[0].parts[1]...parts[n-1]` (`n >= 2`) by
+    /// resolving the head to a type (variable, inherited property, or type name)
+    /// and walking intermediate property types across files and base classes.
+    fn swift_chain(&mut self, file: u32, facts: &Facts, class: &str, parts: &[&str]) -> Option<Row> {
+        let (&head, rest) = parts.split_first()?;
+        if rest.is_empty() {
+            return None;
+        }
+        let start = if head == "self" {
+            (!class.is_empty()).then(|| class.to_string())
+        } else if let Some(ty) = self.type_of(file, facts, head) {
+            Some(ty)
+        } else if !class.is_empty() {
+            self.swift_member_type(file, facts, class, head, 0).or_else(|| {
+                (self.index.class_in(file, hash(head)) || !self.swift_type_files(hash(head)).is_empty())
+                    .then(|| head.to_string())
+            })
+        } else {
+            (self.index.class_in(file, hash(head)) || !self.swift_type_files(hash(head)).is_empty())
+                .then(|| head.to_string())
+        }?;
+        self.swift_chain_from(file, facts, &start, rest)
+    }
+
     /// The sorted deduplicated Visual Basic files that declare `class_hash`
     /// (including `Partial` classes split across files).
     fn vb_type_files(&self, class_hash: u64) -> Option<Rc<[u32]>> {
@@ -3447,6 +3573,29 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
+        if self.index.families[row.file as usize] == family("SWIFT") {
+            if let Some((owner, name)) = self.row_parts(row) {
+                let ret_key = if owner.is_empty() {
+                    format!("returns {name}")
+                } else {
+                    format!("returns {owner}.{name}")
+                };
+                let ret_type = if row.file == file {
+                    self.type_of(file, facts, &ret_key)
+                } else {
+                    self.swift_var_in(row.file, &ret_key)
+                };
+                if let Some(ret_type) = ret_type {
+                    let h = hash(&ret_type);
+                    if self.index.class_in(row.file, h) {
+                        return Some((row.file, ret_type));
+                    }
+                    if self.index.class_in(file, h) || !self.swift_type_files(h).is_empty() {
+                        return Some((file, ret_type));
+                    }
+                }
+            }
+        }
         // The body is only readable in the file being resolved; a function in
         // another file needs that file's facts, which this pass does not hold.
         if row.file != file {
@@ -4405,6 +4554,33 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             };
             return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Extracted, "super", false));
         }
+        if parts[0] == "super" && facts.tag == "SWIFT" && parts.len() >= 2 && !class.is_empty() {
+            let mut bases = self.source.bases_of(file, class);
+            let files = self.swift_type_files(hash(class));
+            if files.len() <= 16 {
+                for &owner_file in files.iter() {
+                    if owner_file != file {
+                        for base in self.source.bases_of(owner_file, class) {
+                            if !bases.contains(&base) {
+                                bases.push(base);
+                            }
+                        }
+                    }
+                }
+            }
+            for base in bases {
+                let hit = if parts.len() == 2 {
+                    self.method(file, &base, parts[1], 0)
+                } else {
+                    self.swift_chain_from(file, facts, &base, &parts[1..])
+                };
+                if let Some(row) = hit {
+                    let tag = if row.file == file { Tag::Extracted } else { Tag::Inferred };
+                    return bound(row, tag, "super", parts.len() == 2 && parts[1] == "init");
+                }
+            }
+            return Outcome::Unknown;
+        }
         if parts[0] == "mybase" && facts.tag == "VB" && parts.len() == 2 && !class.is_empty() {
             let mut bases = self.source.bases_of(file, class);
             if let Some(files) = self.vb_type_files(hash(class)) {
@@ -4486,6 +4662,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 let var = format!("self.{}", parts[1]);
                 if let Some((row, strategy)) = self.typed_method(file, facts, class, &var, parts[2]) {
                     return bound(row, Tag::Inferred, strategy, false);
+                }
+            }
+            if facts.tag == "SWIFT" && parts.len() >= 3 && !class.is_empty() {
+                if let Some(row) = self.swift_chain_from(file, facts, class, &parts[1..]) {
+                    return self.accessor(file, row, Tag::Inferred, "typed-variable", false);
                 }
             }
             if facts.tag == "SOL" && parts.len() > 1 {
@@ -4653,11 +4834,17 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
-        // `Box.shared.open()` follows the declared or constructed type of `Box.shared`.
-        if facts.tag == "SWIFT" && parts.len() == 3 {
-            let var = format!("{}.{}", parts[0], parts[1]);
-            if let Some((row, strategy)) = self.typed_method(file, facts, class, &var, parts[2]) {
-                return self.accessor(file, row, Tag::Inferred, strategy, false);
+        // Swift cross-file/inherited property receivers and multi-segment chains:
+        // `Box.shared.open()`, `validators.write()`, `mutableState.data.append()`.
+        if facts.tag == "SWIFT" && parts.len() >= 2 {
+            if parts.len() == 3 {
+                let var = format!("{}.{}", parts[0], parts[1]);
+                if let Some((row, strategy)) = self.typed_method(file, facts, class, &var, parts[2]) {
+                    return self.accessor(file, row, Tag::Inferred, strategy, false);
+                }
+            }
+            if let Some(row) = self.swift_chain(file, facts, class, &parts) {
+                return self.accessor(file, row, Tag::Inferred, "typed-variable", false);
             }
         }
         // `Reader.new(io)`, or `new(io)` in a method of `Reader` itself: Crystal

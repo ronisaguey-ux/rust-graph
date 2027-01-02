@@ -399,3 +399,116 @@ struct Session {
     ];
     both("self_and_unwrap", body, &facts, &[]);
 }
+
+#[test]
+fn cross_file_property_chains_super_and_nested_closures_resolve() {
+    let files = [
+        (
+            "Monitor.swift",
+            r#"public protocol EventMonitor {
+    func track()
+}
+public class Box {
+    public static let shared = Box()
+    public func open() {}
+}
+"#,
+        ),
+        (
+            "BaseRequest.swift",
+            r#"public class BaseRequest {
+    public let eventMonitor: (any EventMonitor)?
+    public let box: Box
+    public init(box: Box) { self.box = box; self.eventMonitor = nil }
+    public func reset() {}
+    public func cancel() {}
+}
+"#,
+        ),
+        (
+            "SubRequest.swift",
+            r#"public class SubRequest: BaseRequest {
+    public init(item: Box) {
+        super.init(box: item)
+    }
+    public override func reset() {
+        super.reset()
+        self.eventMonitor?.track()
+        eventMonitor?.track()
+        Box.shared.open()
+        self.box.open()
+        let parser = { [weak self] in
+            self?.cancel()
+        }
+        parser()
+    }
+}
+func drive(req: SubRequest) {
+    req.box.open()
+}
+"#,
+        ),
+    ];
+    let want = [
+        r#"["super.init",3,"BaseRequest.swift:BaseRequest.init",null,1]"#,
+        r#"["super.reset",6,"BaseRequest.swift:BaseRequest.reset",null,0]"#,
+        r#"["self.eventMonitor.track",7,"Monitor.swift:EventMonitor.track",null,0]"#,
+        r#"["eventMonitor.track",8,"Monitor.swift:EventMonitor.track",null,0]"#,
+        r#"["Box.shared.open",9,"Monitor.swift:Box.open",null,0]"#,
+        r#"["self.box.open",10,"Monitor.swift:Box.open",null,0]"#,
+        r#"["self.cancel",12,"BaseRequest.swift:BaseRequest.cancel",null,0]"#,
+        r#"["req.box.open",18,"Monitor.swift:Box.open",null,0]"#,
+    ];
+    for reader in [None, Some("--lexer"), Some("--deep")] {
+        let out = build_multi("cross_chains_super", &files, reader);
+        assert!(out.contains(r#""fallbacks":0"#), "reader={reader:?}\n{out}");
+        for needle in want {
+            assert!(out.contains(needle), "missing {needle} for reader={reader:?}\n{out}");
+        }
+    }
+}
+
+#[test]
+fn declared_return_types_resolve_chained_and_assigned_calls() {
+    let files = [
+        (
+            "Builder.swift",
+            r#"public class Worker {
+    public func run() {}
+}
+public class Builder {
+    public func validate() -> Self { return self }
+    public func build() -> Worker { return makeWorker() }
+}
+public func makeBuilder() -> Builder {
+    return createExternally()
+}
+"#,
+        ),
+        (
+            "Use.swift",
+            r#"func localWorker() -> Worker {
+    return makeExternal()
+}
+func execute() {
+    makeBuilder().validate().build().run()
+    let w = localWorker()
+    w.run()
+}
+"#,
+        ),
+    ];
+    let want = [
+        r#"[".validate",5,"Builder.swift:Builder.validate",null,0]"#,
+        r#"[".build",5,"Builder.swift:Builder.build",null,0]"#,
+        r#"[".run",5,"Builder.swift:Worker.run",null,0]"#,
+        r#"["w.run",7,"Builder.swift:Worker.run",null,0]"#,
+    ];
+    for reader in [None, Some("--lexer"), Some("--deep")] {
+        let out = build_multi("return_chains", &files, reader);
+        assert!(out.contains(r#""fallbacks":0"#), "reader={reader:?}\n{out}");
+        for needle in want {
+            assert!(out.contains(needle), "missing {needle} for reader={reader:?}\n{out}");
+        }
+    }
+}
