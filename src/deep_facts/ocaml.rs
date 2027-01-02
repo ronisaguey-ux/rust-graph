@@ -186,7 +186,11 @@ impl Walker<'_> {
                 "value_name" | "identifier" => {
                     if let Some(path) = &mut shape.path {
                         path.push('.');
-                        path.push_str(&String::from_utf8_lossy(self.text(part)));
+                        let bytes = self.text(part);
+                        match std::str::from_utf8(bytes) {
+                            Ok(s) => path.push_str(s),
+                            Err(_) => path.push_str(&String::from_utf8_lossy(bytes)),
+                        }
                     }
                 }
                 "structure" | "signature" => shape.items = self.ocaml_items(part, depth + 1),
