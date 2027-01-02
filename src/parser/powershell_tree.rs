@@ -49,21 +49,30 @@ fn named(name: String, line: u32) -> Expr {
 /// `$a`, `${a b}`, `$script:a`, `$env:A`, `@a`. What a scope holds goes by its
 /// name alone; `env:` and its like are places of their own.
 fn bare(variable: &[u8]) -> String {
-    let name = lower(variable.get(1..).unwrap_or_default());
-    let name = name.strip_prefix('{').and_then(|name| name.strip_suffix('}')).unwrap_or(&name);
-    let (scope, rest) = name.split_once(':').unwrap_or(("", name));
-    match scope {
-        "" | "script" | "global" | "local" | "private" | "using" | "variable" => rest.to_string(),
-        _ => format!("{scope}.{rest}"),
+    let raw = variable.get(1..).unwrap_or_default();
+    let raw = raw.strip_prefix(b"{").and_then(|s| s.strip_suffix(b"}")).unwrap_or(raw);
+    let mut name = lower(raw);
+    if let Some(colon) = name.find(':') {
+        let scope = &name[..colon];
+        if matches!(scope, "" | "script" | "global" | "local" | "private" | "using" | "variable") {
+            name.drain(..=colon);
+        } else {
+            // Safe: `:` is a single ASCII byte, replaced by single ASCII byte `.`.
+            unsafe {
+                name.as_bytes_mut()[colon] = b'.';
+            }
+        }
     }
+    name
 }
 
 pub(crate) fn variable(name: &[u8], line: u32) -> Expr {
-    match &bare(name)[..] {
+    let name = bare(name);
+    match name.as_str() {
         "true" | "false" | "null" => Expr::nothing(line, line),
         "this" => named("self".to_string(), line),
         "_" | "psitem" => named(TOPIC.to_string(), line),
-        name => named(name.to_string(), line),
+        _ => named(name, line),
     }
 }
 
@@ -85,26 +94,101 @@ pub(crate) fn word(text: &[u8], line: u32) -> Expr {
     Expr::new(Node::Text(plain(text)), line, line)
 }
 
+/// True when a generic type's single type argument is its element type.
+fn is_collection_type(path: &str) -> bool {
+    let tail = path.rsplit('.').next().unwrap_or(path);
+    matches!(
+        tail,
+        "list"
+            | "ilist"
+            | "ienumerable"
+            | "icollection"
+            | "ireadonlylist"
+            | "ireadonlycollection"
+            | "collection"
+            | "readonlycollection"
+            | "observablecollection"
+            | "readonlyobservablecollection"
+            | "hashset"
+            | "iset"
+            | "ireadonlyset"
+            | "sortedset"
+            | "queue"
+            | "stack"
+            | "linkedlist"
+            | "concurrentbag"
+            | "concurrentqueue"
+            | "concurrentstack"
+            | "blockingcollection"
+    )
+}
+
+/// True when `text` has a comma outside nested `[...]`.
+fn has_top_level_comma(text: &str) -> bool {
+    let mut depth = 0u32;
+    for byte in text.bytes() {
+        match byte {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The container path and element path of a type literal:
+/// - `[Tool]` -> `(Some("tool"), None)`
+/// - `[Tool[]]` -> `(None, Some("tool"))`
+/// - `[System.Collections.Generic.List[Tool]]` -> `(Some("system.collections.generic.list"), Some("tool"))`
+fn type_parts(name: &[u8]) -> (Option<String>, Option<String>) {
+    let name = lower(name);
+    let inner = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&name).trim();
+    let (head, rest) = inner.split_at(inner.find(['[', ',']).unwrap_or(inner.len()));
+    let head = head.trim();
+    if head.is_empty() {
+        return (None, None);
+    }
+    let base = if head.contains('+') { head.replace('+', ".") } else { head.to_string() };
+    if let Some(after_bracket) = rest.strip_prefix('[') {
+        if after_bracket.trim_start().starts_with([',', ']']) {
+            return (None, Some(base));
+        }
+        let elem = is_collection_type(&base)
+            .then(|| after_bracket.strip_suffix(']').map(str::trim))
+            .flatten()
+            .filter(|arg| !arg.is_empty() && !has_top_level_comma(arg))
+            .and_then(|arg| type_path(arg.as_bytes()));
+        return (Some(base), elem);
+    }
+    (Some(base), None)
+}
+
 /// The path of the type `[A.B[C]]`. None for a list of them.
 fn type_path(name: &[u8]) -> Option<String> {
-    let name = lower(name);
-    let name = name.strip_prefix('[').and_then(|name| name.strip_suffix(']')).unwrap_or(&name).trim();
-    let (name, rest) = name.split_at(name.find(['[', ',']).unwrap_or(name.len()));
-    let list = rest.strip_prefix('[').is_some_and(|rest| rest.trim_start().starts_with([',', ']']));
-    (!list && !name.is_empty()).then(|| name.trim().replace('+', "."))
+    type_parts(name).0
 }
 
 fn type_of(name: &[u8], line: u32) -> Option<Expr> {
-    let path = named(type_path(name)?, line);
-    Some(Expr::new(Node::Instance(Box::new(path), Vec::new()), line, line))
+    let (container, elem) = type_parts(name);
+    if container.is_none() && elem.is_none() {
+        return None;
+    }
+    let of = match container {
+        Some(path) => named(path, line),
+        None => Expr::nothing(line, line),
+    };
+    let args = match elem {
+        Some(elem) => vec![Expr::new(Node::Text(elem), line, line)],
+        None => Vec::new(),
+    };
+    Some(Expr::new(Node::Instance(Box::new(of), args), line, line))
 }
 
 /// `name` as a variable that holds a `of`.
 fn typed(of: Option<Expr>, name: String, line: u32) -> Expr {
-    match of {
-        Some(of) => Expr::typed(of, name.as_bytes(), line),
-        None => Expr::declared(name.as_bytes(), line),
-    }
+    let start = of.as_ref().map_or(line, |of| of.line);
+    Expr::new(Node::Declared(of.map(Box::new), name), start, line)
 }
 
 /// True for text that can be written as a member: `$a['b']` is `$a.b`.
@@ -170,7 +254,19 @@ impl<'a> Fold<'a> {
 
     pub(crate) fn member(&mut self, name: &[u8], at: u32) {
         let base = self.base();
-        self.now = Some(Expr::member(base, lower(name).as_bytes(), at));
+        if name.is_ascii() && name.len() <= 64 {
+            let mut buf = [0u8; 64];
+            let mut len = 0;
+            for &byte in name {
+                if byte != b'`' {
+                    buf[len] = byte.to_ascii_lowercase();
+                    len += 1;
+                }
+            }
+            self.now = Some(Expr::member(base, &buf[..len], at));
+        } else {
+            self.now = Some(Expr::member(base, lower(name).as_bytes(), at));
+        }
     }
 
     /// `.$a`, `.'a b'`
@@ -252,6 +348,12 @@ impl Mixed {
     }
 
     pub(crate) fn piece(&mut self, text: &[u8]) {
+        if !text.contains(&b'`') {
+            if let Ok(s) = std::str::from_utf8(text) {
+                self.text.push_str(s);
+                return;
+            }
+        }
         self.text.push_str(&plain(text));
     }
 
@@ -259,7 +361,10 @@ impl Mixed {
     pub(crate) fn value(&mut self, value: Expr) {
         match value.node {
             Node::Text(text) => return self.text.push_str(&text),
-            Node::Name(ref name) => self.text.push_str(&format!("${name}")),
+            Node::Name(ref name) => {
+                self.text.push('$');
+                self.text.push_str(name);
+            }
             Node::Instance(ref text, _) if matches!(text.node, Node::Text(_)) => {
                 if let Node::Text(text) = &text.node {
                     self.text.push_str(text);
@@ -290,6 +395,7 @@ fn is_switch(name: &str) -> bool {
     matches!(
         name,
         "append"
+            | "ascustomobject"
             | "asjob"
             | "confirm"
             | "debug"
@@ -327,10 +433,14 @@ impl Command {
 
     /// `-Name`, and `-Name:` which takes what follows in any case.
     pub(crate) fn option(&mut self, text: &[u8], line: u32) {
-        let name = String::from_utf8_lossy(text).trim_start_matches(['-', '\u{2013}', '\u{2014}', '\u{2015}']).to_ascii_lowercase();
-        self.wait = match name.strip_suffix(':') {
-            Some(name) => Some((name.to_string(), line)),
-            None => Some((name, line)).filter(|(name, _)| !is_switch(name)),
+        let mut name = String::from_utf8_lossy(text).trim_start_matches(['-', '\u{2013}', '\u{2014}', '\u{2015}']).to_ascii_lowercase();
+        self.wait = if name.ends_with(':') {
+            name.pop();
+            Some((name, line))
+        } else if is_switch(&name) {
+            None
+        } else {
+            Some((name, line))
         };
     }
 
@@ -344,14 +454,6 @@ impl Command {
     /// The target of `> a`: read, and given to no parameter.
     pub(crate) fn aside(&mut self, target: Expr) {
         self.asides.push(target);
-    }
-
-    /// What the parameter `name` is given.
-    fn given(&self, name: &str) -> Option<&Expr> {
-        self.args.iter().find_map(|arg| match &arg.node {
-            Node::Pair(key, value) if matches!(&key.node, Node::Text(key) if key == name) => Some(&**value),
-            _ => None,
-        })
     }
 
     /// What the parameter `name`, or a beginning of it, is given.
@@ -426,7 +528,23 @@ impl Command {
 
     /// The modules that `Import-Module` names.
     fn imported(&self) -> Option<Node> {
-        let of = self.given("name").or_else(|| Some(&self.args[self.first()?]))?;
+        let of = self
+            .args
+            .iter()
+            .find_map(|arg| match &arg.node {
+                Node::Pair(key, value)
+                    if matches!(
+                        &key.node,
+                        Node::Text(key)
+                            if (key.len() >= 2 && names_parameter(key, "name"))
+                                || (key.len() >= 3 && names_parameter(key, "fullyqualifiedname"))
+                    ) =>
+                {
+                    Some(&**value)
+                }
+                _ => None,
+            })
+            .or_else(|| Some(&self.args[self.first()?]))?;
         let paths: Option<Vec<String>> = match &of.node {
             Node::Merge(items) => items.iter().map(script).collect(),
             _ => script(of).map(|path| vec![path]),
@@ -490,7 +608,16 @@ fn spelled(of: &Expr) -> Option<String> {
             }
             match &callee.path()?[..] {
                 "join-path" => Some(parts.join("/")),
-                "split-path" => Some(format!("{}/..", parts.first()?)),
+                "split-path" => {
+                    let non_parent = args.iter().any(|arg| match &arg.node {
+                        Node::Pair(key, _) => matches!(
+                            &key.node,
+                            Node::Text(k) if matches!(k.as_str(), "leaf" | "qualifier" | "noqualifier" | "extension" | "leafbase" | "isabsolute")
+                        ),
+                        _ => false,
+                    });
+                    if non_parent { None } else { Some(format!("{}/..", parts.first()?)) }
+                }
                 "resolve-path" | "convert-path" => parts.into_iter().next(),
                 _ => None,
             }
@@ -502,7 +629,13 @@ fn spelled(of: &Expr) -> Option<String> {
 /// The file `of` names: `./a.ps1` next to the script, and `a.ps1` if it is not
 /// known what it stands in.
 fn script(of: &Expr) -> Option<String> {
-    let path = spelled(of)?.replace('\\', "/").replace("$pscommandpath", &format!("{HERE}/$"));
+    let mut path = spelled(of)?;
+    if path.contains('\\') {
+        path = path.replace('\\', "/");
+    }
+    if path.contains("$pscommandpath") {
+        path = path.replace("$pscommandpath", "$psscriptroot/$");
+    }
     if path.starts_with('/') || path.contains([':', '*', '\n']) {
         return None;
     }
