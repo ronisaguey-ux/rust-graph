@@ -9,6 +9,7 @@ use super::fortran::merged;
 use super::r_record::{atom, quoted, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
@@ -20,6 +21,11 @@ pub(crate) struct Writer<'s, S: Sink> {
     /// Per-routine local variable types, so `$this->prop = $param` propagates
     /// the parameter's class without leaking across unrelated methods.
     locals: Vec<HashMap<String, Option<String>>>,
+    /// Per-routine inferred return class stack: `None` = no return seen yet,
+    /// `Some(Some(c))` = unanimous class (or `"self"`), `Some(None)` = undecided.
+    returns: Vec<Option<Option<String>>>,
+    /// Reusable scratch buffer for key and event formatting.
+    buf: String,
 }
 
 /// The class of what `new A(b)` makes.
@@ -40,7 +46,14 @@ fn callee_path(callee: &Expr) -> Option<String> {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new(), owners: Vec::new(), locals: Vec::new() };
+        let mut writer = Writer {
+            sink,
+            types: BTreeMap::new(),
+            owners: Vec::new(),
+            locals: Vec::new(),
+            returns: Vec::new(),
+            buf: String::with_capacity(64),
+        };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
         writer.sink.facts().vars.extend(known);
@@ -54,6 +67,10 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn typed(&mut self, name: &str, class: Option<String>) {
         let class = if class.as_deref() == Some("self") { self.class() } else { class };
         let Some(class) = class else { return };
+        self.record_type(name, class);
+    }
+
+    fn record_type(&mut self, name: &str, class: String) {
         if let Some(known) = self.types.get_mut(name) {
             if known.as_ref() != Some(&class) {
                 *known = None;
@@ -61,6 +78,42 @@ impl<'s, S: Sink> Writer<'s, S> {
         } else {
             self.types.insert(name.to_string(), Some(class));
         }
+    }
+
+    /// Records both `self.<prop>` (for same-file lookups) and `<Owner>.<prop>`
+    /// (for cross-file inherited property lookups).
+    fn typed_prop(&mut self, prop: &str, class: Option<String>) {
+        let class = if class.as_deref() == Some("self") { self.class() } else { class };
+        let Some(class) = class else { return };
+        let mut key = std::mem::take(&mut self.buf);
+        key.clear();
+        let _ = write!(key, "self.{prop}");
+        self.record_type(&key, class.clone());
+        if let Some(owner) = self.owners.last().filter(|o| !o.is_empty()) {
+            key.clear();
+            let _ = write!(key, "{owner}.{prop}");
+            self.record_type(&key, class);
+        }
+        self.buf = key;
+    }
+
+    /// Records `returns <Owner>.<fn_name>` or `returns <fn_name>`, preserving
+    /// `"self"` verbatim so fluent/static methods retain the receiver subclass.
+    fn record_return_type(&mut self, fn_name: &str, class: Option<String>) {
+        let Some(class) = class else { return };
+        let owner = self.owners.last().filter(|o| !o.is_empty());
+        if class == "self" && owner.is_none() {
+            return;
+        }
+        let mut key = std::mem::take(&mut self.buf);
+        key.clear();
+        if let Some(owner) = owner {
+            let _ = write!(key, "returns {owner}.{fn_name}");
+        } else {
+            let _ = write!(key, "returns {fn_name}");
+        }
+        self.record_type(&key, class);
+        self.buf = key;
     }
 
     fn set_local(&mut self, name: &str, class: Option<String>) {
@@ -77,13 +130,36 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     /// The known class of `value`: `new A(...)`, `$this`, a typed local/param
-    /// in the current routine, or a typed property `$this->prop`.
+    /// in the current routine, a typed property `$this->prop`, or a same-file
+    /// call with a known return type.
     fn expr_class(&self, value: &Expr) -> Option<String> {
         if let Some(class) = made(value) {
             return if class == "self" { self.class() } else { Some(class) };
         }
         if let Node::Assign(_, inner, false) = &value.node {
             return self.expr_class(inner);
+        }
+        if let Node::Call(callee, _) = &value.node {
+            if let Some(path) = callee.path() {
+                let ret = if let Some(method) = path.strip_prefix("self.") {
+                    let owner = self.owners.last().filter(|o| !o.is_empty())?;
+                    self.types.get(&format!("returns {owner}.{method}")).and_then(|c| c.clone())
+                } else {
+                    self.types.get(&format!("returns {path}")).and_then(|c| c.clone())
+                };
+                if let Some(ret) = ret {
+                    return if ret == "self" {
+                        if path.starts_with("self.") {
+                            self.class()
+                        } else {
+                            path.rsplit_once('.').map(|(o, _)| o.to_string()).or_else(|| self.class())
+                        }
+                    } else {
+                        Some(ret)
+                    };
+                }
+            }
+            return None;
         }
         let path = value.path()?;
         if path == "self" {
@@ -96,6 +172,50 @@ impl<'s, S: Sink> Writer<'s, S> {
             return scope.get(&path).and_then(|c| c.clone());
         }
         self.types.get(&path).and_then(|c| c.clone())
+    }
+
+    /// Class produced by a `return value;` expression, keeping `"self"` for
+    /// `return $this;` and `return new self/static(...)` so fluent methods
+    /// preserve the receiver's subclass across inheritance and traits.
+    fn return_expr_class(&self, value: &Expr) -> Option<String> {
+        if let Some(class) = made(value) {
+            if class == "self" {
+                return self.owners.last().filter(|o| !o.is_empty()).map(|_| "self".to_string());
+            }
+            return Some(class);
+        }
+        if let Node::Name(name) = &value.node {
+            if name == "self" {
+                return self.owners.last().filter(|o| !o.is_empty()).map(|_| "self".to_string());
+            }
+        }
+        self.expr_class(value)
+    }
+
+    fn note_return(&mut self, value: Option<&Expr>) {
+        if self.returns.is_empty() {
+            return;
+        }
+        if matches!(self.returns.last(), Some(Some(None))) {
+            return;
+        }
+        let Some(value) = value else {
+            if let Some(slot) = self.returns.last_mut() {
+                *slot = Some(None);
+            }
+            return;
+        };
+        if matches!(&value.node, Node::Name(name) if name.eq_ignore_ascii_case("null")) {
+            return;
+        }
+        let cls = self.return_expr_class(value);
+        if let Some(slot) = self.returns.last_mut() {
+            match (slot.as_ref(), cls) {
+                (None, Some(c)) => *slot = Some(Some(c)),
+                (Some(Some(prev)), Some(c)) if prev == &c => {}
+                _ => *slot = Some(None),
+            }
+        }
     }
 
     /// Reads an expression for its events.
@@ -111,6 +231,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                 self.sink.event("[\"j\"]");
             }
             Node::Return(value) => {
+                self.note_return(value.as_deref());
                 let value = value.as_ref().map_or_else(|| "0".to_string(), |value| self.merge(value));
                 self.sink.event(&format!("[\"r\",{},{value}]", expr.line));
             }
@@ -127,7 +248,16 @@ impl<'s, S: Sink> Writer<'s, S> {
                 });
                 self.sink.facts().imports.extend(imports);
             }
-            Node::Declared(of, name) => self.typed(name, of.as_deref().and_then(Expr::path)),
+            Node::Declared(of, name) => {
+                let ty = of.as_deref().and_then(Expr::path);
+                if let Some(fn_name) = name.strip_prefix("returns ") {
+                    if self.locals.is_empty() {
+                        self.record_return_type(fn_name, ty);
+                    }
+                } else {
+                    self.typed(name, ty);
+                }
+            }
             Node::Case(_) => {}
             _ => self.plain(expr),
         }
@@ -140,19 +270,31 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            let mut buf = std::mem::take(&mut self.buf);
+            buf.clear();
+            let _ = write!(buf, "[\"x\",{line},{value}]");
+            self.sink.event(&buf);
+            self.buf = buf;
         }
     }
 
     fn bind(&mut self, names: &[String], value: &str, line: u32, weak: bool) {
-        match names {
-            [] => self.effect(value, line),
-            [only] => self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", quoted(only), u8::from(weak))),
-            _ => {
-                let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
-                self.sink.event(&format!("[\"a\",{line},[{}],{value},{}]", names.join(","), u8::from(weak)));
-            }
+        if names.is_empty() {
+            self.effect(value, line);
+            return;
         }
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        let _ = write!(buf, "[\"a\",{line},[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            buf.push_str(&quoted(name));
+        }
+        let _ = write!(buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&buf);
+        self.buf = buf;
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -287,7 +429,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             _ => item,
         };
         if let Node::Declared(Some(of), name) = &field.node {
-            self.typed(&format!("self.{name}"), of.path());
+            if !name.starts_with("returns ") {
+                self.typed_prop(name, of.path());
+            }
         }
     }
 
@@ -301,26 +445,45 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn define(&mut self, name: Option<String>, routine: &Routine, expr: &Expr) {
         let mut names = Vec::new();
         routine.params.iter().for_each(|param| param.names(&mut names));
-        let owner = if routine.name.is_some() { self.sink.owner() } else { String::new() };
-        let name = name.unwrap_or_else(|| format!("<anonymous>@{}", expr.line));
-        self.sink.open_in(name, owner, names, expr.line);
-        self.expose(expr.shown && routine.name.is_some());
-        let scope = if routine.name.is_some() {
+        let is_named = routine.name.is_some();
+        let owner = if is_named { self.sink.owner() } else { String::new() };
+        let fn_name = name.unwrap_or_else(|| format!("<anonymous>@{}", expr.line));
+        self.sink.open_in(fn_name.clone(), owner, names, expr.line);
+        self.expose(expr.shown && is_named);
+        let scope = if is_named {
             HashMap::new()
         } else {
             self.locals.last().cloned().unwrap_or_default()
         };
         self.locals.push(scope);
+        self.returns.push(None);
         self.params(&routine.params);
         match &routine.body[..] {
             [value] if !routine.silent => {
+                self.note_return(Some(value));
                 let line = value.line;
                 let value = self.merge(value);
                 self.sink.event(&format!("[\"r\",{line},{value}]"));
             }
             body => body.iter().for_each(|item| self.statement(item)),
         }
+        let inferred = self.returns.pop().flatten().flatten();
         self.locals.pop();
+        if is_named && self.locals.is_empty() {
+            if let Some(cls) = inferred {
+                let mut key = std::mem::take(&mut self.buf);
+                key.clear();
+                if let Some(owner) = self.owners.last().filter(|o| !o.is_empty()) {
+                    let _ = write!(key, "returns {owner}.{fn_name}");
+                } else {
+                    let _ = write!(key, "returns {fn_name}");
+                }
+                if !self.types.contains_key(&key) {
+                    self.types.insert(key.clone(), Some(cls));
+                }
+                self.buf = key;
+            }
+        }
         self.sink.close(expr.end);
     }
 
@@ -351,8 +514,8 @@ impl<'s, S: Sink> Writer<'s, S> {
             self.typed(name, class.clone());
             self.set_local(name, class.clone());
             if param.shown {
+                self.typed_prop(name, class);
                 let field = format!("self.{name}");
-                self.typed(&field, class);
                 self.bind(&[field], &atom(name), target.end, false);
             }
         }
@@ -379,8 +542,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         if args.is_empty() {
             atoms.push(format!("[\"c\",{index},{receiver},[]]"));
         } else {
-            let values: Vec<String> = args.iter().map(|arg| self.argument(arg)).collect();
-            atoms.push(format!("[\"c\",{index},{receiver},[{}]]", values.join(",")));
+            let mut out = String::with_capacity(24 + args.len() * 12);
+            let _ = write!(out, "[\"c\",{index},{receiver},[");
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&self.argument(arg));
+            }
+            out.push_str("]]");
+            atoms.push(out);
         }
     }
 
@@ -413,9 +584,13 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.bind(&names, &value, expr.line, weak);
         if let Some(path) = target.path() {
             if let Some(class) = class {
-                self.typed(&path, Some(class.clone()));
-                if !path.starts_with("self.") {
-                    self.set_local(&path, Some(class));
+                if let Some(prop) = path.strip_prefix("self.").filter(|p| !p.contains('.')) {
+                    self.typed_prop(prop, Some(class));
+                } else {
+                    self.typed(&path, Some(class.clone()));
+                    if !path.starts_with("self.") {
+                        self.set_local(&path, Some(class));
+                    }
                 }
             } else if !reads && !path.starts_with("self.") {
                 self.set_local(&path, None);
