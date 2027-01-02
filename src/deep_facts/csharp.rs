@@ -1,5 +1,7 @@
 //! C#: what the walk reads off its tree.
 
+use std::borrow::Cow;
+
 use super::*;
 
 impl<'a> Walker<'a> {
@@ -10,7 +12,16 @@ impl<'a> Walker<'a> {
         if self.node(id).first_child == NONE {
             return Some(match self.kind(id) {
                 "interpolated_string_literal" | "raw_string_literal" => self.csharp_text(id),
-                _ => self.csharp_word(id).map_or_else(|| "0".to_string(), |word| names_value(&[word])),
+                _ => match self.csharp_word_cow(id) {
+                    Some(word) => {
+                        let mut out = String::with_capacity(word.len() + 8);
+                        out.push_str("[\"n\",");
+                        push_string(&mut out, &word);
+                        out.push(']');
+                        out
+                    }
+                    None => "0".to_string(),
+                },
             });
         }
         if self.csharp_is_call(id) {
@@ -275,16 +286,23 @@ impl<'a> Walker<'a> {
     /// The name a C# definition is declared under: the word in front of its
     /// parameters, or behind the keyword of a type.
     pub(super) fn csharp_def_name(&self, id: u32) -> Option<String> {
-        let children = self.children(id);
-        children
-            .iter()
-            .take_while(|&&child| {
-                !matches!(self.kind(child), "type_parameters" | "formal_parameters" | "empty_arguments" | "class_parameters"
-                    | "struct_parameters" | "record_parameters" | "base_list" | "type_parameter_constraints" | "class_body"
-                    | "enum_body" | ":" | ";")
-            })
-            .filter_map(|&child| self.leaf_name(child))
-            .last()
+        let mut last = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if matches!(
+                self.kind(child),
+                "type_parameters" | "formal_parameters" | "empty_arguments" | "class_parameters"
+                    | "struct_parameters" | "record_parameters" | "base_list" | "type_parameter_constraints"
+                    | "class_body" | "enum_body" | ":" | ";"
+            ) {
+                break;
+            }
+            if self.csharp_leaf_bytes(child).is_some() {
+                last = Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        last.and_then(|leaf| self.leaf_name(leaf))
     }
 
     /// `int Total(int seed) => Sum(seed);`: the body behind the arrow is the
@@ -386,10 +404,13 @@ impl<'a> Walker<'a> {
             }
             return;
         }
-        for section in self.children(id) {
+        let mut section = self.node(id).first_child;
+        while section != NONE {
+            let next = self.node(section).next_sibling;
             if matches!(self.kind(section), "attributes" | "attribute_section" | "attribute_list") {
                 self.csharp_attributes(section, attributed, parts);
             }
+            section = next;
         }
     }
 
@@ -520,8 +541,16 @@ impl<'a> Walker<'a> {
         if self.kind(id) != "assignment_expression" {
             return false;
         }
-        let children = self.children(id);
-        let (Some(&target), Some(&value)) = (children.first(), children.last()) else { return false };
+        let target = self.node(id).first_child;
+        if target == NONE {
+            return false;
+        }
+        let mut value = target;
+        let mut next = self.node(value).next_sibling;
+        while next != NONE {
+            value = next;
+            next = self.node(value).next_sibling;
+        }
         if self.csharp_is_tuple(target) {
             let targets = self.csharp_targets(target);
             let form = self.form(value);
@@ -600,9 +629,18 @@ impl<'a> Walker<'a> {
 
     /// `ref List<Row> rows = null` names `rows`.
     pub(super) fn csharp_parameter_name(&self, id: u32) -> Option<String> {
-        let children = self.children(id);
-        let end = children.iter().position(|&child| self.kind(child) == "=").unwrap_or(children.len());
-        children[..end].iter().rev().find_map(|&child| self.leaf_name(child))
+        let mut last = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.kind(child) == "=" {
+                break;
+            }
+            if self.csharp_leaf_bytes(child).is_some() {
+                last = Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        last.and_then(|leaf| self.leaf_name(leaf))
     }
 
     /// The words, types, attributes and base calls a declaration writes in front
@@ -611,7 +649,9 @@ impl<'a> Walker<'a> {
         let call = self.csharp_header_call(id);
         let mut parts = Vec::new();
         let mut attributed = false;
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            let next = self.node(child).next_sibling;
             match self.kind(child) {
                 "class_body" | "enum_body" | "property_body" | "property_tail" | "event_tail" | "block" => {}
                 "attributes" | "attribute_section" => self.csharp_attributes(child, &mut attributed, &mut parts),
@@ -642,6 +682,7 @@ impl<'a> Walker<'a> {
                     None => {}
                 },
             }
+            child = next;
         }
         if !parts.is_empty() {
             self.lexer_event(b'x', self.line(id), &[], &merged(parts), false);
@@ -673,44 +714,83 @@ impl<'a> Walker<'a> {
     /// `node!.Next` and `rows[i].Next` are members of what they are read from,
     /// `Load(x).Next` is `.Next`.
     pub(super) fn csharp_path(&self, id: u32) -> Option<String> {
+        let mut out = String::new();
+        self.csharp_push_path(id, &mut out);
+        Some(out)
+    }
+
+    /// Append the dotted path of `id` directly into `out`, avoiding intermediate
+    /// `String` allocations per member-access dot.
+    fn csharp_push_path(&self, id: u32, out: &mut String) {
         if self.node(id).first_child == NONE {
-            return Some(self.csharp_word(id).unwrap_or_default());
+            if let Some(word) = self.csharp_word_cow(id) {
+                out.push_str(&word);
+            }
+            return;
         }
-        Some(match self.kind(id) {
+        match self.kind(id) {
             "member_access" | "conditional_member_access" | "alias_qualified_expression" | "qualified_type"
             | "alias_qualified_type" => {
                 if let Some((object, name)) = self.csharp_first_last_operand(id) {
-                    format!("{}.{}", self.path_of(object), self.path_of(name))
-                } else {
-                    String::new()
+                    self.csharp_push_path(object, out);
+                    out.push('.');
+                    self.csharp_push_path(name, out);
                 }
             }
             "element_access" | "generic_type" | "alternative_type" | "null_forgiving" | "nullable_type" => {
-                self.csharp_first_operand(id).map_or_else(String::new, |object| self.path_of(object))
+                if let Some(object) = self.csharp_first_operand(id) {
+                    self.csharp_push_path(object, out);
+                }
             }
             "parenthesized_expression" | "parenthesized_type" | "typeof_expression" => {
-                self.csharp_only_operand(id).map_or_else(String::new, |object| self.path_of(object))
+                if let Some(object) = self.csharp_only_operand(id) {
+                    self.csharp_push_path(object, out);
+                }
             }
             "stackalloc_expression" => {
-                self.csharp_second_operand(id).map_or_else(String::new, |object| self.path_of(object))
+                if let Some(object) = self.csharp_second_operand(id) {
+                    self.csharp_push_path(object, out);
+                }
             }
-            _ => String::new(),
-        })
+            _ => {}
+        }
+    }
+
+    /// Zero-allocation C# leaf identifier byte slice matching `leaf_name(id)`.
+    #[inline]
+    fn csharp_leaf_bytes(&self, id: u32) -> Option<&'a [u8]> {
+        if self.node(id).first_child != NONE {
+            return None;
+        }
+        let text = self.text(id);
+        let text = if text.starts_with(b"@") && text.len() > 1 && text[1] != b'"' { &text[1..] } else { text };
+        let first = *text.first()?;
+        if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80 || first == b'\\') {
+            return None;
+        }
+        if !text.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80 || byte == b'\\') {
+            return None;
+        }
+        Some(text)
+    }
+
+    /// Zero-allocation C# word lookup matching `csharp_word(id)`.
+    #[inline]
+    fn csharp_word_cow(&self, id: u32) -> Option<Cow<'a, str>> {
+        match self.kind(id) {
+            "this" => Some(Cow::Borrowed("self")),
+            "bool" | "byte" | "sbyte" | "short" | "ushort" | "int" | "uint" | "long" | "ulong" | "char" | "float" | "double"
+            | "decimal" | "object" | "string" | "void" | "base" | "global" | "var" | "default" | "switch" | "with" | "stackalloc" | "out" | "async"
+            | "readonly" => Some(String::from_utf8_lossy(self.text(id))),
+            _ if self.is_layout(id) => None,
+            _ => self.csharp_leaf_bytes(id).map(String::from_utf8_lossy),
+        }
     }
 
     /// The name a C# leaf spells. The words the one-pass reader has no table
     /// for are names to it as well.
     fn csharp_word(&self, id: u32) -> Option<String> {
-        match self.kind(id) {
-            "this" => Some("self".to_string()),
-            "bool" | "byte" | "sbyte" | "short" | "ushort" | "int" | "uint" | "long" | "ulong" | "char" | "float" | "double"
-            | "decimal" | "object" | "string" | "void" | "base" | "global" | "var" | "default" | "switch" | "with" | "stackalloc" | "out" | "async"
-            | "readonly" => {
-                Some(self.text_string(id))
-            }
-            _ if self.is_layout(id) => None,
-            _ => self.leaf_name(id),
-        }
+        self.csharp_word_cow(id).map(Cow::into_owned)
     }
 
     /// Whether reading the node records calls of its own, which must happen
@@ -865,7 +945,7 @@ impl<'a> Walker<'a> {
             | "float" | "double" | "decimal" | "object" | "string" | "void" | "base" | "global" | "var" | "default"
             | "switch" | "with" | "stackalloc" | "out" | "async" | "readonly" => true,
             _ if self.is_layout(id) => false,
-            _ => self.leaf_name(id).is_some(),
+            _ => self.csharp_leaf_bytes(id).is_some(),
         }
     }
 
