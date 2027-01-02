@@ -140,6 +140,14 @@ impl<S: ImportSource> Resolver<'_, S> {
             let found = self.php_method(file, &of, name, 0);
             return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Inferred, "typed-variable"));
         }
+        if let Some(prop) = owner.strip_prefix("self.") {
+            if !class.is_empty() && !prop.contains('.') {
+                if let Some((prop_file, prop_class)) = self.php_field_type(file, facts, file, class, prop, 0) {
+                    let found = self.method(prop_file, &prop_class, name, 0);
+                    return found.map_or(Outcome::Unknown, |row| bound(row, Tag::Inferred, "typed-variable"));
+                }
+            }
+        }
         // `$user->save()` is no method of a class `user`.
         let (names, imported) = self.php_names(file, owner);
         if !imported && !owner.starts_with(char::is_uppercase) && !self.index.class_in(file, hash(owner)) {
@@ -181,5 +189,134 @@ impl<S: ImportSource> Resolver<'_, S> {
             }
         }
         if names.iter().any(|path| !self.php_rows(path).is_empty()) { Outcome::Ambiguous } else { Outcome::Unknown }
+    }
+
+    /// Loads and caches the compact sorted `(hash(key), type)` table of
+    /// `returns ...` and `Owner.prop` entries for a PHP file once.
+    fn ensure_php_vars(&mut self, file: u32) {
+        if self.links.php_vars.borrow().contains_key(&file) {
+            return;
+        }
+        let vars = self.source.vars_of(file);
+        let mut pairs: Vec<(u64, Box<str>)> = Vec::new();
+        for (k, v) in vars.iter() {
+            if k.starts_with("returns ") || (k.contains('.') && !k.starts_with("self.")) {
+                pairs.push((hash(k), v.as_str().into()));
+            }
+        }
+        pairs.sort_unstable_by_key(|&(h, _)| h);
+        self.links.php_vars.borrow_mut().insert(file, Rc::from(pairs));
+    }
+
+    /// Looks up a cross-file PHP `returns ...` or `Owner.prop` type by hash.
+    fn php_var_hash(&mut self, file: u32, key_hash: u64) -> Option<String> {
+        self.ensure_php_vars(file);
+        let map = self.links.php_vars.borrow();
+        let entry = map.get(&file)?;
+        let pos = entry.binary_search_by_key(&key_hash, |&(h, _)| h).ok()?;
+        Some(entry[pos].1.to_string())
+    }
+
+    /// The receiver class of a PHP call path (`self.foo`, `var.foo`, `Class.foo`)
+    /// so fluent/static methods returning `"self"` preserve the receiver subclass.
+    pub(super) fn php_call_receiver(&mut self, path: &str, file: u32, class: &str, facts: &Facts) -> Option<(u32, String)> {
+        let (owner, _) = path.rsplit_once('.')?;
+        if let Some(made_class) = owner.strip_suffix("()") {
+            return self.php_class(file, made_class);
+        }
+        if owner == "self" {
+            return (!class.is_empty()).then(|| (file, class.to_string()));
+        }
+        if let Some(of) = self.type_of(file, facts, owner) {
+            return self.php_class(file, &of);
+        }
+        if let Some(prop) = owner.strip_prefix("self.") {
+            if !class.is_empty() && !prop.contains('.') {
+                return self.php_field_type(file, facts, file, class, prop, 0);
+            }
+        }
+        if owner.starts_with(char::is_uppercase) || self.index.class_in(file, hash(owner)) {
+            return self.php_class(file, owner);
+        }
+        None
+    }
+
+    /// The class returned by a PHP function or method `row`, from its declared
+    /// return type or unanimous body return (`returns Owner.fn` / `returns fn`).
+    pub(super) fn php_returned_from_row(
+        &mut self,
+        facts: &Facts,
+        row: &Row,
+        file: u32,
+        receiver: Option<(u32, &str)>,
+    ) -> Option<(u32, String)> {
+        let (owner, name) = self.row_parts(row)?;
+        let ret_type = if row.file == file {
+            let ret_key = if owner.is_empty() {
+                format!("returns {name}")
+            } else {
+                format!("returns {owner}.{name}")
+            };
+            self.type_of(file, facts, &ret_key)
+        } else {
+            let h = if owner.is_empty() {
+                Self::hash_parts(&["returns ", &name])
+            } else {
+                Self::hash_parts(&["returns ", &owner, ".", &name])
+            };
+            self.php_var_hash(row.file, h)
+        }?;
+        if ret_type == "self" {
+            if let Some((rf, rc)) = receiver {
+                return Some((rf, rc.to_string()));
+            }
+            return (!owner.is_empty()).then(|| (row.file, owner));
+        }
+        self.php_class(row.file, &ret_type)
+    }
+
+    /// Declared or assigned type of a PHP property `prop` on `class` or its
+    /// parent classes/traits, walking bases up to depth 4.
+    fn php_field_type(
+        &mut self,
+        file: u32,
+        facts: &Facts,
+        owner_file: u32,
+        class: &str,
+        prop: &str,
+        depth: usize,
+    ) -> Option<(u32, String)> {
+        if class.is_empty() || prop.is_empty() || depth > 4 {
+            return None;
+        }
+        let cache_key = (owner_file, hash(class), hash(prop));
+        if let Some(cached) = self.php_member_types.get(&cache_key) {
+            return cached.as_ref().map(|(f, c)| (*f, c.to_string()));
+        }
+        let ty = if owner_file == file {
+            self.type_of(file, facts, &format!("{class}.{prop}"))
+        } else {
+            self.php_var_hash(owner_file, Self::hash_parts(&[class, ".", prop]))
+        };
+        let found = if let Some(ty) = ty {
+            self.php_class(owner_file, &ty)
+        } else {
+            let mut hit = None;
+            let bases = self.source.bases_of(owner_file, class);
+            for base in bases {
+                if let Some((base_file, base_class)) = self.php_class(owner_file, &base) {
+                    if let Some(res) = self.php_field_type(file, facts, base_file, &base_class, prop, depth + 1) {
+                        hit = Some(res);
+                        break;
+                    }
+                }
+            }
+            hit
+        };
+        if self.php_member_types.len() >= 16_384 {
+            self.php_member_types.clear();
+        }
+        self.php_member_types.insert(cache_key, found.as_ref().map(|(f, c)| (*f, c.as_str().into())));
+        found
     }
 }

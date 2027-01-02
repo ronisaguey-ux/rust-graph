@@ -140,15 +140,17 @@ struct Cutter<'a> {
 
 /// All tokens of `src`, one after the other and without gaps.
 pub fn cut(src: &[u8]) -> Vec<Token> {
-    let (mut code, mut gaps) = (Vec::new(), Vec::new());
-    for token in scan(src) {
+    let raw = scan(src);
+    let cap = raw.len() / 2 + 1;
+    let (mut code, mut gaps) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+    for token in raw {
         let apart = matches!(token.sort, Sort::Blank | Sort::Comment | Sort::Tag | Sort::Markup);
         if apart { gaps.push(token) } else { code.push(token) }
     }
     let mates = pairs(src, &code);
-    let mut cutter = Cutter { src, code, mates, frames: Vec::new(), last: Class::End, operand: false };
+    let mut cutter = Cutter { src, code, mates, frames: Vec::with_capacity(16), last: Class::End, operand: false };
     cutter.frames.push(Frame::new(Bracket::Block, usize::MAX));
-    let (mut index, mut found) = (0, Vec::new());
+    let (mut index, mut found) = (0, Vec::with_capacity(cutter.code.len()));
     while index < cutter.code.len() {
         let (class, count) = cutter.class(index);
         let count = count.clamp(1, cutter.code.len() - index);
@@ -171,7 +173,7 @@ fn join(found: Vec<Token>, gaps: Vec<Raw>) -> Vec<Token> {
         };
         Token { class, start: gap.start, end: gap.end }
     };
-    let (mut all, mut gaps) = (Vec::new(), gaps.into_iter().peekable());
+    let (mut all, mut gaps) = (Vec::with_capacity(found.len() + gaps.len()), gaps.into_iter().peekable());
     for token in found {
         while let Some(gap) = gaps.next_if(|gap| gap.start < token.end) {
             // A comment in `A /* b */ | B` is part of that token.
@@ -191,6 +193,34 @@ impl Frame {
     }
 }
 
+/// Stack-allocated lowercase token text for ASCII keyword checks without heap allocation.
+#[derive(Copy, Clone)]
+struct Lower {
+    buf: [u8; 24],
+    len: u8,
+}
+
+impl Lower {
+    const EMPTY: Self = Self { buf: [0; 24], len: 0 };
+
+    #[inline]
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() > 24 {
+            return Self { buf: [0; 24], len: 25 };
+        }
+        let mut buf = [0u8; 24];
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        Self { buf, len: bytes.len() as u8 }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if self.len > 24 { b"\0" } else { &self.buf[..self.len as usize] }
+    }
+}
+
 fn is_modifier(word: &[u8]) -> bool {
     matches!(word, b"abstract" | b"final" | b"public" | b"private" | b"protected" | b"readonly" | b"static" | b"var")
 }
@@ -201,8 +231,9 @@ impl<'a> Cutter<'a> {
     }
 
     /// The words of the language may be written in any case.
-    fn lower(&self, index: usize) -> Vec<u8> {
-        self.text(index).to_ascii_lowercase()
+    #[inline]
+    fn lower(&self, index: usize) -> Lower {
+        Lower::from_bytes(self.text(index))
     }
 
     fn sort(&self, index: usize) -> Sort {
@@ -298,12 +329,12 @@ impl<'a> Cutter<'a> {
         if self.last == Class::Dot {
             return (Class::Name, 1);
         }
-        let before = if index > 0 { self.lower(index - 1) } else { Vec::new() };
-        let ahead = if index > 1 { self.lower(index - 2) } else { Vec::new() };
+        let before = if index > 0 { self.lower(index - 1) } else { Lower::EMPTY };
+        let ahead = if index > 1 { self.lower(index - 2) } else { Lower::EMPTY };
         match self.last {
-            Class::Keyword if before == b"function" => return (Class::Routine, 1),
-            Class::Modifier if before == b"&" && ahead == b"function" => return (Class::Routine, 1),
-            Class::Keyword if before == b"case" && bracket == Bracket::Members => return (Class::Item, 1),
+            Class::Keyword if before.as_slice() == b"function" => return (Class::Routine, 1),
+            Class::Modifier if before.as_slice() == b"&" && ahead.as_slice() == b"function" => return (Class::Routine, 1),
+            Class::Keyword if before.as_slice() == b"case" && bracket == Bracket::Members => return (Class::Item, 1),
             Class::Open(Bracket::Call) | Class::Comma if next == b":" && bracket == Bracket::Call => return (Class::Key, 2),
             _ => {}
         }
@@ -315,14 +346,14 @@ impl<'a> Cutter<'a> {
             return self.heading(index);
         }
         if bracket == Bracket::Hooks {
-            let named = begins && !is_modifier(&self.lower(index));
+            let named = begins && !is_modifier(self.lower(index).as_slice());
             return (if named { Class::Routine } else { Class::Modifier }, 1);
         }
         let word = self.lower(index);
-        if let Some(found) = self.names_type().then(|| self.member(index, &word)).flatten() {
+        if let Some(found) = self.names_type().then(|| self.member(index, word.as_slice())).flatten() {
             return found;
         }
-        self.keyword(index, &word).unwrap_or((Class::Name, 1))
+        self.keyword(index, word.as_slice()).unwrap_or((Class::Name, 1))
     }
 
     /// A word between `class` and the body of it.
@@ -366,10 +397,10 @@ impl<'a> Cutter<'a> {
 
     fn keyword(&mut self, index: usize, word: &[u8]) -> Option<(Class, usize)> {
         let begins = self.begins();
-        let before = if index > 0 { self.lower(index - 1) } else { Vec::new() };
+        let before = if index > 0 { self.lower(index - 1) } else { Lower::EMPTY };
         let follows = self.lower(index + 1);
         let next = follows.as_slice();
-        let made = self.last == Class::Keyword && before == b"new";
+        let made = self.last == Class::Keyword && before.as_slice() == b"new";
         let function = matches!(next, b"function" | b"fn");
         Some(match word {
             // `new class`, `new #[A] readonly class`
@@ -398,8 +429,8 @@ impl<'a> Cutter<'a> {
             }
             b"fn" if matches!(next, b"(" | b"&") => (Class::Keyword, 1),
             // The type of a constant, and what a `catch` takes.
-            _ if self.last == Class::Keyword && before == b"const" => (Class::Type, self.type_end(index) - index),
-            _ if self.last == Class::Open(Bracket::Head) && index > 1 && self.lower(index - 2) == b"catch" => {
+            _ if self.last == Class::Keyword && before.as_slice() == b"const" => (Class::Type, self.type_end(index) - index),
+            _ if self.last == Class::Open(Bracket::Head) && index > 1 && self.lower(index - 2).as_slice() == b"catch" => {
                 (Class::Type, self.type_end(index) - index)
             }
             b"use" if next == b"(" => (Class::Modifier, self.past(index + 1) - index),
@@ -483,13 +514,13 @@ impl<'a> Cutter<'a> {
     /// What the bracket at `index` opens.
     fn opened(&mut self, index: usize) -> Bracket {
         let (last, operand) = (self.last, self.operand);
-        let before = if index > 0 { self.lower(index - 1) } else { Vec::new() };
+        let before = if index > 0 { self.lower(index - 1) } else { Lower::EMPTY };
         let bracket = self.top().bracket;
         match self.text(index) {
             b"#[" => Bracket::Attribute,
             b"[" if operand => Bracket::Index,
             b"[" => Bracket::List,
-            b"{" if last == Class::Dot || last == Class::Prefix && before == b"$" => Bracket::Group,
+            b"{" if last == Class::Dot || last == Class::Prefix && before.as_slice() == b"$" => Bracket::Group,
             // `$a{0}`
             b"{" if last == Class::Variable && self.code[index - 1].end == self.code[index].start => Bracket::Index,
             b"{" => {
@@ -500,7 +531,7 @@ impl<'a> Cutter<'a> {
                 body.unwrap_or(if hooks { Bracket::Hooks } else { Bracket::Block })
             }
             _ if last == Class::Routine || last == Class::Keyword && matches!(before.as_slice(), b"function" | b"fn") => Bracket::Params,
-            _ if last == Class::Modifier && before == b"&" => Bracket::Params,
+            _ if last == Class::Modifier && before.as_slice() == b"&" => Bracket::Params,
             _ if last == Class::Keyword => match before.as_slice() {
                 b"if" | b"elseif" | b"for" | b"foreach" | b"while" | b"switch" | b"catch" | b"match" => Bracket::Head,
                 b"unset" | b"class" => Bracket::Call,
