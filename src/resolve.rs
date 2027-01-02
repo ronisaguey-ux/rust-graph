@@ -1005,6 +1005,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[from as usize] == family("NIM") {
             return self.nim_file(module, from);
         }
+        if self.is_scala_file(from) {
+            return self.scala_module_file(module, from);
+        }
         if self.index.families[from as usize] == family("PHP") && !module.contains('/') && !module.ends_with(".php") {
             return None;
         }
@@ -1303,6 +1306,141 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return try_std(&lower, false);
         }
         None
+    }
+
+    #[inline]
+    fn is_scala_file(&self, file: u32) -> bool {
+        let path = self.index.paths[file as usize].as_str();
+        path.ends_with(".scala") || path.ends_with(".sc")
+    }
+
+    #[inline]
+    fn clean_scala_module(module: &str) -> &str {
+        let mut clean = module.trim();
+        if let Some(rest) = clean.strip_prefix("_root_.") {
+            clean = rest;
+        }
+        if let Some(rest) = clean.strip_suffix("._").or_else(|| clean.strip_suffix(".*")) {
+            clean = rest;
+        }
+        clean.trim_matches('.')
+    }
+
+    /// Direct file match for a cleaned Scala dotted path: exact, sibling in
+    /// the importer's package directory, or unique suffix (including `package.scala`).
+    fn scala_direct(&self, clean: &str, from: u32) -> Option<u32> {
+        let dir = parent(self.index.paths[from as usize].as_str());
+        let path: std::borrow::Cow<'_, str> = if clean.contains('.') {
+            std::borrow::Cow::Owned(clean.replace('.', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(clean)
+        };
+        if let Some(hit) = self.exact(&path, from) {
+            return Some(hit);
+        }
+        if let Some(hit) = join(dir, &path).and_then(|target| self.exact(&target, from)) {
+            return Some(hit);
+        }
+        self.by_suffix(&path, from).filter(|found| clean.contains('.') || self.can_require(*found, from))
+    }
+
+    /// Scala allows multiple top-level classes, traits, objects, and defs in
+    /// one `.scala` file whose filename does not match the symbol name (e.g.
+    /// `scala.concurrent.duration.FiniteDuration` in `Duration.scala`). Resolve
+    /// `pkg.sym` to the unique JVM-family file inside package directory `pkg`
+    /// that declares `sym`.
+    fn scala_symbol_in_pkg(&self, pkg: &str, sym: &str, from: u32) -> Option<u32> {
+        if sym.is_empty() || sym == "_" || sym == "*" {
+            return None;
+        }
+        let fam = self.index.families[from as usize];
+        let pkg_slash: std::borrow::Cow<'_, str> = if pkg.contains('.') {
+            std::borrow::Cow::Owned(pkg.replace('.', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(pkg)
+        };
+        let pkg_str = pkg_slash.as_ref();
+        let mut found: Option<u32> = None;
+        for row in self.index.named(hash(sym)) {
+            if self.index.families[row.file as usize] != fam {
+                continue;
+            }
+            let file_dir = parent(self.index.paths[row.file as usize].as_str());
+            let dir_matches = if pkg_str.is_empty() {
+                file_dir.is_empty()
+            } else {
+                file_dir == pkg_str
+                    || (file_dir.len() > pkg_str.len()
+                        && file_dir.ends_with(pkg_str)
+                        && file_dir.as_bytes()[file_dir.len() - pkg_str.len() - 1] == b'/')
+            };
+            if dir_matches {
+                if found.is_some_and(|seen| seen != row.file) {
+                    return None;
+                }
+                found = Some(row.file);
+            }
+        }
+        found
+    }
+
+    /// Resolve a Scala module/type/member path: strips `_root_.` and trailing
+    /// wildcard (`._` / `.*`), tries direct file or `package.scala` lookup,
+    /// then symbol-in-package lookup for multi-type `.scala` files, then peels
+    /// one nested member/type segment (e.g. `Stepper.EfficientSplit`,
+    /// `scala.language.implicitConversions`).
+    fn scala_module_file(&self, module: &str, from: u32) -> Option<u32> {
+        let clean = Self::clean_scala_module(module);
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.scala_direct(clean, from) {
+            return Some(hit);
+        }
+        if let Some((pkg, last)) = clean.rsplit_once('.') {
+            if let Some(hit) = self.scala_symbol_in_pkg(pkg, last, from) {
+                return Some(hit);
+            }
+            // Nested type or object member: `import a.b.Outer.Inner` or `import Outer.member`.
+            let owner_hit = self.scala_direct(pkg, from).or_else(|| {
+                pkg.rsplit_once('.').and_then(|(ppkg, ptype)| self.scala_symbol_in_pkg(ppkg, ptype, from))
+            });
+            if let Some(target) = owner_hit {
+                let target_path = self.index.paths[target as usize].as_str();
+                if !target_path.ends_with("/package.scala")
+                    || self.index.rows_in(target).iter().any(|r| r.name == hash(last))
+                {
+                    return Some(target);
+                }
+            }
+            return None;
+        }
+        // Unqualified name in the importer's own package directory.
+        let dir = parent(self.index.paths[from as usize].as_str());
+        if !dir.is_empty() {
+            return self.scala_symbol_in_pkg(dir, clean, from);
+        }
+        None
+    }
+
+    /// Resolve a Scala `Import` record (combining `module` + `name` for
+    /// `import pkg.{A, B}` and `import pkg.A` records before falling back to `module`).
+    fn scala_import_file(&self, import: &Import, file: u32) -> Option<u32> {
+        let clean_mod = Self::clean_scala_module(&import.module);
+        if !import.name.is_empty() && import.name != "_" && import.name != "*" {
+            if !clean_mod.is_empty() {
+                let mut combined = String::with_capacity(clean_mod.len() + 1 + import.name.len());
+                combined.push_str(clean_mod);
+                combined.push('.');
+                combined.push_str(&import.name);
+                if let Some(hit) = self.module_file(&combined, file) {
+                    return Some(hit);
+                }
+            } else if let Some(hit) = self.module_file(&import.name, file) {
+                return Some(hit);
+            }
+        }
+        self.module_file(&import.module, file)
     }
 
     /// The Dart file that `uri` names in `from`: next to it, or in the `lib` of
@@ -2530,6 +2668,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 found = Some(row.file);
             }
+        }
+        if found.is_none() && self.is_scala_file(from) {
+            return self.scala_symbol_in_pkg(Self::clean_scala_module(module), name, from);
         }
         found
     }
@@ -4243,6 +4384,9 @@ pub fn import_target<S: ImportSource>(resolver: &mut Resolver<'_, S>, import: &I
 pub fn import_file<S: ImportSource>(resolver: &mut Resolver<'_, S>, import: &Import, file: u32) -> Option<u32> {
     if resolver.index.families[file as usize] == family("PHP") {
         return resolver.php_import(import, file);
+    }
+    if resolver.is_scala_file(file) {
+        return resolver.scala_import_file(import, file);
     }
     resolver.module_file(&import.module, file)
 }
