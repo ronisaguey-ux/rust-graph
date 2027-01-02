@@ -97,19 +97,20 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn java_header_event(&mut self, id: u32) {
         let mut parts = Vec::new();
-        for child in self.children(id) {
-            if matches!(
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !matches!(
                 self.kind(child),
                 "class_body" | "enum_body" | "enum_class_body" | "interface_body" | "annotation_type_body" | "record_body" | "constructor_body" | "type_body"
                     // A C# property's body is statements of its own.
                     | "property_body" | "property_tail"
             ) {
-                continue;
+                let value = self.decl_value(child);
+                if !value.is_empty() && value != "0" {
+                    parts.push(value);
+                }
             }
-            let value = self.decl_value(child);
-            if !value.is_empty() && value != "0" {
-                parts.push(value);
-            }
+            child = self.node(child).next_sibling;
         }
         let value = java_join_merge(parts, "");
         // The header line: the keyword after the modifiers where a language
@@ -217,7 +218,7 @@ impl<'a> Walker<'a> {
             "constant_declaration" => self.java_declaration(id),
             "expression_statement" => match self.expression_child(id) {
                 Some(child) if self.kind(child) == "assignment_expression" => {
-                    let _ = self.java_assign(child);
+                    self.java_assign(child, None);
                 }
                 // `this.validator = () -> adapter;`: `=` binds tighter than
                 // `->` in this grammar, so a statement-level lambda assignment
@@ -284,7 +285,14 @@ impl<'a> Walker<'a> {
             "labeled_statement" => self.java_statements(id),
             // `synchronized (lock) { … }` reads the lock; its block is walked.
             "synchronized_statement" => {
-                let lock: Vec<u32> = self.children(id).into_iter().filter(|&child| self.kind(child) == "parenthesized_expression").collect();
+                let mut lock = Vec::with_capacity(1);
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if self.kind(child) == "parenthesized_expression" {
+                        lock.push(child);
+                    }
+                    child = self.node(child).next_sibling;
+                }
                 let value = self.decl_values(&lock);
                 let line = self.line(id);
                 self.lexer_event(b'x', line, &[], &value, false);
@@ -327,10 +335,7 @@ impl<'a> Walker<'a> {
                             }
                         }
                         parts.push(format!("[\"c\",{index},0,{args}]"));
-                        let value = match parts.len() {
-                            1 => parts.pop().unwrap_or_default(),
-                            _ => format!("[\"m\",[{}]]", parts.join(",")),
-                        };
+                        let value = java_join_merge(parts, "");
                         self.lexer_event(b'x', line, &[], &value, false);
                     }
                 }
@@ -460,23 +465,42 @@ impl<'a> Walker<'a> {
         for _ in 0..64 {
             match self.kind(at) {
                 "method_invocation" | "object_creation_expression" => {
-                    if self.child_of_kind(at, "class_body").is_some() {
-                        creation = Some(at);
+                    let mut base = NONE;
+                    let mut child = self.node(at).first_child;
+                    while child != NONE {
+                        let ck = self.kind(child);
+                        if ck == "class_body" {
+                            creation = Some(at);
+                            break;
+                        }
+                        if base == NONE
+                            && !self.is_layout(child)
+                            && !matches!(ck, "arguments" | "argument_list" | "type_arguments" | "type_parameter_list")
+                        {
+                            base = child;
+                        }
+                        child = self.node(child).next_sibling;
+                    }
+                    if creation.is_some() {
                         break;
                     }
-                    let base = self.children(at).into_iter().find(|&child| {
-                        !self.is_layout(child)
-                            && !matches!(self.kind(child), "arguments" | "argument_list" | "type_arguments" | "type_parameter_list")
-                    })?;
-                    if base == at {
-                        break;
+                    if base == NONE || base == at {
+                        return None;
                     }
                     at = base;
                 }
                 "field_access" => {
-                    let base = self.children(at).into_iter().find(|&child| !self.is_layout(child))?;
-                    if base == at {
-                        break;
+                    let mut base = NONE;
+                    let mut child = self.node(at).first_child;
+                    while child != NONE {
+                        if !self.is_layout(child) {
+                            base = child;
+                            break;
+                        }
+                        child = self.node(child).next_sibling;
+                    }
+                    if base == NONE || base == at {
+                        return None;
                     }
                     at = base;
                 }
@@ -521,11 +545,12 @@ impl<'a> Walker<'a> {
         // The operator is a layout leaf to the walk (`=` is its own kind), so
         // it is read by position rather than skipped: the reader's rule is a
         // bare name followed by a plain `=`.
-        let children = self.children(id);
-        matches!(
-            children.as_slice(),
-            [first, operator, ..] if self.kind(*first) == "identifier" && self.kind(*operator) == "="
-        )
+        let first = self.node(id).first_child;
+        if first == NONE || self.kind(first) != "identifier" {
+            return false;
+        }
+        let operator = self.node(first).next_sibling;
+        operator != NONE && self.kind(operator) == "="
     }
 
     /// The members of an anonymous class body as the one-pass reader writes
@@ -534,21 +559,19 @@ impl<'a> Walker<'a> {
     /// member keeps the value the CST gives it.
     pub(crate) fn java_anon_body(&mut self, body: u32) -> String {
         let mut parts = Vec::new();
-        for member in self.children(body) {
-            if self.is_layout(member) {
-                continue;
-            }
-            if self.kind(member) == "method_declaration" {
-                let value = self.java_anon_method(member);
+        let mut member = self.node(body).first_child;
+        while member != NONE {
+            if !self.is_layout(member) {
+                let value = if self.kind(member) == "method_declaration" {
+                    self.java_anon_method(member)
+                } else {
+                    self.decl_value(member)
+                };
                 if !value.is_empty() && value != "0" {
                     parts.push(value);
                 }
-                continue;
             }
-            let value = self.decl_value(member);
-            if !value.is_empty() && value != "0" {
-                parts.push(value);
-            }
+            member = self.node(member).next_sibling;
         }
         java_join_merge(parts, "0")
     }
@@ -631,13 +654,27 @@ impl<'a> Walker<'a> {
     pub(crate) fn java_targets(&self, id: u32) -> Vec<String> {
         // Commas inside generic type arguments (`Map<Class<?>, Class<?>> m = ...`)
         // or annotations sit inside `<>` / `()` and are not declarator separators.
+        // Walk leaves left-to-right and stop immediately at the first top-level `=`
+        // so large RHS initializers (arrays, anonymous classes) are never traversed.
         let mut targets = Vec::with_capacity(2);
         let mut current: Option<&[u8]> = None;
-        let mut leaves = Vec::new();
-        self.collect_leaves(id, &mut leaves);
+        let mut stack = Vec::with_capacity(16);
+        let mut scratch = Vec::new();
+        stack.push(id);
         let mut depth = 0i32;
-        for leaf in leaves {
-            let bytes = self.text(leaf);
+        while let Some(node) = stack.pop() {
+            let first = self.node(node).first_child;
+            if first != NONE {
+                scratch.clear();
+                let mut child = first;
+                while child != NONE {
+                    scratch.push(child);
+                    child = self.node(child).next_sibling;
+                }
+                stack.extend(scratch.iter().rev().copied());
+                continue;
+            }
+            let bytes = self.text(node);
             match bytes {
                 b"(" | b"[" | b"{" | b"<" => {
                     depth += 1;
@@ -682,8 +719,15 @@ impl<'a> Walker<'a> {
     pub(super) fn java_path_segment(&self, id: u32, root: bool) -> Option<String> {
         match self.kind(id) {
             "cast_expression" => {
-                let operand = self.children(id).into_iter().rev().find(|&child| !self.is_layout(child))?;
-                Some(self.decl_path_seg(operand, root))
+                let mut operand = NONE;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if !self.is_layout(child) {
+                        operand = child;
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                (operand != NONE).then(|| self.decl_path_seg(operand, root))
             }
             _ => None,
         }
@@ -695,25 +739,52 @@ impl<'a> Walker<'a> {
         if self.language.name != "java" || self.kind(call) != "method_invocation" {
             return None;
         }
-        let children = self.children(call);
-        let typed = children.iter().position(|&child| self.kind(child) == "type_arguments")?;
-        children[..typed].iter().copied().find(|&child| self.kind(child) != "." && !self.is_layout(child))
+        let mut first_obj = NONE;
+        let mut child = self.node(call).first_child;
+        while child != NONE {
+            let ck = self.kind(child);
+            if ck == "type_arguments" {
+                return (first_obj != NONE).then_some(first_obj);
+            }
+            if first_obj == NONE && ck != "." && !self.is_layout(child) {
+                first_obj = child;
+            }
+            child = self.node(child).next_sibling;
+        }
+        None
     }
 
     /// The name of a Java type or member: `record open(…)` and `void with()`
     /// have a word of the module syntax for one, which is no identifier to the
     /// grammar.
     pub(super) fn java_def_name(&self, id: u32, params: Option<&str>) -> Option<String> {
-        let children = self.children(id);
-        let at = match params {
-            Some(params) => children.iter().position(|&child| self.kind(child) == params)?.checked_sub(1)?,
-            None => {
-                1 + children.iter().position(|&child| {
-                    matches!(self.kind(child), "class" | "interface" | "enum" | "record" | "@interface")
-                })?
+        let mut name = NONE;
+        let mut prev = NONE;
+        let mut child = self.node(id).first_child;
+        match params {
+            Some(params) => {
+                while child != NONE {
+                    if self.kind(child) == params {
+                        name = prev;
+                        break;
+                    }
+                    prev = child;
+                    child = self.node(child).next_sibling;
+                }
             }
-        };
-        let name = *children.get(at)?;
+            None => {
+                while child != NONE {
+                    if matches!(self.kind(child), "class" | "interface" | "enum" | "record" | "@interface") {
+                        name = self.node(child).next_sibling;
+                        break;
+                    }
+                    child = self.node(child).next_sibling;
+                }
+            }
+        }
+        if name == NONE {
+            return None;
+        }
         if self.node(name).first_child != NONE {
             return None;
         }
@@ -721,7 +792,7 @@ impl<'a> Walker<'a> {
         (!text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')).then_some(text)
     }
 
-    pub(crate) fn java_assign(&mut self, id: u32) -> Vec<String> {
+    pub(crate) fn java_assign(&mut self, id: u32, out: Option<&mut Vec<String>>) {
         let children = self.children(id);
         let split = children.iter().position(|&child| {
             self.node(child).first_child == NONE
@@ -734,7 +805,12 @@ impl<'a> Walker<'a> {
             let value = self.decl_value(id);
             let line = self.line(id);
             self.lexer_event(b'x', line, &[], &value, false);
-            return if !value.is_empty() && value != "0" { vec![value] } else { Vec::new() };
+            if let Some(out) = out {
+                if !value.is_empty() && value != "0" {
+                    out.push(value);
+                }
+            }
+            return;
         };
         let compound = self.text(children[at]) != b"=";
         // `x >>= 1`: the grammar reads the operator as `>` and `>=`.
@@ -767,17 +843,17 @@ impl<'a> Walker<'a> {
         if let Some((_, rest)) = split {
             self.java_chain_statement(line, &rest);
         }
-        let mut out = Vec::new();
-        for target in &targets {
-            let mut n = "[\"n\",".to_string();
-            push_string(&mut n, target);
-            n.push(']');
-            out.push(n);
+        if let Some(out) = out {
+            for target in &targets {
+                let mut n = "[\"n\",".to_string();
+                push_string(&mut n, target);
+                n.push(']');
+                out.push(n);
+            }
+            if !value.is_empty() && value != "0" {
+                out.push(value);
+            }
         }
-        if !value.is_empty() && value != "0" {
-            out.push(value);
-        }
-        out
     }
 
     /// `target = params -> body`: one assignment whose value is the lambda.
@@ -819,8 +895,10 @@ impl<'a> Walker<'a> {
     /// `try (A a = f(); lock)`: a declared resource is the assignment it reads
     /// like, and a bare one states its value.
     pub(crate) fn java_resource_specification(&mut self, id: u32) {
-        for resource in self.children(id) {
+        let mut resource = self.node(id).first_child;
+        while resource != NONE {
             if self.is_layout(resource) {
+                resource = self.node(resource).next_sibling;
                 continue;
             }
             let children = self.children(resource);
@@ -839,12 +917,20 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            resource = self.node(resource).next_sibling;
         }
     }
 
     pub(crate) fn java_return(&mut self, id: u32) {
-        let children = self.children(id);
-        let rest: Vec<u32> = children.into_iter().skip(1).filter(|&child| !self.is_layout(child)).collect();
+        let mut rest = Vec::with_capacity(2);
+        let first = self.node(id).first_child;
+        let mut child = if first != NONE { self.node(first).next_sibling } else { NONE };
+        while child != NONE {
+            if !self.is_layout(child) {
+                rest.push(child);
+            }
+            child = self.node(child).next_sibling;
+        }
         let line = self.line(id);
         let split = match rest[..] {
             [node] => self.java_statement_split(node),
@@ -867,12 +953,12 @@ impl<'a> Walker<'a> {
     /// assignment event.
     fn java_condition_events(&mut self, id: u32) {
         match self.kind(id) {
-            "assignment_expression" => {
-                let _ = self.java_assign(id);
-            }
+            "assignment_expression" => self.java_assign(id, None),
             "parenthesized_expression" | "binary_expression" => {
-                for child in self.children(id) {
+                let mut child = self.node(id).first_child;
+                while child != NONE {
                     self.java_condition_events(child);
+                    child = self.node(child).next_sibling;
                 }
             }
             _ => {}
@@ -881,8 +967,10 @@ impl<'a> Walker<'a> {
 
     pub(crate) fn java_header(&mut self, id: u32) {
         let mut parts = Vec::new();
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
             if self.is_layout(child) {
+                child = self.node(child).next_sibling;
                 continue;
             }
             let kind = self.kind(child);
@@ -891,6 +979,7 @@ impl<'a> Walker<'a> {
                 "block" | "class_body" | "constructor_body" | "else_clause" | "catch_clause" | "finally_clause"
                     | "resource_specification" | "switch_block"
             ) {
+                child = self.node(child).next_sibling;
                 continue;
             }
             // `if (c) return y;`, `while (p) break;`, `for (…) go(i);`: the
@@ -940,7 +1029,7 @@ impl<'a> Walker<'a> {
                                     }
                                 }
                             }
-                            "assignment_expression" => parts.extend(self.java_assign(fc)),
+                            "assignment_expression" => self.java_assign(fc, Some(&mut parts)),
                             _ if !self.is_layout(fc) => {
                                 let value = self.decl_value(fc);
                                 if !value.is_empty() && value != "0" {
@@ -974,6 +1063,7 @@ impl<'a> Walker<'a> {
                             }
                         }
                     }
+                    child = self.node(child).next_sibling;
                     continue;
                 }
                 if self.text(child).contains(&b':') {
@@ -1005,12 +1095,14 @@ impl<'a> Walker<'a> {
                     | "try_statement"
             ) {
                 self.java_statement(child);
+                child = self.node(child).next_sibling;
                 continue;
             }
             let value = self.decl_value(child);
             if !value.is_empty() && value != "0" {
                 parts.push(value);
             }
+            child = self.node(child).next_sibling;
         }
         let value = java_join_merge(parts, "");
         if !value.is_empty() {
@@ -1043,24 +1135,24 @@ impl<'a> Walker<'a> {
     /// (30 rows of the java corpus, guava's SimpleTimeLimiter two of them).
     pub(crate) fn java_catch_clause(&mut self, id: u32) -> String {
         let mut parts = Vec::new();
-        for child in self.children(id) {
-            if self.is_layout(child) {
-                continue;
-            }
-            if self.kind(child) == "catch_formal_parameter" {
-                let value = self.decl_value(child);
-                if value.is_empty() || value == "0" {
-                    continue;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !self.is_layout(child) {
+                if self.kind(child) == "catch_formal_parameter" {
+                    let value = self.decl_value(child);
+                    if !value.is_empty() && value != "0" {
+                        let line = self.line(id);
+                        let index = self.java_push_call(id, "catch".to_string(), line);
+                        parts.push(format!("[\"c\",{index},0,[{value}]]"));
+                    }
+                } else {
+                    let value = self.decl_value(child);
+                    if !value.is_empty() && value != "0" {
+                        parts.push(value);
+                    }
                 }
-                let line = self.line(id);
-                let index = self.java_push_call(id, "catch".to_string(), line);
-                parts.push(format!("[\"c\",{index},0,[{value}]]"));
-                continue;
             }
-            let value = self.decl_value(child);
-            if !value.is_empty() && value != "0" {
-                parts.push(value);
-            }
+            child = self.node(child).next_sibling;
         }
         java_join_merge(parts, "0")
     }
@@ -1096,33 +1188,59 @@ impl<'a> Walker<'a> {
     }
 
     pub(crate) fn prune_java_import_prefixes(&mut self) {
-        if self.facts.imports.len() <= 1 {
+        let len = self.facts.imports.len();
+        if len <= 1 {
             return;
         }
-        let imports = &self.facts.imports;
-        let keep: Vec<bool> = imports
-            .iter()
-            .map(|row| {
-                !imports.iter().any(|other| {
-                    if other.line != row.line || other.module.len() <= row.module.len() {
-                        return false;
+        // Nested `import_declaration` nodes on one statement share a line and
+        // are emitted contiguously in pre-order. Compact in place in O(N) by
+        // checking each row only against its same-line run.
+        let mut write = 0usize;
+        let mut run_start = 0usize;
+        let mut keep_run = Vec::new();
+        while run_start < len {
+            let line = self.facts.imports[run_start].line;
+            let mut run_end = run_start + 1;
+            while run_end < len && self.facts.imports[run_end].line == line {
+                run_end += 1;
+            }
+            if run_end - run_start == 1 {
+                if write != run_start {
+                    self.facts.imports.swap(write, run_start);
+                }
+                write += 1;
+            } else {
+                keep_run.clear();
+                for i in run_start..run_end {
+                    let row = &self.facts.imports[i];
+                    let shadowed = (run_start..run_end).any(|j| {
+                        let other = &self.facts.imports[j];
+                        if other.module.len() <= row.module.len() {
+                            return false;
+                        }
+                        let tail = &other.module.as_bytes()[row.module.len()..];
+                        let deeper = other.module.starts_with(&row.module) && tail.first() == Some(&b'.');
+                        let named = !row.name.is_empty()
+                            && tail.len() == row.name.len() + 1
+                            && tail[0] == b'.'
+                            && &tail[1..] == row.name.as_bytes();
+                        deeper || named
+                    });
+                    keep_run.push(!shadowed);
+                }
+                for (offset, &keep) in keep_run.iter().enumerate() {
+                    if keep {
+                        let src = run_start + offset;
+                        if write != src {
+                            self.facts.imports.swap(write, src);
+                        }
+                        write += 1;
                     }
-                    let tail = &other.module.as_bytes()[row.module.len()..];
-                    let deeper = other.module.starts_with(&row.module) && tail.first() == Some(&b'.');
-                    let named = !row.name.is_empty()
-                        && tail.len() == row.name.len() + 1
-                        && tail[0] == b'.'
-                        && &tail[1..] == row.name.as_bytes();
-                    deeper || named
-                })
-            })
-            .collect();
-        let mut idx = 0;
-        self.facts.imports.retain(|_| {
-            let k = keep[idx];
-            idx += 1;
-            k
-        });
+                }
+            }
+            run_start = run_end;
+        }
+        self.facts.imports.truncate(write);
     }
 
     pub(crate) fn java_import(&mut self, id: u32) {
