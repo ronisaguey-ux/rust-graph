@@ -6398,3 +6398,323 @@ fn parse_source_untimed(bytes: &[u8], path: &str, language: &'static Language) -
                 losses: verdict.losses(),
             },
         );
+        return deep;
+    }
+    deep_run::record(path, deep_run::Taken { deep: true, errors: cst_errors, fallback: None, why: "", ..deep_run::Taken::default() });
+    deep
+}
+
+
+/// Classify a C# preprocessor directive line (after optional BOM and leading
+/// ASCII whitespace). Returns `(kind, is_always_false)` where `kind` is one of
+/// `b'i'` (`#if`), `b'l'` (`#elif`), `b'e'` (`#else`), or `b'x'` (`#endif`).
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn csharp_pp_directive(line: &[u8]) -> Option<(u8, bool)> {
+    let mut s = line;
+    if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        s = &s[3..];
+    }
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    if !s.starts_with(b"#") {
+        return None;
+    }
+    s = &s[1..];
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    let word_len = s.iter().take_while(|&&b| b.is_ascii_alphabetic()).count();
+    let (word, rest) = s.split_at(word_len);
+    let is_false = || {
+        let mut r = rest;
+        while let Some(&b) = r.first() {
+            if b == b' ' || b == b'\t' {
+                r = &r[1..];
+            } else {
+                break;
+            }
+        }
+        let end = r.windows(2).position(|w| w == b"//" || w == b"/*").unwrap_or(r.len());
+        let cond = r[..end].trim_ascii();
+        cond == b"false" || cond == b"!true" || cond == b"0"
+    };
+    match word {
+        b"if" => Some((b'i', is_false())),
+        b"elif" => Some((b'l', is_false())),
+        b"else" => Some((b'e', false)),
+        b"endif" => Some((b'x', false)),
+        _ => None,
+    }
+}
+
+/// Produce one line-preserving masked byte buffer per C# preprocessor arm when
+/// `bytes` contains `#if`/`#elif`/`#else`/`#endif` blocks. Inactive lines and
+/// conditional directive lines are replaced with ASCII spaces (preserving `\r`
+/// and `\n`) so every surviving token keeps its original line number.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn mask_csharp_pp_arms(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if !bytes.contains(&b'#') {
+        return None;
+    }
+    // Pass 1: locate directive lines and count branches per `#if` block.
+    let mut lines: Vec<(usize, usize, Option<(u8, bool)>)> = Vec::new();
+    let mut block_branches: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut has_conditional = false;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let start = pos;
+        let nl = bytes[pos..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| pos + i + 1);
+        let dir = csharp_pp_directive(&bytes[start..nl]);
+        if let Some((kind, _)) = dir {
+            match kind {
+                b'i' => {
+                    let id = block_branches.len();
+                    block_branches.push(1);
+                    stack.push(id);
+                    has_conditional = true;
+                }
+                b'l' | b'e' => {
+                    if let Some(&id) = stack.last() {
+                        block_branches[id] += 1;
+                    }
+                }
+                b'x' => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
+        lines.push((start, nl, dir));
+        pos = nl;
+    }
+    if !has_conditional {
+        return None;
+    }
+    let max_branches = block_branches.iter().copied().max().unwrap_or(1);
+    let arm_count = if max_branches >= 2 { max_branches.min(6) } else { 2 };
+    let mut arms = Vec::with_capacity(arm_count);
+    for arm_idx in 0..arm_count {
+        let mut buf = bytes.to_vec();
+        let mut next_block = 0usize;
+        // Stack entries: (total_branches, cur_branch, is_false)
+        let mut active_stack: Vec<(usize, usize, bool)> = Vec::new();
+        for &(start, end, dir) in &lines {
+            let mask_line = match dir {
+                Some((b'i', is_false)) => {
+                    let total = block_branches.get(next_block).copied().unwrap_or(1);
+                    next_block += 1;
+                    active_stack.push((total, 0, is_false));
+                    true
+                }
+                Some((b'l', is_false)) => {
+                    if let Some(top) = active_stack.last_mut() {
+                        top.1 += 1;
+                        top.2 = is_false;
+                    }
+                    true
+                }
+                Some((b'e', _)) => {
+                    if let Some(top) = active_stack.last_mut() {
+                        top.1 += 1;
+                        top.2 = false;
+                    }
+                    true
+                }
+                Some((b'x', _)) => {
+                    active_stack.pop();
+                    true
+                }
+                _ => !active_stack.iter().all(|&(total, cur, is_false)| {
+                    if is_false {
+                        return false;
+                    }
+                    if total == 1 {
+                        max_branches >= 2 || arm_idx == 0
+                    } else {
+                        cur == arm_idx.min(total - 1)
+                    }
+                }),
+            };
+            if mask_line {
+                for b in &mut buf[start..end] {
+                    if *b != b'\n' && *b != b'\r' {
+                        *b = b' ';
+                    }
+                }
+            }
+        }
+        arms.push(buf);
+    }
+    Some(arms)
+}
+
+/// Split a comma-separated sequence of JSON event arrays `"e1,e2,..."` into
+/// top-level elements (note: `Symbol::events` stores elements without outer `[]`).
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn split_json_events(events: &str) -> Vec<&str> {
+    let inner = events.trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0u32;
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    let part = inner[start..i].trim();
+                    if !part.is_empty() {
+                        out.push(part);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Rewrite call indices inside `["c",<idx>,...]` nodes of an events JSON string.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn remap_call_indices(events: &str, map: &[usize]) -> String {
+    if events.is_empty() || map.is_empty() {
+        return events.to_string();
+    }
+    let bytes = events.as_bytes();
+    let mut out = String::with_capacity(events.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if in_string {
+            let start = i;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                i += 1;
+                if b == b'"' {
+                    in_string = false;
+                    break;
+                }
+            }
+            out.push_str(&events[start..i]);
+            continue;
+        }
+        if bytes[i..].starts_with(b"[\"c\",") {
+            out.push_str("[\"c\",");
+            i += 5;
+            let num_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > num_start {
+                if let Ok(old_idx) = events[num_start..i].parse::<usize>() {
+                    let new_idx = map.get(old_idx).copied().unwrap_or(old_idx);
+                    out.push_str(&new_idx.to_string());
+                } else {
+                    out.push_str(&events[num_start..i]);
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        let ch_start = i;
+        i += 1;
+        while i < bytes.len() && !events.is_char_boundary(i) {
+            i += 1;
+        }
+        out.push_str(&events[ch_start..i]);
+    }
+    out
+}
+
+/// Merge facts extracted from a secondary preprocessor arm into `base`.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn merge_branch_facts(mut base: Facts, other: Facts) -> Facts {
+    base.lines = base.lines.max(other.lines);
+    let mut seen_imports: HashSet<(u32, String, String, String, u8)> = base
+        .imports
+        .iter()
+        .map(|imp| (imp.line, imp.module.clone(), imp.name.clone(), imp.alias.clone(), imp.kind))
+        .collect();
+    for imp in other.imports {
+        let key = (imp.line, imp.module.clone(), imp.name.clone(), imp.alias.clone(), imp.kind);
+        if seen_imports.insert(key) {
+            base.imports.push(imp);
+        }
+    }
+    let mut seen_exports: HashSet<(String, u32)> = base.exports.iter().cloned().collect();
+    for exp in other.exports {
+        if seen_exports.insert(exp.clone()) {
+            base.exports.push(exp);
+        }
+    }
+    let mut seen_reexports: HashSet<(String, String)> = base.reexports.iter().cloned().collect();
+    for re in other.reexports {
+        if seen_reexports.insert(re.clone()) {
+            base.reexports.push(re);
+        }
+    }
+    // Preserve multiset multiplicities for variable type bindings across arms.
+    base.vars.extend(other.vars);
+
+    let mut sym_index: HashMap<(String, String, String, u8, u32), usize> = base
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.key.clone(), s.name.clone(), s.owner.clone(), s.kind, s.line), i))
+        .collect();
+    let mut caller_map: Vec<u32> = Vec::with_capacity(other.symbols.len());
+    for sym in other.symbols {
+        let key = (sym.key.clone(), sym.name.clone(), sym.owner.clone(), sym.kind, sym.line);
+        let matched = sym_index.get(&key).copied().or_else(|| {
+            base.symbols.iter().position(|s| {
+                s.key == sym.key
+                    && s.name == sym.name
+                    && s.owner == sym.owner
+                    && s.kind == sym.kind
+                    && (s.end_line == sym.end_line || (s.line <= sym.end_line && sym.line <= s.end_line))
+            })
+        });
+        if let Some(idx) = matched {
+            caller_map.push(idx as u32);
+            let target = &mut base.symbols[idx];
