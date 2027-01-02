@@ -111,7 +111,7 @@ impl<S: ImportSource> Resolver<'_, S> {
     /// The class that the code of `symbol` is in. A closure in a PHP method has
     /// no owner.
     pub(super) fn class_around<'a>(symbol: &'a Symbol, facts: &'a Facts) -> &'a str {
-        if !symbol.owner.is_empty() || symbol.key.is_empty() || facts.tag != "PHP" {
+        if !symbol.owner.is_empty() || symbol.key.is_empty() || !matches!(facts.tag.as_str(), "PHP" | "SWIFT") {
             return &symbol.owner;
         }
         let around = |class: &&Symbol| class.kind == KIND_CLASS && class.line <= symbol.line && symbol.end_line <= class.end_line;

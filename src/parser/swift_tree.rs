@@ -265,7 +265,16 @@ pub(crate) fn routine(name: &[u8], params: Vec<Expr>, result: Option<&[u8]>, cod
     let (body, alone) = code.and_then(|code| code.read(line, end)).unwrap_or_default();
     let nothing = result.is_none_or(|result| matches!(result.trim_ascii_end(), [.., b'V', b'o', b'i', b'd'] | [.., b'(', b')']));
     let silent = !alone || nothing && name != b"subscript";
-    Node::Routine(Box::new(Routine { name: Some(text(bare(name))), params, body, silent }))
+    let fn_name = text(bare(name));
+    let ret = result.and_then(path_of).filter(|ret| !matches!(ret.as_str(), "Void" | "Never"));
+    let func = Node::Routine(Box::new(Routine { name: Some(fn_name.clone()), params, body, silent }));
+    if let Some(ret) = ret {
+        if !fn_name.is_empty() {
+            let decl = Expr::new(Node::Declared(Some(Box::new(Expr::new(Node::Name(ret), line, line))), format!("returns {fn_name}")), line, line);
+            return Node::Body(vec![decl, Expr::new(func, line, end)]);
+        }
+    }
+    func
 }
 
 /// `name = value { ... }` after `let` or `var`: what it holds, and the function
