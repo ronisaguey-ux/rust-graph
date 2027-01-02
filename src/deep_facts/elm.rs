@@ -21,55 +21,86 @@ impl Walker<'_> {
 
     /// The lines of a block, without what separates or encloses them.
     fn elm_lines(&self, id: u32, depth: u32) -> Vec<Expr> {
-        let lines = self.children(id).into_iter().filter(|part| self.node(*part).first_child != NONE);
-        lines.map(|part| self.elm_declaration(part, depth)).collect()
+        let mut out = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.node(child).first_child != NONE {
+                out.push(self.elm_declaration(child, depth));
+            }
+            child = self.node(child).next_sibling;
+        }
+        out
     }
 
-    fn elm_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
-        parts.iter().copied().find(|part| self.kind(*part) == kind)
+    /// The first expression child of `id`.
+    fn elm_value(&self, id: u32, depth: u32) -> Option<Expr> {
+        self.child_of_kind(id, "expression").map(|value| self.elm_expression(value, depth))
     }
 
-    /// The first expression among `parts`.
-    fn elm_value(&self, parts: &[u32], depth: u32) -> Option<Expr> {
-        self.elm_find(parts, "expression").map(|value| self.elm_expression(value, depth))
-    }
-
-    /// The bracket after the `exposing` among `parts`.
-    fn elm_exposing(&self, parts: &[u32], depth: u32) -> Option<Expr> {
-        let exposing = self.elm_find(parts, "exposing")?;
+    /// The bracket after the `exposing` child of `id`.
+    fn elm_exposing(&self, id: u32, depth: u32) -> Option<Expr> {
+        let exposing = self.child_of_kind(id, "exposing")?;
         self.child_of_kind(exposing, "group").map(|names| self.elm_bracket(names, depth))
     }
 
+    /// The expression inside the `assigned` child of `id`.
+    fn elm_assigned(&self, id: u32, depth: u32) -> Option<Expr> {
+        let assigned = self.child_of_kind(id, "assigned")?;
+        self.child_of_kind(assigned, "expression").map(|value| self.elm_expression(value, depth))
+    }
+
     fn elm_declaration(&self, id: u32, depth: u32) -> Expr {
-        let (parts, line, end) = (self.children(id), self.line(id), self.end_line(id));
-        let assigned = || {
-            let node = self.elm_find(&parts, "assigned")?;
-            self.child_of_kind(node, "expression").map(|value| self.elm_expression(value, depth))
-        };
+        let (line, end) = (self.line(id), self.end_line(id));
         let node = match self.kind(id) {
-            "module_header" => module(self.elm_exposing(&parts, depth)),
+            "module_header" => module(self.elm_exposing(id, depth)),
             "import_declaration" => {
-                let names = parts.iter().filter(|part| self.kind(**part) == "constructor");
-                let mut names = names.map(|part| String::from_utf8_lossy(self.text(*part)).into_owned());
-                let of = names.next().unwrap_or_default();
-                import(of, names.next(), self.elm_exposing(&parts, depth))
+                let mut of = String::new();
+                let mut alias = None;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if self.kind(child) == "constructor" {
+                        let text = String::from_utf8_lossy(self.text(child)).into_owned();
+                        if of.is_empty() {
+                            of = text;
+                        } else if alias.is_none() {
+                            alias = Some(text);
+                            break;
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                import(of, alias, self.elm_exposing(id, depth))
             }
             "type_declaration" => {
-                let types = parts.iter().filter(|part| self.kind(**part) == "type_expression");
-                let mut types = types.map(|part| self.elm_expression(*part, depth));
-                let head = types.next().unwrap_or_else(|| Expr::nothing(line, line));
+                let alias = self.child_of_kind(id, "alias").is_some();
+                let mut head = None;
+                let mut made = Vec::new();
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if self.kind(child) == "type_expression" {
+                        if head.is_none() {
+                            head = Some(self.elm_expression(child, depth));
+                            if alias {
+                                break;
+                            }
+                        } else {
+                            made.push(self.elm_expression(child, depth));
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                let head = head.unwrap_or_else(|| Expr::nothing(line, line));
                 // `type alias A = B` is a name for what is there.
-                let made: Vec<Expr> = if self.elm_find(&parts, "alias").is_some() { Vec::new() } else { types.collect() };
                 return Expr::data(&head, &made, &[], line, end);
             }
-            "port_declaration" => return Expr::foreign(self.elm_value(&parts, depth).into_iter().collect(), line, end),
+            "port_declaration" => return Expr::foreign(self.elm_value(id, depth).into_iter().collect(), line, end),
             "infix_declaration" => {
-                let head = self.elm_find(&parts, "group").map(|head| self.elm_bracket(head, depth));
-                return equation(head, false, assigned(), line, end);
+                let head = self.child_of_kind(id, "group").map(|head| self.elm_bracket(head, depth));
+                return equation(head, false, self.elm_assigned(id, depth), line, end);
             }
             "equation" => {
-                let typed = self.elm_find(&parts, "type_annotation").is_some();
-                return equation(self.elm_value(&parts, depth), typed, assigned(), line, end);
+                let typed = self.child_of_kind(id, "type_annotation").is_some();
+                return equation(self.elm_value(id, depth), typed, self.elm_assigned(id, depth), line, end);
             }
             _ => Node::Constant,
         };
@@ -82,15 +113,17 @@ impl Walker<'_> {
         if depth >= MAX_DEPTH {
             return Expr::nothing(line, line);
         }
-        let pieces = self.children(id).into_iter().map(|part| self.elm_piece(part, depth + 1)).collect();
+        let mut pieces = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            pieces.push(self.elm_piece(child, depth + 1));
+            child = self.node(child).next_sibling;
+        }
         expression(pieces, line, end)
     }
 
     fn elm_piece(&self, id: u32, depth: u32) -> Piece {
-        let (parts, line) = (self.children(id), self.line(id));
-        let values = parts.iter().filter(|part| self.kind(**part) == "expression");
-        let mut values = values.map(|part| self.elm_expression(*part, depth));
-        let mut value = || Box::new(values.next().unwrap_or_else(|| Expr::nothing(line, line)));
+        let line = self.line(id);
         let node = match self.kind(id) {
             "variable" | "constructor" => return Piece::Value(Expr::name(self.text(id), line)),
             "operator" => return Piece::Value(Expr::operator(self.text(id), line)),
@@ -98,25 +131,65 @@ impl Walker<'_> {
             "minus" | "->" => return Piece::Other,
             "field" => return Piece::Field,
             "alias_pattern" => {
-                let name = self.elm_find(&parts, "variable");
+                let name = self.child_of_kind(id, "variable");
                 return name.map_or(Piece::Other, |name| Piece::As(Expr::name(self.text(name), self.line(name))));
             }
-            "lambda_expression" => Node::Lambda(value(), value()),
+            "lambda_expression" => {
+                let mut first = None;
+                let mut second = None;
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if self.kind(child) == "expression" {
+                        if first.is_none() {
+                            first = Some(self.elm_expression(child, depth));
+                        } else {
+                            second = Some(self.elm_expression(child, depth));
+                            break;
+                        }
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                let params = Box::new(first.unwrap_or_else(|| Expr::nothing(line, line)));
+                let body = Box::new(second.unwrap_or_else(|| Expr::nothing(line, line)));
+                Node::Lambda(params, body)
+            }
             "let_expression" => {
-                let items = self.elm_find(&parts, "declarations").map_or_else(Vec::new, |lines| self.elm_lines(lines, depth));
-                Node::Let(items, Some(value()))
+                let items = self.child_of_kind(id, "declarations").map_or_else(Vec::new, |lines| self.elm_lines(lines, depth));
+                let body = Box::new(self.elm_value(id, depth).unwrap_or_else(|| Expr::nothing(line, line)));
+                Node::Let(items, Some(body))
             }
             "if_expression" => {
-                let mut arms = Vec::new();
-                for _ in parts.iter().filter(|part| self.kind(**part) == "then") {
+                let mut thens = 0usize;
+                let mut exprs = Vec::new();
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    match self.kind(child) {
+                        "then" => thens += 1,
+                        "expression" => exprs.push(self.elm_expression(child, depth)),
+                        _ => {}
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                let mut values = exprs.into_iter();
+                let mut arms = Vec::with_capacity(thens);
+                for _ in 0..thens {
                     arms.extend(values.next().zip(values.next()));
                 }
                 branches(arms, values.next())
             }
             "case_expression" => {
-                let lines = self.elm_find(&parts, "alternatives").map_or_else(Vec::new, |lines| self.children(lines));
-                let lines = lines.into_iter().filter(|line| self.kind(*line) == "alternative");
-                Node::Case(value(), lines.map(|line| self.elm_alternative(line, depth)).collect())
+                let of = Box::new(self.elm_value(id, depth).unwrap_or_else(|| Expr::nothing(line, line)));
+                let mut alts = Vec::new();
+                if let Some(lines) = self.child_of_kind(id, "alternatives") {
+                    let mut child = self.node(lines).first_child;
+                    while child != NONE {
+                        if self.kind(child) == "alternative" {
+                            alts.push(self.elm_alternative(child, depth));
+                        }
+                        child = self.node(child).next_sibling;
+                    }
+                }
+                Node::Case(of, alts)
             }
             _ => Node::Constant,
         };
@@ -124,23 +197,39 @@ impl Walker<'_> {
     }
 
     fn elm_alternative(&self, id: u32, depth: u32) -> Clause {
-        let parts = self.children(id).into_iter().filter(|part| self.kind(*part) == "expression");
-        let mut values = parts.map(|part| self.elm_expression(part, depth));
-        let head = values.next().unwrap_or_else(|| Expr::nothing(self.line(id), self.line(id)));
-        alternative(head, values.next())
+        let mut head = None;
+        let mut body = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.kind(child) == "expression" {
+                if head.is_none() {
+                    head = Some(self.elm_expression(child, depth));
+                } else {
+                    body = Some(self.elm_expression(child, depth));
+                    break;
+                }
+            }
+            child = self.node(child).next_sibling;
+        }
+        let head = head.unwrap_or_else(|| Expr::nothing(self.line(id), self.line(id)));
+        alternative(head, body)
     }
 
     /// `(...)`, `[...]`, `{...}`
     fn elm_bracket(&self, id: u32, depth: u32) -> Expr {
         let line = self.line(id);
-        let item = |part: u32| match self.kind(part) {
-            "expression" => Item::Value(self.elm_expression(part, depth)),
-            "," => Item::Comma,
-            "|" => Item::Bar,
-            ".." => Item::All(self.line(part)),
-            _ => Item::Other,
-        };
-        let items = self.children(id).into_iter().map(item).collect();
+        let mut items = Vec::new();
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            items.push(match self.kind(child) {
+                "expression" => Item::Value(self.elm_expression(child, depth)),
+                "," => Item::Comma,
+                "|" => Item::Bar,
+                ".." => Item::All(self.line(child)),
+                _ => Item::Other,
+            });
+            child = self.node(child).next_sibling;
+        }
         let node = if self.kind(id) == "record" { record(items, line) } else { group(items) };
         Expr::new(node, line, self.end_line(id))
     }
