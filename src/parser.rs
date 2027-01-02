@@ -1613,6 +1613,9 @@ impl<'a> Parser<'a> {
     /// Whether a C++ declaration gives a name its value. `= default`, `= delete`
     /// and the `= 0` of a pure virtual function give none.
     fn cpp_initialises(&self) -> bool {
+        if self.cpp_designated_brace_init(&self.stmt).is_some() {
+            return true;
+        }
         let Some(equal) = self.top_level_assign(&self.stmt) else { return false };
         match &self.stmt[equal + 1..] {
             [value] if value.kind == Kind::Ident => !matches!(self.raw(value), b"default" | b"delete"),
@@ -3078,19 +3081,27 @@ impl<'a> Parser<'a> {
         if self.lang.tag == "KT" {
             return false;
         }
-        if self.peek_word(0).kind != Kind::Ident {
+        let first = self.peek_word(0);
+        // C/C++ designated initialiser: `T x{ .field = val, ... }`.
+        // A leading `.ident =` inside `{ ... }` is never a statement block.
+        if matches!(self.lang.tag, "C" | "CPP" | "OBJC") && self.is_op(&first, b".") {
+            let second = self.peek_word(1);
+            let third = self.peek_word(2);
+            if second.kind == Kind::Ident && self.is_op(&third, b"=") {
+                return !self.statements_ahead();
+            }
+        }
+        if first.kind != Kind::Ident {
             return false;
         }
         // `if name == nil { return }`, `for { break }`: the word behind the brace
         // opens a statement, and Go has no shorthand field, so a bare word there
         // is never a key. Read as one, the brace was a value and the statement
         // behind it merged into the condition.
-        if self.lang.tag == "GO" {
-            let token = self.peek_word(0);
-            let word = self.text(&token);
-            if GO_STATEMENT_OPENERS.contains(&word.as_str()) {
-                return false;
-            }
+        if self.lang.tag == "GO"
+            && std::str::from_utf8(self.raw(&first)).is_ok_and(|word| GO_STATEMENT_OPENERS.contains(&word))
+        {
+            return false;
         }
         // `let B {\n ref a,\n ref mut c,\n } = *b;`: in a Rust pattern `ref`
         // and `mut` are binding modes in front of a shorthand field, so the
@@ -9120,6 +9131,8 @@ impl<'a> Parser<'a> {
                 self.note_class(targets, value);
             }
             self.assignment(targets, value, line, augmented);
+        } else if let Some(open) = self.cpp_designated_brace_init(stmt) {
+            self.assignment(&stmt[..open], &stmt[open..], stmt[open - 1].line, false);
         } else if !(self.lang.tag == "JAVA" && self.java_declares_only(stmt))
             && !(self.lang.tag == "KT" && self.kotlin_declares_only(stmt))
             && !(self.lang.tag == "CS" && self.cs_declares_only(stmt))
@@ -9147,6 +9160,72 @@ impl<'a> Parser<'a> {
             }
             self.expression_event("x", expr);
         }
+    }
+
+    /// C++ direct-list-initialised declaration with designated initialisers:
+    /// `inline constexpr __fields __fields_bool{.__type_ = true};` or
+    /// `__format_spec::__parser<_CharT> __parser_{.__alignment_ = ...};`.
+    /// Returns the index of the opening `{` so `statement()` emits an
+    /// assignment targeting the declared variable instead of a bare expression.
+    fn cpp_designated_brace_init(&self, stmt: &[Token]) -> Option<usize> {
+        if self.lang.tag != "CPP" || stmt.len() < 7 {
+            return None;
+        }
+        if !stmt.last().is_some_and(|token| self.is_op(token, b"}")) {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut open = None;
+        for index in (0..stmt.len()).rev() {
+            if stmt[index].kind != Kind::Op {
+                continue;
+            }
+            match self.raw(&stmt[index]) {
+                b"}" => depth += 1,
+                b"{" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let open = open?;
+        if open < 2 || open + 4 >= stmt.len() {
+            return None;
+        }
+        if !self.is_op(&stmt[open + 1], b".")
+            || stmt[open + 2].kind != Kind::Ident
+            || !self.is_op(&stmt[open + 3], b"=")
+        {
+            return None;
+        }
+        if stmt[open - 1].kind != Kind::Ident {
+            return None;
+        }
+        let before = &stmt[open - 2];
+        let valid_type_tail = match before.kind {
+            Kind::Ident => !matches!(
+                self.raw(before),
+                b"return"
+                    | b"co_return"
+                    | b"throw"
+                    | b"new"
+                    | b"delete"
+                    | b"case"
+                    | b"else"
+                    | b"do"
+                    | b"try"
+                    | b"sizeof"
+                    | b"alignof"
+                    | b"decltype"
+            ),
+            Kind::Op => matches!(self.raw(before), b">" | b">>" | b"*" | b"&" | b"&&"),
+            _ => false,
+        };
+        valid_type_tail.then_some(open)
     }
 
     /// A Java member that declares and assigns nothing: a signature with no
@@ -10571,7 +10650,7 @@ impl<'a> Parser<'a> {
         // names the CST never writes — and in TypeScript the type's own words
         // (`any`) became the statement's target list.
         let trimmed: Vec<Token>;
-        /// The declarator list of a C declaration, when the statement is one.
+        // The declarator list of a C declaration, when the statement is one.
         let c_split: Vec<Token>;
         // A C declaration's comma-separated declarators are separate bindings:
         // `int l, o, m=0;` initialises `m` alone, and the initialiser belongs to
@@ -10688,14 +10767,16 @@ impl<'a> Parser<'a> {
             }
             return;
         }
-        let mut text = format!("[\"a\",{line},[");
+        use std::fmt::Write as _;
+        let mut text = String::with_capacity(20 + expr.len() + names.len() * 12);
+        let _ = write!(text, "[\"a\",{line},[");
         for (index, name) in names.iter().enumerate() {
             if index > 0 {
                 text.push(',');
             }
             push_string(&mut text, name);
         }
-        text.push_str(&format!("],{expr},{}]", u8::from(weak)));
+        let _ = write!(text, "],{expr},{}]", u8::from(weak));
         self.event(&text);
     }
 }
@@ -10711,6 +10792,27 @@ mod brace_context_tests {
         let go_facts = parse(go_src, lang);
         let f_sym = go_facts.symbols.iter().find(|sym| sym.key == "f").expect("f symbol");
         assert!(f_sym.events.starts_with("[\"r\",3,") && !f_sym.events.contains("[\"x\","), "expected 1 return event in f, got {:?}", f_sym.events);
+    }
+
+    #[test]
+    fn cpp_designated_brace_init_targets_declarator() {
+        let cpp_src = br#"
+struct Fields { bool a; bool b; };
+inline constexpr Fields kFlags{
+    .a = true,
+    .b = false,
+};
+template <class T>
+struct Formatter {
+    Parser<T> parser_{.alignment = Align::Right};
+};
+"#;
+        let lang = crate::langs::by_content("hpp", cpp_src).unwrap();
+        let facts = parse(cpp_src, lang);
+        let events: String = facts.symbols.iter().map(|s| s.events.as_str()).collect();
+        assert!(events.contains(r#"["a",3,["kFlags"]"#), "expected kFlags target, got {events}");
+        assert!(events.contains(r#"["a",9,["parser_"]"#), "expected parser_ target, got {events}");
+        assert!(!events.contains(r#"[".a"]"#) && !events.contains(r#"[".alignment"]"#), "designated field leaked as target: {events}");
     }
 
     #[test]

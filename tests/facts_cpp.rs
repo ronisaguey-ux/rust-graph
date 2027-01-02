@@ -450,3 +450,40 @@ int use_vec(Vec2 v, Vec2 w) {
         assert!(deep.contains(fact), "--deep missing {fact} in:\n{deep}");
     }
 }
+
+/// C++20 direct-list-initialisation with designated initialisers (`T x{ .f = v };`)
+/// binds the declared variable rather than treating `.f = v` as a block statement,
+/// so both readers agree with zero fallbacks.
+#[test]
+fn cpp_designated_brace_initialiser_agrees_between_readers() {
+    let body = r##"namespace spec {
+struct Fields {
+    bool sign;
+    bool locale;
+};
+
+inline constexpr Fields kBool{.locale = true, .sign = false};
+inline constexpr Fields kIntegral{
+    .sign   = true,
+    .locale = true,
+};
+
+enum class Align { Left, Right };
+
+template <class CharT>
+struct Parser {
+    Align alignment;
+};
+
+template <class CharT>
+struct Formatter {
+    Parser<CharT> parser_{.alignment = Align::Right};
+};
+}
+"##;
+    let audited = build("designated_init.hpp", body, None);
+    assert!(
+        audited.contains(r#""fallbacks":0"#),
+        "designated_init.hpp fell back:\n{audited}"
+    );
+}
