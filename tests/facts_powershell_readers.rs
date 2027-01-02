@@ -246,3 +246,69 @@ hidden-it
     ];
     all("module_class_and_aliases", &files, &facts, &[r#"["wscript.shell""#]);
 }
+
+#[test]
+fn typed_arrays_and_generic_collections_resolve_element_calls() {
+    let body = r##"class Item {
+  [string]Run() { return "ok" }
+}
+class Other {
+  [string]Run() { return "other" }
+}
+class Holder {
+  [Item[]]$items
+  [System.Collections.Generic.List[Item]]$list
+  [void]Walk() {
+    foreach ($it in $this.items) { $it.Run() }
+    foreach ($el in $this.list) { $el.Run() }
+    $first = $this.items[0]
+    $copy = $first
+    $copy.Run()
+  }
+}
+function Invoke-Items([Item[]]$argItems) {
+  foreach ($a in $argItems) { $a.Run() }
+  $made = [System.Collections.Generic.List[Item]]::new()
+  foreach ($m in $made) { $m.Run() }
+  $conflict = [Item]::new()
+  $conflict = [Other]::new()
+  $conflict.Run()
+}
+"##;
+    let facts = [
+        r#"["it.run",11,"a.ps1:item.run""#,
+        r#"["el.run",12,"a.ps1:item.run""#,
+        r#"["copy.run",15,"a.ps1:item.run""#,
+        r#"["a.run",19,"a.ps1:item.run""#,
+        r#"["m.run",21,"a.ps1:item.run""#,
+        r#"["conflict.run",24,null,null,0]"#,
+    ];
+    both("typed_collections", body, &facts, &[]);
+}
+
+#[test]
+fn export_modulemember_abbreviations_and_import_module_parameters() {
+    let body = r##"Import-Module -Na "$PSScriptRoot/Lib/Alpha.psm1" -AsCustomObject
+Import-Module -FullyQualifiedName "$PSScriptRoot/Lib/Beta.psm1"
+Get-Alpha
+Hidden-Alpha
+Get-Beta
+"##;
+    let files = [
+        ("a.ps1", body),
+        (
+            "Lib/Alpha.psm1",
+            "function Get-Alpha { 1 }\nfunction Hidden-Alpha { 2 }\nExport-ModuleMember -Func Get-Alpha\n",
+        ),
+        (
+            "Lib/Beta.psm1",
+            "function Get-Beta { 3 }\nExport-ModuleMember -Variable OnlyVar\n",
+        ),
+    ];
+    let facts = [
+        r#"["get-alpha",3,"Lib/Alpha.psm1:get-alpha",null,0]"#,
+        r#"["hidden-alpha",4,null,null,0]"#,
+        r#"["get-beta",5,null,null,0]"#,
+    ];
+    all("export_and_import_params", &files, &facts, &[r#"["import-module""#]);
+}

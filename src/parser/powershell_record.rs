@@ -18,6 +18,9 @@ pub(crate) struct Writer<'s, S: Sink> {
     /// The class of each name that is declared with one or holds what a
     /// constructor made: none if it is not the same in all of the file.
     types: BTreeMap<String, Option<String>>,
+    /// The element class of each typed array or generic collection variable:
+    /// none if it is not the same in all of the file.
+    elements: BTreeMap<String, Option<String>>,
     /// What `Export-ModuleMember` names, if it names all of it.
     shown: Option<HashSet<String>>,
     /// The class around what is read.
@@ -50,14 +53,22 @@ fn exported(expr: &Expr, found: &mut Option<HashSet<String>>) -> bool {
     if let Node::Call(callee, args) = &expr.node {
         if matches!(&callee.node, Node::Name(name) if name == "export-modulemember") {
             let of = args.iter().find_map(|arg| match &arg.node {
-                Node::Pair(key, value) if is_text(key, "function") => Some(&**value),
+                Node::Pair(key, value) if matches!(&key.node, Node::Text(k) if !k.is_empty() && "function".starts_with(k.as_str())) => {
+                    Some(&**value)
+                }
                 Node::Pair(..) => None,
                 _ => Some(arg),
             });
             let names = match of {
                 Some(Expr { node: Node::Merge(names), .. }) => &names[..],
                 Some(one) => std::slice::from_ref(one),
-                None => return args.iter().all(|arg| !matches!(&arg.node, Node::Pair(key, _) if matches!(key.node, Node::Constant))),
+                None => {
+                    if args.iter().any(|arg| matches!(&arg.node, Node::Pair(key, _) if matches!(key.node, Node::Constant))) {
+                        return false;
+                    }
+                    found.get_or_insert_with(HashSet::new);
+                    return true;
+                }
             };
             let texts = names.iter().filter_map(|name| match &name.node {
                 Node::Text(name) if !name.contains('*') => Some(name.to_ascii_lowercase()),
@@ -84,10 +95,25 @@ fn defined<'e>(target: &Expr, value: &'e Expr) -> Option<(String, &'e Routine)> 
     }
 }
 
+/// The element class of an array `[T[]]` or generic collection `[List[T]]`.
+fn element_of(expr: &Expr) -> Option<&str> {
+    let Node::Instance(_, items) = &expr.node else { return None };
+    match items.as_slice() {
+        [Expr { node: Node::Text(elem), .. }] if !elem.is_empty() => Some(elem.as_str()),
+        _ => None,
+    }
+}
+
 /// The class of what `[A]::new()` and `New-Object A` make.
 fn made(value: &Expr) -> Option<String> {
     let Node::Call(callee, _) = &value.node else { return None };
     matches!(callee.node, Node::Instance(..)).then(|| callee.path()).flatten()
+}
+
+/// The element class of what `[List[T]]::new()` and `New-Object List[T]` make.
+fn made_element(value: &Expr) -> Option<&str> {
+    let Node::Call(callee, _) = &value.node else { return None };
+    element_of(callee)
 }
 
 /// The path that the calls before a dot start from: `a` for `a.b().c(d)`.
@@ -130,7 +156,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         let mut shown = None;
         let known = exported(program, &mut shown);
         let shown = shown.filter(|_| known);
-        let mut writer = Writer { sink, types: BTreeMap::new(), shown, class: String::new(), ends: None, handed: None };
+        let mut writer = Writer { sink, types: BTreeMap::new(), elements: BTreeMap::new(), shown, class: String::new(), ends: None, handed: None };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
         writer.sink.facts().vars.extend(known);
@@ -138,9 +164,38 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn typed(&mut self, name: &str, class: Option<String>) {
         let Some(class) = class else { return };
-        let known = self.types.entry(name.to_string()).or_insert_with(|| Some(class.clone()));
-        if known.as_ref() != Some(&class) {
-            *known = None;
+        if let Some(known) = self.types.get_mut(name) {
+            if known.as_deref() != Some(class.as_str()) {
+                *known = None;
+            }
+        } else {
+            self.types.insert(name.to_string(), Some(class));
+        }
+    }
+
+    fn typed_element(&mut self, name: &str, class: Option<String>) {
+        let Some(class) = class else { return };
+        if let Some(known) = self.elements.get_mut(name) {
+            if known.as_deref() != Some(class.as_str()) {
+                *known = None;
+            }
+        } else {
+            self.elements.insert(name.to_string(), Some(class));
+        }
+    }
+
+    fn value_type(&self, value: &Expr) -> Option<String> {
+        match &value.node {
+            Node::Index(base, _) => base.path().and_then(|path| self.elements.get(&path)?.clone()),
+            Node::Name(_) | Node::Member(..) => value.path().and_then(|path| self.types.get(&path)?.clone()),
+            _ => None,
+        }
+    }
+
+    fn value_element(&self, value: &Expr) -> Option<String> {
+        match &value.node {
+            Node::Name(_) | Node::Member(..) => value.path().and_then(|path| self.elements.get(&path)?.clone()),
+            _ => None,
         }
     }
 
@@ -247,6 +302,11 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
+        match &expr.node {
+            Node::Constant | Node::Text(_) | Node::Case(_) => return "0".to_string(),
+            Node::Name(name) | Node::Declared(_, name) => return atom(name),
+            _ => {}
+        }
         let mut atoms = Vec::new();
         self.value(expr, &mut atoms);
         merged(atoms)
@@ -357,7 +417,9 @@ impl<'s, S: Sink> Writer<'s, S> {
                 node => node,
             };
             if let Node::Declared(of, name) = field {
-                self.typed(&format!("self.{name}"), of.as_deref().and_then(Expr::path));
+                let key = format!("self.{name}");
+                self.typed(&key, of.as_deref().and_then(Expr::path));
+                self.typed_element(&key, of.as_deref().and_then(element_of).map(str::to_string));
             }
             if !matches!(item.node, Node::Declared(..)) {
                 self.statement(item);
@@ -405,6 +467,7 @@ impl<'s, S: Sink> Writer<'s, S> {
                 continue;
             };
             self.typed(name, of.as_deref().and_then(Expr::path));
+            self.typed_element(name, of.as_deref().and_then(element_of).map(str::to_string));
             if let Some(value) = value {
                 let value = self.merge(value);
                 if value != "0" {
@@ -543,17 +606,30 @@ impl<'s, S: Sink> Writer<'s, S> {
         if let Some((name, routine)) = defined(target, value).filter(|_| !reads) {
             return self.define(name, routine, expr);
         }
-        let made = made(value);
+        let made_type = made(value);
+        let made_elem = made_element(value).map(str::to_string);
+        let value_type = self.value_type(value);
+        let value_elem = self.value_element(value);
+        let walk_elem = match (&target.node, &value.node) {
+            (Node::Merge(targets), Node::Merge(items)) if targets.len() == 1 && items.len() == 1 => {
+                items[0].path().and_then(|path| self.elements.get(&path)?.clone())
+            }
+            _ => None,
+        };
         let value = self.merge(value);
         let (mut names, mut calls, mut weak) = (Vec::new(), Vec::new(), reads);
         self.targets(target, &mut names, &mut calls, &mut weak);
         self.effect(&merged(calls), expr.line);
-        let of = match &target.node {
-            Node::Declared(Some(of), _) => of.path(),
-            _ => made.filter(|_| !weak),
+        let (of, elem) = match &target.node {
+            Node::Declared(Some(of), _) => (of.path(), element_of(of).map(str::to_string)),
+            _ if !weak => (made_type.or(walk_elem).or(value_type), made_elem.or(value_elem)),
+            _ => (None, None),
         };
         if let [name] = names.as_slice() {
-            self.typed(name, of);
+            if name != TOPIC {
+                self.typed(name, of);
+                self.typed_element(name, elem);
+            }
         }
         self.bind(&names, &value, expr.line, weak);
     }
