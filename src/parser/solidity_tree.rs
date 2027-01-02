@@ -22,17 +22,104 @@ fn parts(text: &[u8]) -> Vec<(Sort, &[u8])> {
 }
 
 fn joined(parts: &[(Sort, &[u8])]) -> String {
-    parts.iter().map(|(_, text)| String::from_utf8_lossy(text)).collect()
+    let cap: usize = parts.iter().map(|(_, text)| text.len()).sum();
+    let mut out = String::with_capacity(cap);
+    for (_, text) in parts {
+        out.push_str(&String::from_utf8_lossy(text));
+    }
+    out
 }
 
-/// `of name`: the type of a name is the path it is written as. An array, a
-/// `mapping`, a function and a basic type have none.
+/// Extracts the named contract, interface, struct, or UDVT type from a Solidity
+/// type slice without allocating a token vector:
+/// - `IEntryPoint` -> `Some("IEntryPoint")`
+/// - `Checkpoints.Trace160` -> `Some("Checkpoints.Trace160")`
+/// - `mapping(address delegator => Checkpoints.Trace160)` -> `Some("Checkpoints.Trace160")`
+/// - `Oracle.Observation[65535]` -> `Some("Oracle.Observation")`
+/// - basic types (`uint256`, `address`, `bytes`, ...) and `function(...)` -> `None`
+fn solidity_type(of: &[u8]) -> Option<String> {
+    let mut start = 0usize;
+    let mut first_word: Option<&[u8]> = None;
+    let mut after_arrow: Option<usize> = None;
+    while start < of.len() {
+        let tok_start = start;
+        let Raw { sort, end, .. } = next(of, start);
+        start = end;
+        if matches!(sort, Sort::Blank | Sort::Comment) {
+            continue;
+        }
+        let tok = &of[tok_start..end];
+        if first_word.is_none() {
+            first_word = Some(tok);
+            if tok == b"function" {
+                return None;
+            }
+            if tok != b"mapping" {
+                break;
+            }
+        } else if tok == b"=>" {
+            after_arrow = Some(end);
+        }
+    }
+    let mut pos = after_arrow.unwrap_or(0);
+    let mut first: Option<&[u8]> = None;
+    let mut out = String::new();
+    let mut expect_dot = false;
+    while pos < of.len() {
+        let tok_start = pos;
+        let Raw { sort, end, .. } = next(of, pos);
+        pos = end;
+        if matches!(sort, Sort::Blank | Sort::Comment) {
+            continue;
+        }
+        let tok = &of[tok_start..end];
+        if !expect_dot {
+            if sort != Sort::Word || tok == b"function" {
+                break;
+            }
+            match first {
+                None => first = Some(tok),
+                Some(head) => {
+                    if out.is_empty() {
+                        out.push_str(&String::from_utf8_lossy(head));
+                    }
+                    out.push('.');
+                    out.push_str(&String::from_utf8_lossy(tok));
+                }
+            }
+            expect_dot = true;
+        } else if tok == b"." {
+            expect_dot = false;
+        } else {
+            break;
+        }
+    }
+    if !out.is_empty() {
+        return Some(out);
+    }
+    let head = first?;
+    if head.first().is_some_and(u8::is_ascii_lowercase) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(head).into_owned())
+}
+
+/// `of name`: the type of a name is the path it is written as, including the
+/// value type of a `mapping` and the element type of an array. Unnamed return
+/// parameters keep their type with an empty name so `Signature::define` can
+/// record the function's return type.
 pub(crate) fn declaration(of: &[u8], name: Option<&[u8]>, line: u32, at: u32) -> Expr {
-    let Some(name) = name else { return Expr::nothing(line, at) };
-    let path = joined(&parts(of));
-    let basic = path.starts_with(char::is_lowercase) && !path.contains('.');
-    let of = if basic || path.contains(['[', '(']) { Node::Constant } else { Node::Name(path) };
-    Expr::typed(Expr::new(of, line, line), name, at)
+    let extracted = solidity_type(of);
+    match name {
+        Some(name) => {
+            let node = extracted.map_or(Node::Constant, Node::Name);
+            Expr::typed(Expr::new(node, line, line), name, at)
+        }
+        None => match extracted {
+            Some(path) => Expr::typed(Expr::new(Node::Name(path), line, line), b"", at),
+            None => Expr::nothing(line, at),
+        },
+    }
 }
 
 /// `import "a"`, `import "a" as b`, `import * as b from "a"`,
@@ -71,7 +158,13 @@ pub(crate) fn using(text: &[u8], line: u32) -> Node {
         let kept = side.iter().filter(|(_, word)| !matches!(*word, b"using" | b"{" | b"}" | b"global"));
         kept.copied().collect::<Vec<(Sort, &[u8])>>()
     });
-    let (used, of) = (sides.next().unwrap_or_default(), joined(&sides.next().unwrap_or_default()));
+    let used = sides.next().unwrap_or_default();
+    let raw_of = joined(&sides.next().unwrap_or_default());
+    let of = if raw_of.starts_with("mapping") || raw_of.contains('[') {
+        solidity_type(raw_of.as_bytes()).unwrap_or(raw_of)
+    } else {
+        raw_of
+    };
     let paths = used.split(|(_, word)| *word == b",").map(|path| joined(path.split(|(_, word)| *word == b"as").next().unwrap_or_default()));
     let declared = paths.filter(|path| !path.is_empty()).map(|path| {
         let name = format!("using {path} for {of}");
@@ -143,11 +236,25 @@ impl Signature {
         let name = name.map_or("fallback".into(), String::from_utf8_lossy).into_owned();
         let mut results = Vec::new();
         self.results.iter().for_each(|result| result.names(&mut results));
+        results.retain(|name| !name.is_empty());
+        let return_type = if self.results.len() == 1 {
+            match &self.results[0].node {
+                Node::Declared(Some(of), _) => of.path().map(|path| Expr::typed(Expr::new(Node::Name(path), line, line), b"return", line)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let runs = |modifier: Expr| match modifier.node {
             Node::Call(..) => modifier,
             _ => Expr { end: modifier.end, ..call(modifier, Vec::new(), line) },
         };
-        let mut found: Vec<Expr> = self.results.into_iter().chain(self.around.into_iter().map(runs)).collect();
+        let mut found: Vec<Expr> = self
+            .results
+            .into_iter()
+            .chain(return_type)
+            .chain(self.around.into_iter().map(runs))
+            .collect();
         let returned = match body.as_ref().map(|body| &body.node) {
             Some(Node::Body(items)) => matches!(items.last(), Some(Expr { node: Node::Return(_), .. })),
             _ => true,

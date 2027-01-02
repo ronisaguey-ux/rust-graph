@@ -487,6 +487,8 @@ pub struct Resolver<'a, S: ImportSource> {
     proto_bases: Option<(u32, HashMap<String, Vec<String>>)>,
     /// Per file, last-written `(var -> class)` map from `facts.vars`.
     var_types: Option<(u32, usize, HashMap<String, String>)>,
+    /// Per Solidity file, cached `(library_or_fn, target_type)` pairs from `using ... for ...`.
+    sol_usings: Option<(u32, usize, Rc<Vec<(String, String)>>)>,
     /// Per file, named/module import indices keyed by first alias segment, plus star import indices.
     import_index: Option<(u32, usize, HashMap<String, Vec<usize>>, Vec<usize>)>,
     /// Per file, names that its Haskell imports leave out, by import line, module and alias.
@@ -662,6 +664,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             assigned_targets: HashMap::new(),
             proto_bases: None,
             var_types: None,
+            sol_usings: None,
             import_index: None,
             hidden_imports: None,
             vb_import_types: None,
@@ -3209,7 +3212,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
 
     fn method_of_class(&mut self, file: u32, facts: &Facts, class: &str, name: &str) -> Option<(Row, &'static str)> {
         if facts.tag == "SOL" {
-            let (owner, class) = self.nameable(file, class)?;
+            let leaf = class.rsplit('.').next().unwrap_or(class);
+            let (owner, class) = self
+                .nameable(file, class)
+                .or_else(|| (leaf != class).then(|| self.nameable(file, leaf)).flatten())?;
             return self.method(owner, &class, name, 0).map(|row| (row, "typed-variable"));
         }
         if self.index.class_in(file, hash(class)) {
@@ -3411,6 +3417,32 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         scope: Scope,
         depth: usize,
     ) -> Option<(u32, String)> {
+        if self.index.families[row.file as usize] == family("SOL") {
+            let (owner, name) = self.row_parts(row)?;
+            let ret_key = if owner.is_empty() {
+                format!("returns {name}")
+            } else {
+                format!("returns {owner}.{name}")
+            };
+            let ret_type = if row.file == file {
+                self.type_of(file, facts, &ret_key)
+            } else {
+                self.source.vars_of(row.file).iter().find(|(v, _)| *v == ret_key).map(|(_, c)| c.clone())
+            };
+            if let Some(ret_type) = ret_type {
+                if let Some((type_file, type_class)) = self.nameable(row.file, &ret_type) {
+                    return Some((type_file, type_class));
+                }
+                if let Some((prefix, leaf)) = ret_type.split_once('.') {
+                    if let Some((lib_file, _)) = self.nameable(row.file, prefix) {
+                        return Some((lib_file, ret_type));
+                    }
+                    if let Some((type_file, type_class)) = self.nameable(row.file, leaf) {
+                        return Some((type_file, type_class));
+                    }
+                }
+            }
+        }
         // The body is only readable in the file being resolved; a function in
         // another file needs that file's facts, which this pass does not hold.
         if row.file != file {
@@ -3566,12 +3598,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if let Some(name) = path.strip_prefix('.') {
             if !name.is_empty() && !name.contains('.') {
                 let receiver = self.receiver_call(file, symbol, position);
+                let mut sol_receiver_class: Option<String> = None;
                 if let Some(receiver) = receiver {
                     if let Some((class_file, class, strategy)) =
                         self.call_class(symbol, receiver as usize, file, facts, scope, 0)
                     {
                         if let Some(row) = self.method(class_file, &class, name, 0) {
                             return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy, constructor: false });
+                        }
+                        if facts.tag == "SOL" {
+                            sol_receiver_class = Some(class);
                         }
                     }
                 }
@@ -3584,7 +3620,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     }
                 }
                 if facts.tag == "SOL" {
-                    return self.attached(file, facts, None, name);
+                    return self.attached(file, facts, sol_receiver_class.as_deref(), name);
                 }
                 // `.active` in a switch over an enum has no receiver to hang on:
                 // the member name alone is the reference, and a unique member
@@ -3627,6 +3663,25 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
                 None => Outcome::Bound(bound),
             },
+            Outcome::Unknown | Outcome::Ambiguous if facts.tag == "SOL" && symbol.kind == KIND_FUNCTION => {
+                if let Some((var, member)) = path.split_once('.') {
+                    if !member.contains('.') && var != "super" && var != "abi" {
+                        let fn_key = if symbol.owner.is_empty() {
+                            symbol.name.clone()
+                        } else {
+                            format!("{}.{}", symbol.owner, symbol.name)
+                        };
+                        let scoped = format!("local {fn_key} {var}");
+                        if let Some(of) = self.type_of(file, facts, &scoped) {
+                            if let Some((row, strategy)) = self.method_of_class(file, facts, &of, member) {
+                                return Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy, constructor: false });
+                            }
+                            return self.attached(file, facts, Some(&of), member);
+                        }
+                    }
+                }
+                outcome
+            }
             other => other,
         }
     }
@@ -3864,6 +3919,10 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     /// stands in and its name there. An import without names hands on all that
     /// its file can name, also what that one has imported.
     fn nameable(&mut self, file: u32, name: &str) -> Option<(u32, String)> {
+        let h = hash(name);
+        if self.index.class_in(file, h) || self.index.top_level(file, h).is_some() {
+            return Some((file, name.to_string()));
+        }
         let mut queue = VecDeque::from([(file, name.to_string())]);
         let mut seen = HashSet::new();
         while let Some((file, name)) = queue.pop_front() {
@@ -3944,12 +4003,30 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     /// several only one for the type `class` of what stands before the dot is
     /// meant.
     fn attached(&mut self, file: u32, facts: &Facts, class: Option<&str>, name: &str) -> Outcome {
-        let mut found: Vec<(Row, bool)> = Vec::new();
         // An array has these two of its own.
         if matches!(name, "push" | "pop") && class.is_none() {
             return Outcome::Unknown;
         }
-        for (used, of) in facts.vars.iter().filter_map(|(var, of)| Some((var.strip_prefix("using ")?.split(' ').next()?, of))) {
+        if !self
+            .sol_usings
+            .as_ref()
+            .is_some_and(|(f, len, _)| *f == file && *len == facts.vars.len())
+        {
+            let usings: Vec<(String, String)> = facts
+                .vars
+                .iter()
+                .filter_map(|(var, of)| Some((var.strip_prefix("using ")?.split(' ').next()?.to_string(), of.clone())))
+                .collect();
+            self.sol_usings = Some((file, facts.vars.len(), Rc::new(usings)));
+        }
+        let usings = match &self.sol_usings {
+            Some((_, _, list)) if !list.is_empty() => Rc::clone(list),
+            _ => return Outcome::Unknown,
+        };
+        let mut found: Vec<(Row, u8)> = Vec::new();
+        let class_leaf = class.and_then(|c| c.rsplit('.').next());
+        let class_owner = class.and_then(|c| c.split_once('.').map(|(o, _)| o));
+        for (used, of) in usings.iter() {
             let row = match self.nameable(file, used) {
                 Some((owner, used)) if used == name => self.index.top_level(owner, hash(name)),
                 Some((owner, library)) => self.index.member(owner, hash(&library), hash(name)),
@@ -3960,14 +4037,27 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 None => None,
             };
             let Some(row) = row else { continue };
-            let meant = class == Some(of.as_str());
+            let tier = if class == Some(of.as_str()) {
+                2
+            } else if (of != "*" && class_leaf.is_some() && class_leaf == of.rsplit('.').next())
+                || (of == "*" && class_owner == Some(used.as_str()))
+            {
+                1
+            } else {
+                0
+            };
             match found.iter_mut().find(|(seen, _)| seen.file == row.file && seen.owner == row.owner) {
-                Some((_, known)) => *known |= meant,
-                None => found.push((row, meant)),
+                Some((_, best)) => *best = (*best).max(tier),
+                None => found.push((row, tier)),
             }
         }
         if found.len() > 1 {
-            found.retain(|(_, meant)| *meant);
+            let best = found.iter().map(|(_, t)| *t).max().unwrap_or(0);
+            if best > 0 {
+                found.retain(|(_, t)| *t == best);
+            } else {
+                found.clear();
+            }
         }
         match found[..] {
             [(row, _)] => Outcome::Bound(Bound { row, tag: Tag::Inferred, strategy: "using-for", constructor: false }),
@@ -4364,8 +4454,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 // parameter name in library functions, so `self.f()` may call
                 // a `using ... for ...` attached function.
                 if facts.tag == "SOL" {
-                    let var_class = facts.vars.iter().find(|(var, _)| var == "self").map(|(_, class)| class.as_str());
-                    return self.attached(file, facts, var_class, parts[1]);
+                    let var_class = self.type_of(file, facts, "self");
+                    return self.attached(file, facts, var_class.as_deref(), parts[1]);
                 }
                 return Outcome::Unknown;
             }
@@ -4391,10 +4481,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
             if facts.tag == "SOL" && parts.len() > 1 {
-                let var_class = (parts.len() == 2)
-                    .then(|| facts.vars.iter().find(|(var, _)| var == "self").map(|(_, class)| class.as_str()))
-                    .flatten();
-                return self.attached(file, facts, var_class, parts[parts.len() - 1]);
+                let var_class = (parts.len() == 2).then(|| self.type_of(file, facts, "self")).flatten();
+                return self.attached(file, facts, var_class.as_deref(), parts[parts.len() - 1]);
             }
             return Outcome::Unknown;
         }
@@ -4720,8 +4808,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             }
         }
         if parts.len() > 1 && facts.tag == "SOL" && parts[0] != "abi" {
-            let class = facts.vars.iter().find(|(var, _)| parts.len() == 2 && var == parts[0]).map(|(_, class)| class.as_str());
-            return self.attached(file, facts, class, parts[parts.len() - 1]);
+            let class = (parts.len() == 2).then(|| self.type_of(file, facts, parts[0])).flatten();
+            return self.attached(file, facts, class.as_deref(), parts[parts.len() - 1]);
         }
         if facts.tag == "ELM" {
             if let Some((row, constructor, strategy)) = self.elm_default_import(file, &parts) {
