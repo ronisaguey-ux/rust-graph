@@ -1278,3 +1278,323 @@ fn parse_clj_require_spec(
             let mut had_star = false;
             let mut k = 1;
             while k < inner.len() {
+                if let CljSex::Atom(kw, _) = inner[k] {
+                    match kw {
+                        ":as" | ":as-alias" => {
+                            if let Some(CljSex::Atom(al, _)) = inner.get(k + 1) {
+                                if !al.starts_with(':') {
+                                    alias = Some((*al).to_string());
+                                }
+                                k += 2;
+                                continue;
+                            }
+                        }
+                        ":refer" | ":refer-macros" | ":only" => {
+                            match inner.get(k + 1) {
+                                Some(CljSex::Atom(":all", l)) => {
+                                    had_star = true;
+                                    push_unique_import(imports, seen, *l, module.clone(), String::new(), String::new(), crate::facts::IMPORT_STAR);
+                                    k += 2;
+                                    continue;
+                                }
+                                Some(CljSex::Open(b'[' | b'(', _)) => {
+                                    let sub_end = skip_sex_form(inner, k + 1);
+                                    for item in &inner[k + 2..sub_end.saturating_sub(1)] {
+                                        if let CljSex::Atom(sym, l) = item {
+                                            if !sym.starts_with(':') {
+                                                had_refer = true;
+                                                push_unique_import(
+                                                    imports,
+                                                    seen,
+                                                    *l,
+                                                    module.clone(),
+                                                    (*sym).to_string(),
+                                                    (*sym).to_string(),
+                                                    crate::facts::IMPORT_MODULE,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    k = sub_end;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        ":exclude" => {
+                            if let Some(CljSex::Open(b'[' | b'(', _)) = inner.get(k + 1) {
+                                let sub_end = skip_sex_form(inner, k + 1);
+                                for item in &inner[k + 2..sub_end.saturating_sub(1)] {
+                                    if let CljSex::Atom(sym, l) = item {
+                                        if !sym.starts_with(':') {
+                                            push_unique_import(
+                                                imports,
+                                                seen,
+                                                *l,
+                                                module.clone(),
+                                                (*sym).to_string(),
+                                                String::new(),
+                                                crate::facts::IMPORT_HIDE,
+                                            );
+                                        }
+                                    }
+                                }
+                                k = sub_end;
+                                continue;
+                            }
+                        }
+                        ":rename" => {
+                            if let Some(CljSex::Open(b'{', _)) = inner.get(k + 1) {
+                                let sub_end = skip_sex_form(inner, k + 1);
+                                let pairs = &inner[k + 2..sub_end.saturating_sub(1)];
+                                let mut p = 0;
+                                while p + 1 < pairs.len() {
+                                    if let (CljSex::Atom(orig, l), CljSex::Atom(new_nm, _)) = (&pairs[p], &pairs[p + 1]) {
+                                        if !orig.starts_with(':') && !new_nm.starts_with(':') {
+                                            had_refer = true;
+                                            push_unique_import(
+                                                imports,
+                                                seen,
+                                                *l,
+                                                module.clone(),
+                                                (*orig).to_string(),
+                                                (*new_nm).to_string(),
+                                                crate::facts::IMPORT_MODULE,
+                                            );
+                                        }
+                                    }
+                                    p += 2;
+                                }
+                                k = sub_end;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                k = skip_sex_form(inner, k);
+            }
+
+            if let Some(al) = alias {
+                push_unique_import(imports, seen, ns_lno.max(open_lno), module, String::new(), al, crate::facts::IMPORT_MODULE);
+            } else if is_use && !had_refer && !had_star {
+                push_unique_import(imports, seen, ns_lno.max(open_lno), module, String::new(), String::new(), crate::facts::IMPORT_STAR);
+            } else if !had_refer && !had_star {
+                push_unique_import(imports, seen, ns_lno.max(open_lno), module.clone(), String::new(), module, crate::facts::IMPORT_MODULE);
+            }
+            end
+        }
+        _ => skip_sex_form(toks, start),
+    }
+}
+
+fn extract_clojure_imports(cleaned: &[&str], imports: &mut Vec<Import>) {
+    let mut seen: std::collections::HashSet<(String, String, String, u8)> = imports
+        .iter()
+        .map(|im| (im.module.clone(), im.name.clone(), im.alias.clone(), im.kind))
+        .collect();
+
+    for (idx, &clean) in cleaned.iter().enumerate() {
+        let tr = clean.trim();
+        let is_ns = tr == "(ns" || tr.starts_with("(ns ");
+        let is_req = tr.starts_with("(require ") || tr.starts_with("(require-macros ");
+        let is_use = tr.starts_with("(use ");
+        if !is_ns && !is_req && !is_use {
+            continue;
+        }
+        let toks = tokenize_clj_sex(cleaned, idx, if is_ns { 200 } else { 40 });
+        if toks.len() < 3 {
+            continue;
+        }
+        if is_ns {
+            // Walk top-level children of `(ns name ...clauses)`.
+            let mut k = 2; // skip `(` and `ns`
+            // Skip ns name and optional docstring / attr-map
+            if k < toks.len() {
+                k = skip_sex_form(&toks, k);
+            }
+            while k < toks.len() {
+                match toks[k] {
+                    CljSex::Close => break,
+                    CljSex::Open(b'(', _) => {
+                        let clause_end = skip_sex_form(&toks, k);
+                        let inner = &toks[k + 1..clause_end.saturating_sub(1)];
+                        if let Some(CljSex::Atom(head, _)) = inner.first() {
+                            match *head {
+                                ":require" | ":require-macros" => {
+                                    let mut c = 1;
+                                    while c < inner.len() {
+                                        c = parse_clj_require_spec(inner, c, None, false, imports, &mut seen);
+                                    }
+                                }
+                                ":use" => {
+                                    let mut c = 1;
+                                    while c < inner.len() {
+                                        c = parse_clj_require_spec(inner, c, None, true, imports, &mut seen);
+                                    }
+                                }
+                                ":refer-clojure" => {
+                                    let mut c = 1;
+                                    while c < inner.len() {
+                                        if let CljSex::Atom(":exclude", _) = inner[c] {
+                                            if let Some(CljSex::Open(b'[' | b'(', _)) = inner.get(c + 1) {
+                                                let sub_end = skip_sex_form(inner, c + 1);
+                                                for item in &inner[c + 2..sub_end.saturating_sub(1)] {
+                                                    if let CljSex::Atom(sym, l) = item {
+                                                        if !sym.starts_with(':') {
+                                                            push_unique_import(
+                                                                imports,
+                                                                &mut seen,
+                                                                *l,
+                                                                "clojure.core".to_string(),
+                                                                (*sym).to_string(),
+                                                                String::new(),
+                                                                crate::facts::IMPORT_HIDE,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                c = sub_end;
+                                                continue;
+                                            }
+                                        }
+                                        c = skip_sex_form(inner, c);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        k = clause_end;
+                    }
+                    _ => {
+                        k = skip_sex_form(&toks, k);
+                    }
+                }
+            }
+        } else {
+            let mut k = 2; // skip `(` and `require`/`use`
+            while k + 1 < toks.len() {
+                if matches!(toks[k], CljSex::Close) {
+                    break;
+                }
+                k = parse_clj_require_spec(&toks, k, None, is_use, imports, &mut seen);
+            }
+        }
+    }
+}
+
+/// Skip one or more leading Clojure metadata annotations (`^:no-doc`, `^String`, `^{...}`).
+fn skip_clj_meta(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with('^') {
+            return s;
+        }
+        s = &s[1..];
+        if s.starts_with('{') {
+            let bytes = s.as_bytes();
+            let mut depth = 0i32;
+            let mut in_dq = false;
+            let mut i = 0;
+            while i < bytes.len() {
+                if in_dq {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_dq = false;
+                    }
+                } else {
+                    match bytes[i] {
+                        b'"' => in_dq = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            s = &s[i.min(bytes.len())..];
+        } else {
+            match s.find(char::is_whitespace) {
+                Some(pos) => s = &s[pos..],
+                None => return "",
+            }
+        }
+    }
+}
+
+/// Zero-copy comment stripper for a Clojure line, preserving string quote state across lines.
+fn strip_clj_comment_slice<'s>(s: &'s str, in_dq: &mut bool) -> &'s str {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && *in_dq {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'"' {
+            *in_dq = !*in_dq;
+            i += 1;
+            continue;
+        }
+        if !*in_dq && b[i] == b';' {
+            return &s[..i];
+        }
+        i += 1;
+    }
+    s
+}
+
+/// Precompute the innermost enclosing symbol index for every 1-based line in O((n_syms + n_lines) log n_syms).
+fn build_clj_owner_table(syms: &[Symbol], n_lines: usize) -> Vec<usize> {
+    let mut owners = vec![0usize; n_lines + 1];
+    if syms.len() <= 1 || n_lines == 0 {
+        return owners;
+    }
+    let mut spans: Vec<(u32, usize, u32)> = syms
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, s)| (s.line, i, s.end_line.max(s.line)))
+        .collect();
+    spans.sort_unstable_by_key(|&(start, idx, _)| (start, idx));
+    let mut active: std::collections::BinaryHeap<(u32, usize, u32)> = std::collections::BinaryHeap::new();
+    let mut pos = 0usize;
+    for lno in 1..=(n_lines as u32) {
+        while pos < spans.len() && spans[pos].0 <= lno {
+            let (st, idx, end) = spans[pos];
+            if end >= lno {
+                active.push((st, idx, end));
+            }
+            pos += 1;
+        }
+        while active.peek().is_some_and(|&(_, _, end)| end < lno) {
+            active.pop();
+        }
+        owners[lno as usize] = active.peek().map(|&(_, idx, _)| idx).unwrap_or(0);
+    }
+    owners
+}
+
+fn extract_clj_syms(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_dq = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && in_dq { i += 2; continue; }
+        if b[i] == b'"' { in_dq = !in_dq; i += 1; continue; }
+        if !in_dq && b[i] == b';' { break; }
+        if !in_dq && (b[i].is_ascii_alphabetic() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<')) {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<' | b'.' | b'/')) {
+                i += 1;
+            }
