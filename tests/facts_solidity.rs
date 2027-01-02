@@ -244,3 +244,139 @@ library Heap {
     ];
     all("self_using_for", &files, &facts, &[r#"["self.tree.unsafeAccess",8,null"#, r#"["self.slice",12,null"#]);
 }
+
+#[test]
+fn return_types_resolve_chained_calls_same_and_cross_file() {
+    let files = [
+        (
+            "iface.sol",
+            "interface IToken {
+    function balanceOf(address owner) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+",
+        ),
+        (
+            "base.sol",
+            "import {IToken} from \"./iface.sol\";
+abstract contract VaultBase {
+    function token() public view virtual returns (IToken);
+    function check(address who) public view returns (uint256) {
+        return token().balanceOf(who);
+    }
+}
+",
+        ),
+        (
+            "child.sol",
+            "import {VaultBase} from \"./base.sol\";
+contract Vault is VaultBase {
+    function send(address to, uint256 amt) external {
+        token().transfer(to, amt);
+    }
+}
+",
+        ),
+    ];
+    let facts = [
+        r#"[".balanceOf",5,"iface.sol:IToken.balanceOf",null,0]"#,
+        r#"[".transfer",4,"iface.sol:IToken.transfer",null,0]"#,
+    ];
+    all("return_types", &files, &facts, &[r#"[".balanceOf",5,null"#, r#"[".transfer",4,null"#]);
+}
+
+#[test]
+fn mapping_and_array_value_types_resolve_indexed_and_library_calls() {
+    let files = [
+        (
+            "libs.sol",
+            "interface IERC20 { function transfer(address to, uint256 amt) external; }
+library Checkpoints {
+    struct Trace160 { uint256 len; }
+    function push(Trace160 storage self, uint256 key, uint160 val) internal {}
+}
+library Tick {
+    struct Info { uint128 liq; }
+    function update(mapping(int24 => Info) storage self, int24 tick) internal {}
+}
+library Position {
+    struct Info { uint128 liq; }
+    function update(mapping(bytes32 => Info) storage self, bytes32 key) internal {}
+}
+library Bytes { function slice(bytes memory data, uint256 start) internal pure returns (bytes memory) { return data; } }
+library Memory {
+    type Slice is bytes32;
+    function slice(Slice s, uint256 offset) internal pure returns (Slice) { return s; }
+}
+",
+        ),
+        (
+            "pool.sol",
+            "import {IERC20, Checkpoints, Tick, Position, Bytes, Memory} from \"./libs.sol\";
+contract Pool {
+    using Checkpoints for Checkpoints.Trace160;
+    using Tick for mapping(int24 => Tick.Info);
+    using Position for mapping(bytes32 => Position.Info);
+    using Bytes for *;
+    using Memory for *;
+    IERC20[] private tokens;
+    mapping(address holder => Checkpoints.Trace160) private traces;
+    mapping(int24 => Tick.Info) private ticks;
+    function act(uint256 i, address to, int24 t, Memory.Slice item) external {
+        tokens[i].transfer(to, 1);
+        traces[to].push(1, 2);
+        ticks.update(t);
+        item.slice(0);
+    }
+}
+",
+        ),
+    ];
+    let facts = [
+        r#"["tokens.transfer",12,"libs.sol:IERC20.transfer",null,0]"#,
+        r#"["traces.push",13,"libs.sol:Checkpoints.push",null,0]"#,
+        r#"["ticks.update",14,"libs.sol:Tick.update",null,0]"#,
+        r#"["item.slice",15,"libs.sol:Memory.slice",null,0]"#,
+    ];
+    all(
+        "mapping_array_using",
+        &files,
+        &facts,
+        &[
+            r#"["tokens.transfer",12,null"#,
+            r#"["traces.push",13,null"#,
+            r#"["ticks.update",14,null"#,
+            r#"["item.slice",15,null"#,
+        ],
+    );
+}
+
+#[test]
+fn scoped_param_types_do_not_clobber_across_functions() {
+    let files = [
+        (
+            "tokens.sol",
+            "interface IERC20 { function allowance(address owner, address spender) external view returns (uint256); }
+interface IERC1363 { function transferAndCall(address to, uint256 value) external returns (bool); }
+",
+        ),
+        (
+            "helper.sol",
+            "import {IERC20, IERC1363} from \"./tokens.sol\";
+library Helper {
+    function check(IERC20 token, address a, address b) internal view returns (uint256) {
+        return token.allowance(a, b);
+    }
+    function send(IERC1363 token, address to, uint256 v) internal returns (bool) {
+        return token.transferAndCall(to, v);
+    }
+}
+",
+        ),
+    ];
+    let facts = [
+        r#"["token.allowance",4,"tokens.sol:IERC20.allowance",null,0]"#,
+        r#"["token.transferAndCall",7,"tokens.sol:IERC1363.transferAndCall",null,0]"#,
+    ];
+    all("scoped_params", &files, &facts, &[r#"["token.allowance",4,null"#, r#"["token.transferAndCall",7,null"#]);
+}
