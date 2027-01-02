@@ -2727,6 +2727,9 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            if self.kotlin_statement_call(child) {
+                return;
+            }
         }
         if let Some((lhs, module)) = self.require_assignment(child) {
             let line = self.line(id);
@@ -6558,13 +6561,16 @@ fn dotted_piece(text: &str) -> bool {
     /// `rootProject.name = "demo"`, `group = "com.x"`: the flat statement a
     /// Kotlin script keeps, written as the assignment the lexer files.
     pub(crate) fn kt_script_statement(&mut self, id: u32) {
+        use std::fmt::Write as _;
         let line = self.line(id);
-        let mut names: Vec<String> = Vec::new();
+        let mut path = String::new();
+        let mut last_dot: Option<usize> = None;
         let mut value: Option<u32> = None;
         let mut arguments: Option<u32> = None;
         let mut recovered = false;
         let mut assigned = false;
-        for child in self.children(id) {
+        let mut child = self.node(id).first_child;
+        while child != NONE {
             let kind = self.kind(child);
             if kind == "ERROR" || kind.starts_with("ERROR") || kind.contains("MISSING") {
                 recovered = true;
@@ -6572,23 +6578,41 @@ fn dotted_piece(text: &str) -> bool {
             // A word in front of the `=` and the arguments is part of the name,
             // also when it is a keyword elsewhere: `layout.buildDirectory.value(…)`.
             if !assigned && value.is_none() && arguments.is_none() && self.node(child).first_child == NONE {
-                let text = self.text_string(child);
-                if Self::dotted_piece(&text) {
-                    names.push(text);
-                    continue;
+                let bytes = self.text(child);
+                if let Ok(piece) = std::str::from_utf8(bytes) {
+                    if Self::dotted_piece(piece) {
+                        if !path.is_empty() {
+                            last_dot = Some(path.len());
+                            path.push('.');
+                        }
+                        path.push_str(piece);
+                        child = self.node(child).next_sibling;
+                        continue;
+                    }
+                } else {
+                    let owned = String::from_utf8_lossy(bytes);
+                    if Self::dotted_piece(&owned) {
+                        if !path.is_empty() {
+                            last_dot = Some(path.len());
+                            path.push('.');
+                        }
+                        path.push_str(&owned);
+                        child = self.node(child).next_sibling;
+                        continue;
+                    }
                 }
             }
             assigned |= kind == "=";
-            if self.is_layout(child) || kind == "=" {
-                continue;
+            if !self.is_layout(child) && kind != "=" {
+                if kind == "arguments" || kind == "argument_list" {
+                    arguments = Some(child);
+                } else {
+                    value = Some(child);
+                }
             }
-            if kind == "arguments" || kind == "argument_list" {
-                arguments = Some(child);
-                continue;
-            }
-            value = Some(child);
+            child = self.node(child).next_sibling;
         }
-        if names.is_empty() {
+        if path.is_empty() {
             return;
         }
         // `include(":shared")`, `apply(plugin = "x")`: a script line that is a
@@ -6603,21 +6627,21 @@ fn dotted_piece(text: &str) -> bool {
         // `task("x") { … }` is one more argument, which the lexer leaves out.
         let lambda = value.is_some_and(|node| matches!(self.kind(node), "lambda_literal" | "annotated_lambda" | "lambda_expression"));
         if let Some(args) = arguments.filter(|_| (value.is_none() || lambda) && !recovered) {
-            let path = names.join(".");
-            let index = self.push_call(path, line);
-            let receiver = if names.len() > 1 {
-                let mut out = "[\"n\",".to_string();
-                push_string(&mut out, &names[..names.len() - 1].join("."));
-                out.push(']');
-                out
-            } else {
-                "0".to_string()
-            };
-            // The event is the call itself, not an assignment: the one-pass
-            // reader files `include(":x")` as `c(0;[0])` on that line, so a
-            // merge of the name and the argument value paired with nothing.
             let args_form = self.arguments(args);
-            self.event(&format!("[\"x\",{line},[\"c\",{index},{receiver},{args_form}]]"));
+            let mut ev = String::with_capacity(path.len() + args_form.len() + 32);
+            let _ = write!(ev, "[\"x\",{line},[\"c\",");
+            if let Some(dot) = last_dot {
+                let mut rec = String::with_capacity(dot + 8);
+                rec.push_str("[\"n\",");
+                push_string(&mut rec, &path[..dot]);
+                rec.push(']');
+                let index = self.push_call(path, line);
+                let _ = write!(ev, "{index},{rec},{args_form}]]");
+            } else {
+                let index = self.push_call(path, line);
+                let _ = write!(ev, "{index},0,{args_form}]]");
+            }
+            self.event(&ev);
             return;
         }
         match value {
@@ -6625,18 +6649,19 @@ fn dotted_piece(text: &str) -> bool {
             // lexer files the line as the name alone. The walk goes on into the
             // lambda, so its statements are read there and not here as well.
             Some(_) if lambda => {
-                let mut text = "[[\"n\",".to_string();
-                push_string(&mut text, &names.join("."));
-                text.push_str("]]");
-                self.event(&format!("[\"x\",{line},[\"m\",{text}]]"));
+                let mut ev = String::with_capacity(path.len() + 24);
+                let _ = write!(ev, "[\"x\",{line},[\"n\",");
+                push_string(&mut ev, &path);
+                ev.push_str("]]");
+                self.event(&ev);
             }
-            Some(node) => self.assignment_parts(vec![names.join(".")], node, line, false),
+            Some(node) => self.assignment_parts(vec![path], node, line, false),
             None => {
-                let mut text = "[[\"n\",".to_string();
-                push_string(&mut text, &names.join("."));
-                text.push_str("]]");
-                let value = format!("[\"m\",{text}]");
-                self.event(&format!("[\"x\",{line},{value}]"));
+                let mut ev = String::with_capacity(path.len() + 24);
+                let _ = write!(ev, "[\"x\",{line},[\"n\",");
+                push_string(&mut ev, &path);
+                ev.push_str("]]");
+                self.event(&ev);
             }
         }
     }

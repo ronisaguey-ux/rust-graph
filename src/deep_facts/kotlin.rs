@@ -202,6 +202,139 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `true` when `id` is a plain `.`-separated identifier or call head with no
+    /// safe-call (`?.`) or subscript (`[...]`) segment. The one-pass lexer ends
+    /// standalone trailing-lambda statements before `{` for these heads, while
+    /// keeping the lambda body attached to `?.` and subscript chains.
+    fn kotlin_plain_statement_head(&self, id: u32) -> bool {
+        match self.kind(id) {
+            "identifier" => true,
+            k if KT_SOFT.contains(&k) => true,
+            "navigation_expression" => {
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    let k = self.kind(child);
+                    if k == "?." {
+                        return false;
+                    }
+                    if !self.is_layout(child) && k != "." && k != "type_arguments" && !self.kotlin_plain_statement_head(child) {
+                        return false;
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                true
+            }
+            "call_expression" => {
+                let mut child = self.node(id).first_child;
+                while child != NONE {
+                    if !self.is_layout(child) {
+                        return self.kotlin_plain_statement_head(child);
+                    }
+                    child = self.node(child).next_sibling;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// A standalone Kotlin statement whose expression is a trailing-lambda call
+    /// (`doFirst { ... }`, `configurations.all { ... }`, `tasks.register("x") { ... }`):
+    /// the walk descends into the trailing lambda and reads its statements once,
+    /// so the statement event records only the call head (matching
+    /// `kt_script_statement` and the one-pass lexer) instead of flattening the
+    /// entire nested lambda body into every enclosing statement event.
+    pub(crate) fn kotlin_statement_call(&mut self, id: u32) -> bool {
+        use std::fmt::Write as _;
+        if self.kind(id) != "call_expression" {
+            return false;
+        }
+        let mut first = NONE;
+        let mut second = NONE;
+        let mut count = 0u32;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if !self.is_layout(child) && self.kind(child) != "type_arguments" {
+                match count {
+                    0 => first = child,
+                    1 => second = child,
+                    _ => return false,
+                }
+                count += 1;
+            }
+            child = self.node(child).next_sibling;
+        }
+        if count != 2 || !matches!(self.kind(second), "lambda_literal" | "annotated_lambda") {
+            return false;
+        }
+        if !self.kotlin_plain_statement_head(first) {
+            return false;
+        }
+        let line = self.line(id);
+        let key = (self.frame().symbol, id);
+        let first_kind = self.kind(first);
+        // Matches `parser.rs::VALUE_FOLLOWS`: after these words (notably `.let { ... }`),
+        // the one-pass lexer reads the `{` as a value rather than ending the statement.
+        let value_follows = |word: &str| {
+            matches!(word, "return" | "import" | "export" | "const" | "let" | "var" | "type")
+        };
+        let value = if first_kind == "identifier" || KT_SOFT.contains(&first_kind) {
+            let name = self.text_string(first);
+            if value_follows(&name) {
+                return false;
+            }
+            let mut out = String::with_capacity(name.len() + 8);
+            out.push_str("[\"n\",");
+            push_string(&mut out, &name);
+            out.push(']');
+            self.push_call(name, self.line(first));
+            out
+        } else if first_kind == "navigation_expression" {
+            let path = self.path_of(first);
+            let leaf = path.rsplit('.').next().unwrap_or(&path);
+            if value_follows(leaf) {
+                return false;
+            }
+            if !path.is_empty() && !path.starts_with('.') {
+                let mut out = String::with_capacity(path.len() + 8);
+                out.push_str("[\"n\",");
+                push_string(&mut out, &path);
+                out.push(']');
+                self.push_call(path, self.line(first));
+                out
+            } else {
+                let mut recv = NONE;
+                let mut c = self.node(first).first_child;
+                while c != NONE {
+                    if !self.is_layout(c) {
+                        recv = c;
+                        break;
+                    }
+                    c = self.node(c).next_sibling;
+                }
+                if recv == NONE {
+                    return false;
+                }
+                let recv_form = self.form(recv);
+                if !path.is_empty() {
+                    self.push_call(path, self.line(first));
+                }
+                recv_form
+            }
+        } else if first_kind == "call_expression" {
+            self.kotlin_call(first)
+        } else {
+            return false;
+        };
+        if value != "0" {
+            let mut ev = String::with_capacity(value.len() + 16);
+            let _ = write!(ev, "[\"x\",{line},{value}]");
+            self.event(&ev);
+        }
+        self.kotlin_calls.insert(key, value);
+        true
+    }
+
     /// A call, recorded once however many values it is part of.
     /// `buildString { append(x) }` is the name of the function with the value
     /// of its block; a call with arguments or a receiver takes the block as its
