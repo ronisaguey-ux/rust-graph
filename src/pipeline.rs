@@ -1918,3 +1918,323 @@ fn resolve_file(
         reference_edge(&mut out.edges, &format!("{path}:{}", caller.key), &index.id(class), attr.line, "manager")?;
     }
     Ok(())
+}
+
+/// What a resolve worker makes of a file, merged by the main thread in path order.
+struct ResolvedFile {
+    id: u32,
+    tag: String,
+    lines: u32,
+    /// The symbols it defines, without the module that it is.
+    defined: u64,
+    /// What its row says of its comments.
+    comments: String,
+    sections: Sections,
+    stats: Stats,
+    jni: JniRefs,
+}
+
+/// `sections` are empty: those of a file that is done with, or new ones.
+fn resolve_entry(id: u32, reader: &mut PackReader, index: &Index, mut sections: Sections) -> io::Result<ResolvedFile> {
+    let facts = reader.facts(id)?;
+    reader.keep(id, &facts);
+    let mut stats = Stats::default();
+    let mut jni = JniRefs::default();
+    let entries = reader.entries;
+    resolve_file(id, &facts, &entries[id as usize].path, reader, index, &mut sections, &mut stats, &mut jni)?;
+    let defined = facts.symbols.iter().filter(|symbol| symbol.kind != KIND_MODULE).count() as u64;
+    #[allow(unused_mut)]
+    let mut comments = String::new();
+    #[cfg(feature = "coroner-facts")]
+    if let Some(file) = facts.coroner.as_deref() {
+        push_comment_metrics(&mut comments, &file.comments, "comment_metrics");
+    }
+    Ok(ResolvedFile { id, tag: facts.tag, lines: facts.lines, defined, comments, sections, stats, jni })
+}
+
+/// The document: a heading, then the sections in the order they are given.
+fn render<W: Write>(out: &mut BufWriter<W>, heading: &[u8], sections: Sections) -> io::Result<()> {
+    out.write_all(heading)?;
+    let parts = [
+        ("sources", sections.sources),
+        ("symbols", sections.symbols),
+        ("edges", sections.edges),
+        ("imports", sections.imports),
+        ("unresolved", sections.unresolved),
+        ("flows", sections.flows),
+    ];
+    for (name, section) in parts {
+        write!(out, ",\n\"{name}\":[\n")?;
+        section.drain_into(out)?;
+        out.write_all(b"\n]")?;
+    }
+    out.write_all(b"}\n")?;
+    out.flush()
+}
+
+/// The kernel's high-water mark for this process; 0 where there is no procfs.
+fn peak_rss_kb() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap_or("");
+    line.split_whitespace().nth(1).and_then(|value| value.parse().ok()).unwrap_or(0)
+}
+
+pub fn build(options: &Options) -> io::Result<()> {
+    let started = Instant::now();
+    if !options.root.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a directory", options.root.display())));
+    }
+    let mut paths = Vec::new(); #[cfg(all(feature = "deep", feature = "parser"))] deep_run::set(options.path);
+    walk(&options.root, "", &mut paths)?;
+    let mut totals = Totals::default();
+    if paths.len() > options.max_files {
+        paths.truncate(options.max_files);
+        totals.truncated = true;
+    }
+
+    let scratch = Scratch::new()?;
+    let cache_dir = (!options.no_cache).then(|| options.cache.clone().unwrap_or_else(|| options.root.join(".rust-graph")));
+    let old_path = cache_dir.as_ref().map(|dir| dir.join("facts.pack"));
+    let old = old_path.as_deref().and_then(open_old_pack); #[cfg(all(feature = "deep", feature = "parser"))] let old_meta = cache_dir.as_ref().and_then(|dir| deep_run::load(dir));
+    let pack_path = scratch.file("facts.pack");
+    let mut index = Index::default(); #[cfg(all(feature = "deep", feature = "parser"))] let mut parser_state = deep_run::State::default();
+    let entries = parse_pass(options, &paths, old.as_ref(), &pack_path, &mut index, &mut totals)?; #[cfg(all(feature = "deep", feature = "parser"))] { parser_state.absorb(); parser_state.merge(old_meta); if deep_run::compare_mode() { deep_run::print_compare()?; return Ok(()); } }
+    let unchanged = old.as_ref().is_some_and(|old| totals.parsed == 0 && old.rows.len() == entries.len());
+    let packs = Packs { fresh: Pack::open(&pack_path)?, old: old.map(|old| old.pack) };
+    drop(paths);
+    index.seal();
+
+    let mut sections = Sections {
+        sources: Section::new(scratch.file("sources"))?,
+        symbols: Section::new(scratch.file("symbols"))?,
+        edges: Section::new(scratch.file("edges"))?,
+        imports: Section::new(scratch.file("imports"))?,
+        unresolved: Section::new(scratch.file("unresolved"))?,
+        flows: Section::new(scratch.file("flows"))?,
+    };
+    let mut stats = Stats::default();
+    let mut jni = JniRefs::default();
+    let mut packages: HashMap<String, PackageKind> = HashMap::new();
+    let mut symbol_count = 0u64;
+    let total_files = entries.len();
+    let threads = worker_count().min(total_files);
+    // Sections that were written out, for the next files to fill: to get as much
+    // memory anew for each file, and give it back, takes longer than to fill it.
+    let spare: Mutex<Vec<Sections>> = Mutex::default();
+    let spare_sections = || spare.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let work = |reader: &mut PackReader, id: usize| {
+        let empty = spare_sections().pop();
+        resolve_entry(id as u32, reader, &index, empty.unwrap_or_else(Sections::memory))
+    };
+    in_order(total_files, threads, || PackReader::new(&packs, &entries), work, |mut file| {
+        let entry = &entries[file.id as usize];
+        let package = package_kind(options.root.as_path(), &entry.path, &mut packages);
+        let mut row = String::from("{\"path\":");
+        push_string(&mut row, &entry.path);
+        row.push_str(&format!(
+            ",\"lang\":\"{}\",\"sha256\":\"{}\",\"bytes\":{},\"lines\":{},\"package_kind\":\"{}\"",
+            file.tag,
+            hex(&entry.sha),
+            entry.bytes,
+            file.lines,
+            package.text()
+        ));
+        row.push_str(&file.comments);
+        row.push('}');
+        #[cfg(all(feature = "deep", feature = "parser"))] parser_state.note(&mut row, &entry.path);
+        sections.sources.row(&row)?;
+        symbol_count += file.defined;
+        let language = stats.languages.entry(file.tag).or_default();
+        language.0 += 1;
+        language.1 += file.defined;
+        sections.append(&mut file.sections)?;
+        let mut spare = spare_sections();
+        if spare.len() < threads {
+            spare.push(file.sections);
+        }
+        drop(spare);
+        stats.merge(file.stats);
+        jni.merge(file.jni);
+        Ok(())
+    })?;
+    jni_links(&jni, &mut sections)?;
+
+    let mut heading = Vec::new();
+    write!(
+        heading,
+        "{{\"version\":1,\"tool\":\"rust-graph\",\"files\":{},\"bytes\":{},\"truncated\":{},\"too_large\":{}",
+        total_files, totals.bytes, totals.truncated, totals.too_large
+    )?; #[cfg(all(feature = "deep", feature = "parser"))] parser_state.heading(&mut heading)?;
+
+    let target_dir = options.out.clone().or_else(|| (!options.stdout).then(|| options.root.join(".rust-graph")));
+    if options.stdout {
+        let stdout = io::stdout();
+        render(&mut BufWriter::with_capacity(256 * 1024, stdout.lock()), &heading, sections)?;
+    } else if let Some(dir) = &target_dir {
+        fs::create_dir_all(dir)?;
+        let temporary = dir.join("graph.json.tmp");
+        render(&mut BufWriter::with_capacity(256 * 1024, File::create(&temporary)?), &heading, sections)?;
+        fs::rename(&temporary, dir.join("graph.json"))?;
+    }
+    let text = report(&totals, stats, total_files, symbol_count); #[cfg(all(feature = "deep", feature = "parser"))] let text = parser_state.report_line(&text);
+    if let Some(dir) = target_dir.as_ref().filter(|_| !options.stdout) {
+        fs::write(dir.join("report.md"), &text)?;
+    }
+    if let Some(dir) = cache_dir {
+        fs::create_dir_all(&dir)?;
+        packs.save(&dir, &pack_path, &entries, unchanged)?; #[cfg(all(feature = "deep", feature = "parser"))] parser_state.save(&dir)?;
+    }
+    eprintln!(
+        "rust-graph: {} files ({} parsed, {} cached), {symbol_count} symbols, {} ms, peak {} KB",
+        total_files,
+        totals.parsed,
+        totals.reused,
+        started.elapsed().as_millis(),
+        peak_rss_kb()
+    ); #[cfg(all(feature = "deep", feature = "parser"))] eprintln!("{}", parser_state.stderr_line());
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    if options.frce_report {
+        eprintln!("{}", frce::report());
+    }
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    if let Some(path) = options.frce_dump.as_ref() {
+        match frce::dump_jsonl(&path.to_string_lossy(), 25) {
+            Ok(written) => eprintln!("rust-graph: FRCE wrote {written} samples to {}", path.display()),
+            Err(error) => eprintln!("rust-graph: FRCE dump failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The second parser: features `deep` and `parser`.
+//
+// Everything in this section compiles only when both features are on, and it
+// sits after the last line the default build already had. The placement is
+// measured, not cosmetic: a panic site stores its file and line, so adding a
+// line anywhere above would move bytes in the default binary even with the
+// code `cfg`'d out. The hooks in the pipeline above are therefore one line
+// each — a `cfg`-chosen call, never a new block — and this section is where
+// the work they name lives. `crates/deep-bench/default-build.sha256` records
+// what the default binary hashes to.
+// ---------------------------------------------------------------------------
+
+/// Which parser a build uses: the one-pass lexer, the CST, or — the default —
+/// the CST where this build has one for the language and the lexer elsewhere.
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathMode {
+    #[default]
+    Auto,
+    Deep,
+    Lexer,
+    /// Parse both ways, print the per-file difference, choose nothing. An
+    /// audit, not a build: no graph is written and no cache is kept.
+    Compare,
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+impl PathMode {
+    fn description(self) -> &'static str {
+        match self {
+            PathMode::Auto => "auto",
+            PathMode::Deep => "deep",
+            PathMode::Lexer => "lexer",
+            PathMode::Compare => "compare",
+        }
+    }
+}
+
+/// The bridge, re-exported under the name `src/deep_facts.rs` already uses.
+///
+/// The bridge is a module of the pipeline rather than of the crate root so that
+/// `src/main.rs` never has to name it: the crate-root glob in `main.rs` is what
+/// gives `crate::deep_integration` its meaning, and it exists only under the
+/// feature gate.
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[path = "deep_integration.rs"]
+pub(crate) mod bridge;
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+pub(crate) mod gate {
+    pub(crate) use super::bridge as deep_integration;
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[path = "deep_facts/mod.rs"]
+mod deep_facts;
+
+/// Nanoseconds spent in the guard's comparison, for the performance budget in
+/// docs/MEASURE.md. Process-wide and read once at the end: the comparison runs
+/// on the same thread as the walk, so an atomic is enough and costs nothing that
+/// would change what it measures.
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[cfg(all(feature = "deep", feature = "parser"))]
+pub(crate) static PHASE: [std::sync::atomic::AtomicU64; 6] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[cfg(all(feature = "deep", feature = "parser"))]
+pub(crate) static CMP: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+/// FRCE lives under the pipeline module on purpose: several test targets
+/// include `src/pipeline.rs` directly, and a root-level `crate::frce` does not
+/// exist in those crates. Declared here, both roots resolve it.
+#[cfg(all(feature = "deep", feature = "parser"))]
+#[path = "frce.rs"]
+pub mod frce;
+
+pub(crate) static PAIR_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+/// The machine name of a fallback reason. The prose says what happened; this
+/// says which bucket a count belongs in, so a histogram never parses English.
+/// It is tested against the strings the corpus actually produces.
+#[cfg(all(feature = "deep", feature = "parser"))]
+pub(crate) fn reason_code(reason: &str) -> String {
+    if reason.contains("more than 1% is recovery noise") {
+        "CST_DEGRADED:recovery".to_string()
+    } else if reason.contains("no event on a line both readers can mean") {
+        "PAIR_AMBIGUOUS:1".to_string()
+    } else if reason.contains("target list differs") {
+        "CST_SHAPE_MISMATCH:targets".to_string()
+    } else if reason.contains("value as the constant 0") {
+        "CST_MISSING_KIND:constant".to_string()
+    } else if reason.contains("a name the lexer read is not in the CST's value") {
+        "LEX_OVER_EMIT:name".to_string()
+    } else if reason.contains("a call or constant the lexer read is not in the CST's value") {
+        "LEX_OVER_EMIT:call".to_string()
+    } else if let Some(rest) = reason.strip_prefix("the CST lost a ") {
+        // Every fallback is written as "the CST lost a <kind>: <detail>", so the
+        // kind is the word that follows, not the first word of the sentence.
+        // Reading the first word made a lost variable `CST_MISSING_KIND:the`,
+        // which is a bucket with no meaning.
+        let kind = rest.split([' ', ':']).next().unwrap_or("event");
+        format!("CST_MISSING_KIND:{kind}")
+    } else {
+        let kind = reason.split_whitespace().next().unwrap_or("event");
+        format!("CST_MISSING_KIND:{kind}")
+    }
+}
+
+
+/// The parser this run is using, and the per-file record of what each file
+/// took.
+///
+/// `pack_header` and `parse_source` both need the mode and neither has the
+/// `Options` in hand, so it lives here: `build` sets it once, and a build is
+/// one thread. The per-file record is written beside the pack, because the pack
+/// holds facts and a pak of facts cannot say which parser wrote them.
+#[cfg(all(feature = "deep", feature = "parser"))]
