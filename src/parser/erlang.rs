@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 
 use super::erlang_record::Writer;
-use super::erlang_tree::{unquoted, Clause, Expr, Node, Piece, Try};
+use super::erlang_tree::{unquoted, Clause, Expr, Node, Try};
 use super::fortran::MAX_DEPTH;
 use super::Parser;
 use crate::lexer::erlang_tokens::{Bracket, Class, Cutter, Level};
@@ -38,15 +38,15 @@ fn power(level: Level) -> (u8, bool) {
 
 struct Token {
     class: Class,
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
     line: u32,
     end_line: u32,
 }
 
 struct Reader<'a> {
     src: &'a [u8],
-    toks: Vec<Token>,
+    toks: &'a [Token],
     at: usize,
     depth: u32,
     /// The last line read.
@@ -55,12 +55,20 @@ struct Reader<'a> {
 
 thread_local! {
     static ERLANG_CUTTER: RefCell<Cutter> = RefCell::new(Cutter::default());
+    static ERLANG_TOKS: RefCell<Vec<Token>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Parser<'_> {
     pub(super) fn run_erlang(&mut self) {
         let src = self.src;
-        let mut toks = Vec::with_capacity(src.len() / 5);
+        let src_len = src.len().min(u32::MAX as usize);
+        let src = &src[..src_len];
+        let mut toks = ERLANG_TOKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        toks.clear();
+        let est = src.len() / 5;
+        if toks.capacity() < est {
+            toks.reserve(est - toks.len());
+        }
         let line = ERLANG_CUTTER.with(|cell| {
             let mut cutter = cell.borrow_mut();
             cutter.reset();
@@ -82,24 +90,30 @@ impl Parser<'_> {
                     line
                 };
                 if !matches!(class, Class::Blank | Class::Comment) {
-                    toks.push(Token { class, start, end, line, end_line });
+                    toks.push(Token { class, start: start as u32, end: end as u32, line, end_line });
                 }
                 line = end_line;
                 start = end;
             }
             line
         });
-        let mut reader = Reader { src, toks, at: 0, depth: 0, line: 1 };
-        let mut writer = Writer::new();
-        while reader.at < reader.toks.len() {
-            match reader.form() {
-                Some(form) => writer.form(self, &form),
-                None => reader.at += 1,
+        {
+            let mut reader = Reader { src, toks: &toks, at: 0, depth: 0, line: 1 };
+            let mut writer = Writer::new();
+            while reader.at < reader.toks.len() {
+                match reader.form() {
+                    Some(form) => writer.form(self, &form),
+                    None => reader.at += 1,
+                }
             }
+            writer.finish(self);
+        }
+        if toks.capacity() <= 1 << 18 {
+            toks.clear();
+            ERLANG_TOKS.with(|cell| *cell.borrow_mut() = toks);
         }
         self.facts.symbols[0].end_line = line;
         self.facts.lines = line;
-        writer.finish(self);
     }
 }
 
@@ -111,7 +125,7 @@ impl<'a> Reader<'a> {
 
     #[inline]
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |token| &self.src[token.start..token.end])
+        self.toks.get(self.at).map_or(b"", |token| &self.src[token.start as usize..token.end as usize])
     }
 
     #[inline]
@@ -169,38 +183,52 @@ impl<'a> Reader<'a> {
         let line = self.here();
         if self.class() == Some(Class::Attribute) {
             let name = self.bump();
-            let pieces = self.pieces();
+            let (items, _) = self.listed();
             self.accept(Class::Stop);
-            return Some(Expr::attribute(name, pieces, line, self.line));
+            return Some(Expr::attribute_items(name, items, line, self.line));
         }
         let clauses = self.clauses();
         self.accept(Class::Stop);
         (!clauses.is_empty()).then(|| self.expr(Node::Function(clauses), line))
     }
 
-    /// What stands up to the end of a bracket or of an attribute.
-    fn pieces(&mut self) -> Vec<Piece<'a>> {
-        let mut pieces = Vec::new();
+    /// Expressions up to the end of a bracket or an attribute, merging adjacent
+    /// values without an intermediate `Vec<Piece>`, and recording the index of
+    /// the first `||` / `&&` comprehension separator if present.
+    fn listed(&mut self) -> (Vec<Expr<'a>>, Option<usize>) {
+        let mut items: Vec<Expr<'a>> = Vec::new();
+        let mut joins = false;
+        let mut bars_at = None;
         while let Some(class) = self.class().filter(|class| !matches!(class, Class::Close(_) | Class::Stop)) {
             if self.starts() {
-                pieces.push(Piece::Value(self.expression(ANY)));
+                let value = self.expression(ANY);
+                match items.pop_if(|_| joins) {
+                    Some(before) => items.push(Expr::infix(b"", before, value)),
+                    None => items.push(value),
+                }
+                joins = true;
                 continue;
             }
             self.bump();
-            pieces.push(match class {
-                Class::Comma => Piece::Comma,
-                Class::Bars => Piece::Bars,
-                _ => Piece::Other,
-            });
+            match class {
+                Class::Comma => joins = false,
+                Class::Bars => {
+                    if bars_at.is_none() {
+                        bars_at = Some(items.len());
+                    }
+                    joins = false;
+                }
+                _ => {}
+            }
         }
-        pieces
+        (items, bars_at)
     }
 
-    fn bracket(&mut self, bracket: Bracket) -> Vec<Piece<'a>> {
+    fn bracket_listed(&mut self, bracket: Bracket) -> (Vec<Expr<'a>>, Option<usize>) {
         self.bump();
-        let pieces = self.pieces();
+        let result = self.listed();
         self.accept(Class::Close(bracket));
-        pieces
+        result
     }
 
     fn clauses(&mut self) -> Vec<Clause<'a>> {
@@ -282,8 +310,8 @@ impl<'a> Reader<'a> {
                     Expr::remote(left, right)
                 }
                 Class::Open(Bracket::Group) => {
-                    let pieces = self.bracket(Bracket::Group);
-                    Expr::call(left, pieces, self.line)
+                    let (args, _) = self.bracket_listed(Bracket::Group);
+                    Expr::call_args(left, args, self.line)
                 }
                 Class::Hash => self.record(Some(left), line),
                 Class::Text | Class::Macro | Class::Variable => {
@@ -307,11 +335,24 @@ impl<'a> Reader<'a> {
                 break;
             }
         }
-        let fields = (self.class() == Some(Class::Open(Bracket::Tuple))).then(|| self.bracket(Bracket::Tuple));
-        if fields.is_none() && self.accept(Class::Dot) {
+        if self.class() == Some(Class::Open(Bracket::Tuple)) {
+            let (mut items, bars) = self.bracket_listed(Bracket::Tuple);
+            if base.is_none() {
+                if let Some(at) = bars {
+                    let parts = items.split_off(at);
+                    return Expr::new(Node::Comprehension(items, parts), line, self.line);
+                }
+            }
+            return Expr::record_items(base.map(Box::new), items, line, self.line);
+        }
+        if self.accept(Class::Dot) {
             field = Some(unquoted(self.bump()));
         }
-        Expr::record(base, fields, field, line, self.line)
+        match (field, base) {
+            (Some(field), Some(base)) => Expr::new(Node::Field(Box::new(base), field), line, self.line),
+            (None, Some(base)) => base,
+            _ => Expr::nothing(line, self.line),
+        }
     }
 
     fn operand(&mut self) -> Expr<'a> {
@@ -345,8 +386,13 @@ impl<'a> Reader<'a> {
             Some(Class::Hash) => return self.record(None, line),
             Some(Class::Open(bracket)) => {
                 let open = self.text();
-                let pieces = self.bracket(bracket);
-                Node::bracket(open, pieces)
+                let (mut items, bars) = self.bracket_listed(bracket);
+                if let Some(at) = bars {
+                    let parts = items.split_off(at);
+                    Node::Comprehension(items, parts)
+                } else {
+                    Node::bracket_items(open, items)
+                }
             }
             Some(Class::Refer) => {
                 self.bump();
@@ -355,7 +401,7 @@ impl<'a> Reader<'a> {
             }
             Some(Class::FunType) => {
                 self.bump();
-                self.bracket(Bracket::Group);
+                self.bracket_listed(Bracket::Group);
                 Node::Constant
             }
             _ => self.keyword(),

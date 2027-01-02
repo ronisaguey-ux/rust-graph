@@ -438,3 +438,108 @@ dispatch(Mod, Fun, Arg) ->
     assert!(!parsed.contains(r#"["lists.Fun""#), "variable function must not emit static callee:\n{parsed}");
     assert!(!parsed.contains(r#"["Mod.Fun""#), "variable function must not emit static callee:\n{parsed}");
 }
+
+#[test]
+fn mfa_dispatchers_record_static_targets_and_arity() {
+    let body = r##"-module(mfa_demo).
+-define(HELPER, remote_helper).
+-export([run/3, worker/1, worker/2]).
+
+run(Node, DynMod, DynFun) ->
+    apply(other, foo, [Node, 1]),
+    erlang:apply(?HELPER, bar, [Node]),
+    spawn(?MODULE, worker, [get_x()]),
+    spawn_link(Node, ?MODULE, worker, [Node, 2]),
+    spawn_opt(other, opt_fn, [Node], [link]),
+    spawn_request(Node, other, req_fn, [Node]),
+    spawn_request(other, req_opt, [Node], []),
+    proc_lib:spawn_link(?MODULE, worker, [Node]),
+    proc_lib:start_link(other, init_fn, [Node], 5000),
+    rpc:call(Node, remote_rpc, compute, [Node, 3]),
+    rpc:multicall(remote_rpc, multi3, [Node]),
+    rpc:multicall([Node], remote_rpc, multi4, [Node]),
+    erpc:call(Node, remote_erpc, fetch, [Node]),
+    timer:apply_after(100, ?HELPER, tick, []),
+    timer:tc(other, bench, [Node]),
+    apply(DynMod, foo, [Node]),
+    apply(other, DynFun, [Node]),
+    apply(other, dyn_args, Node).
+
+get_x() -> 1.
+worker(A) -> A.
+worker(A, B) -> {A, B}.
+"##;
+    let parsed = record("mfa_demo.erl", body);
+    holds(&parsed, &[
+        // Static module imports recorded from MFA targets.
+        r#""module":"other","name":"","alias":"other""#,
+        r#""module":"remote_helper","name":"","alias":"remote_helper""#,
+        r#""module":"remote_rpc","name":"","alias":"remote_rpc""#,
+        r#""module":"remote_erpc","name":"","alias":"remote_erpc""#,
+        // MFA target calls recorded alongside outer dispatchers.
+        r#"["other.foo",6"#,
+        r#"["remote_helper.bar",7"#,
+        r#"["other.opt_fn",10"#,
+        r#"["other.req_fn",11"#,
+        r#"["other.req_opt",12"#,
+        r#"["other.init_fn",14"#,
+        r#"["remote_rpc.compute",15"#,
+        r#"["remote_rpc.multi3",16"#,
+        r#"["remote_rpc.multi4",17"#,
+        r#"["remote_erpc.fetch",18"#,
+        r#"["remote_helper.tick",19"#,
+        r#"["other.bench",20"#,
+        r#"["other.dyn_args",23"#,
+    ]);
+    // Exact arity resolution for self-module MFA calls: worker/1 (line 26) vs worker/2 (line 27).
+    assert_eq!(
+        parsed.matches(r#""caller":"mfa_demo.erl:run","callee":"mfa_demo.erl:worker""#).count(),
+        2,
+        "worker/1 called via spawn/3 and proc_lib:spawn_link/3:\n{parsed}"
+    );
+    assert_eq!(
+        parsed.matches(r#""caller":"mfa_demo.erl:run","callee":"mfa_demo.erl:worker@27""#).count(),
+        1,
+        "worker/2 called via spawn_link/4:\n{parsed}"
+    );
+    // Nested argument call `get_x()` must be recorded exactly once (no double evaluation).
+    assert_eq!(
+        parsed.matches(r#"["get_x",8"#).count(),
+        1,
+        "nested MFA arg call must not be double-evaluated:\n{parsed}"
+    );
+    // Dynamic module or dynamic function must not emit fake static callees.
+    assert!(!parsed.contains(r#"["DynMod.foo""#), "dynamic module must not emit static callee:\n{parsed}");
+    assert!(!parsed.contains(r#"["other.DynFun""#), "dynamic function must not emit static callee:\n{parsed}");
+}
+
+#[test]
+fn mfa_calls_resolve_across_modules_with_arity() {
+    let dir = std::env::temp_dir().join(format!("rg-erlang-{}-mfa-mods", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("target.erl"),
+        "-module(target).\n-export([work/1, work/2]).\nwork(X) -> X.\nwork(X, Y) -> {X, Y}.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("caller.erl"),
+        "-module(caller).\n-export([go/2]).\ngo(N, X) ->\n    rpc:call(N, target, work, [X]),\n    spawn(target, work, [X, 2]).\n",
+    )
+    .unwrap();
+    for flag in ["--lexer", "--deep"] {
+        let out = dir.join(format!("out{flag}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+            .args(["build", dir.to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-cache", flag])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{flag}: {}", String::from_utf8_lossy(&run.stderr));
+        let graph = std::fs::read_to_string(out.join("graph.json")).unwrap();
+        holds(&graph, &[
+            r#""caller":"caller.erl:go","callee":"target.erl:work""#,
+            r#""caller":"caller.erl:go","callee":"target.erl:work@4""#,
+        ]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
