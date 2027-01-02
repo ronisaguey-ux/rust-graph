@@ -21,9 +21,13 @@ pub(crate) struct Writer<'s, S: Sink> {
     types: BTreeMap<String, Option<String>>,
     /// The types around what is read, the innermost last.
     owners: Vec<String>,
+    /// Nesting depth inside named routines (`define`). `0` is module or class body.
+    routine_depth: u32,
     /// What the `return`s of the closure being read have handed on. None in a
     /// function.
     handed: Option<Vec<String>>,
+    /// Scratch buffer reused for event formatting and qualified var keys.
+    buf: String,
 }
 
 /// True for a closure of one value, which needs no block of its own.
@@ -94,7 +98,14 @@ fn origin(callee: &Expr) -> Cow<'static, str> {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new(), owners: Vec::new(), handed: None };
+        let mut writer = Writer {
+            sink,
+            types: BTreeMap::new(),
+            owners: Vec::new(),
+            routine_depth: 0,
+            handed: None,
+            buf: String::with_capacity(64),
+        };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
         writer.sink.facts().vars.extend(known);
@@ -109,6 +120,19 @@ impl<'s, S: Sink> Writer<'s, S> {
             return;
         }
         self.types.insert(name.to_string(), Some(class));
+    }
+
+    /// Record a public top-level variable's type under `"top <name>"` so importing
+    /// files can resolve member calls on exported globals (e.g. `find.byType`).
+    fn typed_top(&mut self, name: &str, class: Option<&str>) {
+        let Some(class) = class else { return };
+        if self.owners.is_empty() && self.routine_depth == 0 && !name.starts_with('_') {
+            let mut key = std::mem::take(&mut self.buf);
+            key.clear();
+            let _ = write!(key, "top {name}");
+            self.typed(&key, Some(class.to_string()));
+            self.buf = key;
+        }
     }
 
     /// Reads an expression for its events.
@@ -146,7 +170,25 @@ impl<'s, S: Sink> Writer<'s, S> {
                 });
                 self.sink.facts().imports.extend(imports);
             }
-            Node::Declared(of, name) => self.typed(name, of.as_deref().and_then(Expr::path)),
+            Node::Declared(of, name) => {
+                let ty = of.as_deref().and_then(Expr::path);
+                if let Some(fn_name) = name.strip_prefix("returns ") {
+                    if self.routine_depth == 0 {
+                        if let Some(class) = self.owners.last().filter(|c| !c.is_empty()) {
+                            let mut key = std::mem::take(&mut self.buf);
+                            key.clear();
+                            let _ = write!(key, "returns {class}.{fn_name}");
+                            self.typed(&key, ty);
+                            self.buf = key;
+                        } else {
+                            self.typed(name, ty);
+                        }
+                    }
+                } else {
+                    self.typed_top(name, ty.as_deref());
+                    self.typed(name, ty);
+                }
+            }
             Node::Case(_) => {}
             _ => self.plain(expr),
         }
@@ -162,9 +204,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             Some(handed) if value != "0" => handed.push(value.into_owned()),
             Some(_) => {}
             None => {
-                let mut buf = String::with_capacity(16 + value.len());
-                let _ = write!(buf, "[\"r\",{line},{value}]");
-                self.sink.event(&buf);
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{line},{value}]");
+                self.sink.event(&self.buf);
             }
         }
     }
@@ -195,7 +237,9 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(&self.buf);
         }
     }
 
@@ -204,21 +248,21 @@ impl<'s, S: Sink> Writer<'s, S> {
             return self.effect(value, line);
         }
         // `[var a] || {"b": var a}` binds `a` once.
-        let mut buf = String::with_capacity(24 + value.len() + names.len() * 12);
-        let _ = write!(buf, "[\"a\",{line},[");
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
         let mut wrote = false;
         for (at, name) in names.iter().enumerate() {
             if names[..at].contains(name) {
                 continue;
             }
             if wrote {
-                buf.push(',');
+                self.buf.push(',');
             }
-            buf.push_str(&quoted(name));
+            self.buf.push_str(&quoted(name));
             wrote = true;
         }
-        let _ = write!(buf, "],{value},{}]", u8::from(weak));
-        self.sink.event(&buf);
+        let _ = write!(self.buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&self.buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -340,7 +384,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.handed = around;
     }
 
-    /// `self.name` is the field that `name` declares.
+    /// `self.name` (and `Class.name` for cross-file field chains) is the field that `name` declares.
     fn field(&mut self, item: &Expr) {
         let (field, value) = match &item.node {
             Node::Body(items) => return items.iter().for_each(|item| self.field(item)),
@@ -348,7 +392,20 @@ impl<'s, S: Sink> Writer<'s, S> {
             _ => (item, None),
         };
         if let Node::Declared(of, name) = &field.node {
-            self.typed(&format!("self.{name}"), of.as_deref().map_or(value, Expr::path));
+            if name.starts_with("returns ") {
+                return;
+            }
+            let Some(ty) = of.as_deref().map_or(value, Expr::path) else { return };
+            let mut key = std::mem::take(&mut self.buf);
+            key.clear();
+            let _ = write!(key, "self.{name}");
+            self.typed(&key, Some(ty.clone()));
+            if let Some(class) = self.owners.last().filter(|c| !c.is_empty()) {
+                key.clear();
+                let _ = write!(key, "{class}.{name}");
+                self.typed(&key, Some(ty));
+            }
+            self.buf = key;
         }
     }
 
@@ -367,8 +424,10 @@ impl<'s, S: Sink> Writer<'s, S> {
         let name = if name == "this" { self.class().to_string() } else { name };
         self.sink.open_in(name.clone(), owner, params_of(routine), expr.line);
         self.expose(&name);
+        self.routine_depth += 1;
         self.params(&routine.params);
         self.run(&routine.body, silent);
+        self.routine_depth -= 1;
         self.sink.close(expr.end);
         self.handed = around;
     }
@@ -487,6 +546,7 @@ impl<'s, S: Sink> Writer<'s, S> {
         self.effect(&merged(calls), expr.line);
         self.bind(&names, &value, expr.line, weak);
         if let Node::Declared(None, name) = &target.node {
+            self.typed_top(name, made.as_deref());
             self.typed(name, made);
         }
     }
@@ -498,7 +558,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             (_, Some(path)) if path.starts_with('.') || path.contains('(') => *weak = true,
             (_, Some(path)) => names.push(path),
             (Node::Declared(of, name), _) => {
-                self.typed(name, of.as_deref().and_then(Expr::path));
+                let ty = of.as_deref().and_then(Expr::path);
+                self.typed_top(name, ty.as_deref());
+                self.typed(name, ty);
                 names.push(name.clone());
             }
             (Node::Merge(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
