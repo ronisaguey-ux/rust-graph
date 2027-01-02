@@ -5438,3 +5438,323 @@ fn covers_value(deep: &Shape, lexer: &Shape, src: &Lines<'_>, tag: &str) -> Resu
 fn a_row_covers(row: &Shape, want: &Shape, src: &Lines<'_>, tag: &str) -> bool {
     if covers_value(row, want, src, tag).is_ok() {
         return true;
+    }
+    let mut pool = Vec::new();
+    atoms(&row.value, &mut pool);
+    for name in row.targets.split('"').skip(1).step_by(2) {
+        pool.push(format!("n:{name}"));
+    }
+    let mut wanted = Vec::new();
+    atoms(&want.value, &mut wanted);
+    let mut left = 0usize;
+    for name in wanted {
+        if name == "call" || name == "0" {
+            left += 1;
+            continue;
+        }
+        match pool.iter().position(|atom| *atom == name) {
+            Some(at) => {
+                pool.swap_remove(at);
+            }
+            None => return false,
+        }
+    }
+    let mut row_atoms = Vec::new();
+    atoms(&row.value, &mut row_atoms);
+    row_atoms.iter().filter(|atom| *atom == "call" || *atom == "0").count() >= left
+}
+
+/// The top-level form of a value: `n` (a name), `c` (a call), `t`/`m` (a list or
+/// a merge), `k` (a keyword argument), `0` (a constant).
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn value_form(value: &str) -> &str {
+    let end = value.find([':', '(', '[']).unwrap_or(value.len());
+    &value[..end]
+}
+
+/// Every atom inside a shape, flattened through the combining forms: names and
+/// keyword names as themselves, calls as `call`, constants as `0`. Association
+/// does not survive the flattening, so `a and b and c` read as one merge and as
+/// nested merges compares equal.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn atoms(shape: &str, out: &mut Vec<String>) {
+    if let Some(rest) = shape.strip_prefix("c(") {
+        let inner = rest.strip_suffix(')').unwrap_or(rest);
+        // The receiver may itself be a call — `f(Path(__file__))` writes
+        // `c(c(0;[n:__file__]);[])` — so the arguments start at the first
+        // semicolon at depth zero, not at the first one in the string.
+        let mut depth = 0i32;
+        let mut cut = None;
+        for (at, ch) in inner.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ';' if depth == 0 => {
+                    cut = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(split) = cut else {
+            out.push("call".to_string());
+            return;
+        };
+        let (receiver, arguments) = (&inner[..split], &inner[split + 1..]);
+        let arguments = arguments.strip_prefix('[').unwrap_or(arguments);
+        let arguments = arguments.strip_suffix(']').unwrap_or(arguments);
+        let items = split_items(arguments);
+        // A call with neither a receiver nor an argument names nothing: the
+        // one-pass lexer writes one for a chain's own parentheses, and there is
+        // no fact in it the CST can be asked to carry.
+        if receiver == "0" && items.is_empty() {
+            return;
+        }
+        out.push("call".to_string());
+        // An empty receiver slot is the absence of a name, not a constant: the
+        // lexer writes `c(0;…)` for a call it could not name a receiver for,
+        // and counting that as a constant the CST must also carry made a
+        // record that *names* the receiver read as a loss.
+        if receiver != "0" {
+            atoms(receiver, out);
+        }
+        for item in items {
+            atoms(item, out);
+        }
+        return;
+    }
+    if let Some(rest) = shape.strip_prefix("m:[").or_else(|| shape.strip_prefix("t:[")) {
+        let inner = rest.strip_suffix(']').unwrap_or(rest);
+        for item in split_items(inner) {
+            atoms(item, out);
+        }
+        return;
+    }
+    if let Some(rest) = shape.strip_prefix("k(") {
+        if let Some((name, value)) = rest.split_once("):") {
+            out.push(format!("k:{name}"));
+            atoms(value, out);
+            return;
+        }
+    }
+    out.push(shape.to_string());
+}
+
+/// The atoms of every call a value contains, and nothing loose around them.
+///
+/// A merge is the CST's reading of tokens it could not file: the names of a
+/// declaration header and of every expression on the line sit in one flat
+/// list. Containment over that list let a name from the header stand in for an
+/// argument a call had dropped, so a value the lexer read as one call is
+/// compared against the calls of the merge, not against the whole line.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn call_atoms(shape: &str, out: &mut Vec<String>) {
+    let bytes = shape.as_bytes();
+    let mut at = 0;
+    while at + 1 < bytes.len() {
+        if bytes[at] != b'c' || bytes[at + 1] != b'(' {
+            at += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut end = None;
+        for (offset, ch) in shape[at + 1..].char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + 1 + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { return };
+        atoms(&shape[at..end], out);
+        at = end;
+    }
+}
+
+/// Split a shape list at commas that are not inside a nested shape.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn split_items(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
+    out.retain(|item| !item.is_empty());
+    out
+}
+
+/// One top-level element of an events array: its marker letter, its line, and
+/// the text after the line. `payload` is the targets and value of an `a` event,
+/// or the value of an `r`/`x` event; control markers are parsed but skipped by
+/// the caller because they carry no value.
+#[cfg(all(feature = "deep", feature = "parser"))]
+struct RawEvent<'a> {
+    tag: u8,
+    line: u32,
+    payload: &'a str,
+    /// The payload's byte range in the event list, so a row can be shaped later
+    /// without parsing the list again.
+    start: usize,
+    end: usize,
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn raw_events(events: &str) -> Vec<RawEvent<'_>> {
+    let bytes = events.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'[' {
+            at += 1;
+            continue;
+        }
+        let end = element_end(bytes, at);
+        if let Some(event) = event_at(events, at, end) {
+            out.push(event);
+        }
+        at = end.max(at + 1);
+    }
+    out
+}
+
+/// The bytes of the first `x` event on `line` that opens a block, through the
+/// join (`["j"]`) that closes the block.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn block_after(events: &str, line: u32) -> Option<std::ops::Range<usize>> {
+    let bytes = events.as_bytes();
+    let head = format!("[\"x\",{line},");
+    let mut at = 0;
+    // Where the statement starts, and how many blocks are open inside it.
+    let mut open: Option<(usize, usize)> = None;
+    while at < bytes.len() {
+        if bytes[at] != b'[' {
+            at += 1;
+            continue;
+        }
+        let end = element_end(bytes, at).max(at + 1);
+        match (&events[at..end], open) {
+            ("[\"b\"]", Some((start, depth))) => open = Some((start, depth + 1)),
+            ("[\"j\"]", Some((start, 1))) => return Some(start..end),
+            ("[\"j\"]", Some((start, depth))) if depth > 1 => open = Some((start, depth - 1)),
+            (event, None | Some((_, 0))) => open = event.starts_with(&head).then_some((at, 0)),
+            _ => {}
+        }
+        at = end;
+    }
+    None
+}
+
+/// The index just past the `]` that closes the `[` at `start`.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn element_end(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut at = start;
+    // A `[` or `]` inside a quoted string is data, not a bracket: the value
+    // `m:[n:Expected object value for ["]` carries one, and counting it left
+    // the depth open so this event swallowed every event after it on the line.
+    // The escape state follows the writer in `push_string`, which escapes both
+    // the quote and the backslash.
+    let mut in_string = false;
+    let mut escaped = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn event_at(events: &str, start: usize, end: usize) -> Option<RawEvent<'_>> {
+    let bytes = events.as_bytes();
+    if end < start + 6 || bytes[start] != b'[' || bytes[start + 1] != b'"' || bytes[start + 3] != b'"' {
+        return None;
+    }
+    if bytes[start + 4] != b',' {
+        return None;
+    }
+    let tag = bytes[start + 2];
+    let mut at = start + 5;
+    let mut line = 0u32;
+    while at < end && bytes[at].is_ascii_digit() {
+        line = line.saturating_mul(10).saturating_add((bytes[at] - b'0') as u32);
+        at += 1;
+    }
+    if at >= end || bytes[at] != b',' {
+        return None;
+    }
+    Some(RawEvent { tag, line, payload: &events[at + 1..end - 1], start: at + 1, end: end - 1 })
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn shape_event(
+    tag: u8,
+    line: u32,
+    payload: &str,
+    calls: &[crate::facts::Call],
+    accepted: &mut Accepted,
+    src: &Lines<'_>,
+    macro_lines: &[bool],
+) -> Shape {
+    if tag != b'a' {
+        let mut pos = 0;
+        let mut value = String::new();
+        shape_at(payload, &mut pos, calls, accepted, src, macro_lines, &mut value);
+        return Shape { line, targets: String::new(), value: strip_literal_prefixes(value, src, line) };
+    }
+    let targets_end = element_end(payload.as_bytes(), 0);
+    let targets = payload[..targets_end].to_string();
+    let mut pos = targets_end;
+    if payload.as_bytes().get(pos) == Some(&b',') {
+        pos += 1;
+    }
+    let mut value = String::new();
+    shape_at(payload, &mut pos, calls, accepted, src, macro_lines, &mut value);
+    Shape { line, targets, value: strip_literal_prefixes(value, src, line) }
+}
+
+/// `b' '`, `b"x"`, `r"..."`, `br#"..."#`, `c"..."`, `f"..."`: the one-pass
+/// lexer reads the literal prefix as a name and the CST reads a single literal
+/// token. A name that is exactly a prefix and sits in front of its quote on
+/// that line names nothing, so neither path is asked to agree on it.
+/// Whether `value` holds `n:<p>` closed by `,`, `]` or the end, with `p` one of
+/// the letters `strip_literal_prefixes` may remove. A superset of the atoms that
+/// function removes (it also asks what stands before the atom).
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn has_prefix_atom(value: &str) -> bool {
