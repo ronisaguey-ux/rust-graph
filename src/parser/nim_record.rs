@@ -97,14 +97,22 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn import(&mut self, module: &Module, line: u32) {
-        let (path, name, alias) = (module.path.clone(), module.name.clone(), module.alias.clone());
-        let named = Import { line, module: path, name, alias, kind: IMPORT_MODULE };
-        let open = Import { kind: IMPORT_STAR, ..named.clone() };
-        self.sink.facts().imports.extend(match module.kind {
-            Bound::Named => vec![named],
-            Bound::Open => vec![open, named],
-            Bound::Included => vec![Import { alias: String::new(), ..open }],
-        });
+        let imports = &mut self.sink.facts().imports;
+        let named = Import {
+            line,
+            module: module.path.clone(),
+            name: module.name.clone(),
+            alias: module.alias.clone(),
+            kind: IMPORT_MODULE,
+        };
+        match module.kind {
+            Bound::Named => imports.push(named),
+            Bound::Open => {
+                imports.push(Import { kind: IMPORT_STAR, ..named.clone() });
+                imports.push(named);
+            }
+            Bound::Included => imports.push(Import { alias: String::new(), kind: IMPORT_STAR, ..named }),
+        }
     }
 
     /// `export a` hands on what the module `a` offers, `export a.b` one name of

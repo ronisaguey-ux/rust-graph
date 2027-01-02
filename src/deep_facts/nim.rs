@@ -42,25 +42,46 @@ impl<'b> Walker<'b> {
         self.facts.symbols[0].end_line = line;
     }
 
+    #[inline]
+    fn nim_is_chain(kind: &str) -> bool {
+        matches!(
+            kind,
+            "assignment" | "pair" | "call_with_block" | "binary" | "exported" | "annotated" | "member" | "call"
+                | "element_reference" | "prefixed_string" | "command_call"
+        )
+    }
+
     /// The operator chain that starts at `id` is walked and not recursed into:
     /// a sum may have any length.
     fn nim_expression(&self, id: u32, depth: u32) -> Expr {
-        let mut chain = Vec::new();
+        if !Self::nim_is_chain(self.kind(id)) {
+            return self.nim_operand(id, depth);
+        }
+        let mut stack = [0u32; 8];
+        let mut len = 0usize;
+        let mut overflow: Vec<u32> = Vec::new();
         let mut at = id;
-        while matches!(
-            self.kind(at),
-            "assignment" | "pair" | "call_with_block" | "binary" | "exported" | "annotated" | "member" | "call"
-                | "element_reference" | "prefixed_string" | "command_call"
-        ) {
+        loop {
             let first = self.node(at).first_child;
             if first == NONE {
                 break;
             }
-            chain.push(at);
+            if len < stack.len() {
+                stack[len] = at;
+                len += 1;
+            } else {
+                overflow.push(at);
+            }
             at = first;
+            if !Self::nim_is_chain(self.kind(at)) {
+                break;
+            }
         }
         let mut left = self.nim_operand(at, depth);
-        for at in chain.into_iter().rev() {
+        for &at in overflow.iter().rev() {
+            left = self.nim_step(left, at, depth);
+        }
+        for &at in stack[..len].iter().rev() {
             left = self.nim_step(left, at, depth);
         }
         left
@@ -97,17 +118,24 @@ impl<'b> Walker<'b> {
             }
             "call_with_block" => {
                 let mut given = None;
-                let mut parts = vec![self.nim_body_of(last, line, depth)];
+                let mut first_body = Some(self.nim_body_of(last, line, depth));
+                let mut parts: Vec<Expr> = Vec::new();
                 for part in self.nim_children(last) {
                     let k = self.kind(part);
                     if given.is_none() && k == "parameters" {
                         given = Some(part);
                     } else if k.ends_with("_clause") {
+                        if let Some(head) = first_body.take() {
+                            parts.push(head);
+                        }
                         parts.push(self.nim_body_of(part, self.line(part), depth));
                     }
                 }
                 let params = given.map_or_else(Vec::new, |given| self.nim_items_of(given, depth));
-                let body = if parts.len() > 1 { Expr::body(parts, line, end) } else { parts.remove(0) };
+                let body = match first_body {
+                    Some(only) => only,
+                    None => Expr::body(parts, line, end),
+                };
                 Expr::block(left, params, body, end)
             }
             "exported" => Expr::new(Node::Exported(Box::new(left)), line, end),
