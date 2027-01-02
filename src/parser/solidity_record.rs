@@ -15,6 +15,14 @@ pub(crate) struct Writer<'s, S: Sink> {
     /// The type of each name that is declared with one: none if it is not the
     /// same in all of the file.
     types: BTreeMap<String, Option<String>>,
+    /// Function-scoped `(fn_key, var_name) -> Option<type>` so a parameter or
+    /// local variable with different types in different functions is not lost
+    /// when the file-wide entry collides.
+    scoped_types: BTreeMap<(String, String), Option<String>>,
+    /// Declared single return types: `"returns <Owner>.<fn>"` or `"returns <fn>"`.
+    returns: BTreeMap<String, Option<String>>,
+    /// Key of the enclosing function (`Owner.fn` or `fn`), when inside one.
+    current_fn: Option<String>,
 }
 
 /// The path of a base: `A` for `A(b)`.
@@ -25,23 +33,87 @@ fn base(expr: &Expr) -> Option<String> {
     }
 }
 
+/// The dotted path of `base.name`, looking through any `[index]` on `base`:
+/// `tokens[i].transfer` -> `Some("tokens.transfer")`.
+fn indexed_path(base: &Expr, name: &str) -> Option<String> {
+    let mut cur = base;
+    let mut saw_index = false;
+    while let Node::Index(inner, _) = &cur.node {
+        cur = inner;
+        saw_index = true;
+    }
+    if !saw_index {
+        return None;
+    }
+    cur.path().map(|p| format!("{p}.{name}"))
+}
+
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: BTreeMap::new() };
+        let mut writer = Writer {
+            sink,
+            types: BTreeMap::new(),
+            scoped_types: BTreeMap::new(),
+            returns: BTreeMap::new(),
+            current_fn: None,
+        };
         writer.statement(program);
-        let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
-        writer.sink.facts().vars.extend(known);
+        let Writer { sink, types, scoped_types, returns, .. } = writer;
+        let vars = &mut sink.facts().vars;
+        vars.reserve(types.len() + returns.len());
+        for (name, class) in &types {
+            if let Some(class) = class {
+                vars.push((name.clone(), class.clone()));
+            }
+        }
+        for (key, class) in returns {
+            if let Some(class) = class {
+                vars.push((key, class));
+            }
+        }
+        for ((fn_key, name), class) in scoped_types {
+            if let Some(class) = class {
+                if matches!(types.get(&name), Some(None)) {
+                    vars.push((format!("local {fn_key} {name}"), class));
+                }
+            }
+        }
+    }
+
+    fn record_return(&mut self, of: Option<&Expr>) {
+        let Some(fn_key) = &self.current_fn else { return };
+        let class = of.and_then(Expr::path);
+        let key = format!("returns {fn_key}");
+        if let Some(known) = self.returns.get_mut(&key) {
+            if known.as_deref() != class.as_deref() {
+                *known = None;
+            }
+        } else {
+            self.returns.insert(key, class);
+        }
     }
 
     fn typed(&mut self, name: &str, of: Option<&Expr>) {
         let class = of.and_then(Expr::path);
-        let class = class.as_deref().and_then(|class| class.rsplit('.').next());
+        let class_ref = class.as_deref();
         if let Some(known) = self.types.get_mut(name) {
-            if known.as_deref() != class {
+            if known.as_deref() != class_ref {
                 *known = None;
             }
         } else {
-            self.types.insert(name.to_string(), class.map(str::to_string));
+            self.types.insert(name.to_string(), class.clone());
+        }
+        if let Some(fn_key) = &self.current_fn {
+            if !name.starts_with("using ") {
+                let key = (fn_key.clone(), name.to_string());
+                if let Some(known) = self.scoped_types.get_mut(&key) {
+                    if known.as_deref() != class_ref {
+                        *known = None;
+                    }
+                } else {
+                    self.scoped_types.insert(key, class);
+                }
+            }
         }
     }
 
@@ -74,7 +146,13 @@ impl<'s, S: Sink> Writer<'s, S> {
                 });
                 self.sink.facts().imports.extend(imports);
             }
-            Node::Declared(of, name) => self.typed(name, of.as_deref()),
+            Node::Declared(of, name) => {
+                if name == "return" {
+                    self.record_return(of.as_deref());
+                } else if !name.is_empty() {
+                    self.typed(name, of.as_deref());
+                }
+            }
             Node::Case(_) => {}
             _ => self.plain(expr),
         }
@@ -121,8 +199,10 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Constant | Node::Text(_) | Node::Case(_) => {}
             Node::Name(name) => atoms.push(atom(name)),
             Node::Declared(of, name) => {
-                self.typed(name, of.as_deref());
-                atoms.push(atom(name));
+                if !name.is_empty() {
+                    self.typed(name, of.as_deref());
+                    atoms.push(atom(name));
+                }
             }
             Node::Merge(items) => items.iter().for_each(|item| self.value(item, atoms)),
             Node::Member(base, ..) => match expr.path() {
@@ -220,12 +300,17 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn define(&mut self, routine: &Routine, expr: &Expr) {
         let mut names = Vec::new();
         routine.params.iter().for_each(|param| param.names(&mut names));
+        names.retain(|name| !name.is_empty());
         let owner = self.sink.owner();
-        self.sink.open_in(routine.name.clone().unwrap_or_default(), owner, names, expr.line);
+        let fn_name = routine.name.clone().unwrap_or_default();
+        let fn_key = if owner.is_empty() { fn_name.clone() } else { format!("{owner}.{fn_name}") };
+        self.sink.open_in(fn_name, owner, names, expr.line);
         if expr.shown {
             self.expose();
         }
+        let prev_fn = self.current_fn.replace(fn_key);
         routine.params.iter().chain(&routine.body).for_each(|item| self.statement(item));
+        self.current_fn = prev_fn;
         self.sink.close(expr.end);
     }
 
@@ -233,7 +318,11 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn called(&mut self, callee: &Expr, args: &[Expr], atoms: &mut Vec<String>) {
         let (path, receiver, line) = match &callee.node {
             Node::Name(name) => (name.clone(), "0".to_string(), callee.line),
-            Node::Member(base, name, line) => (callee.path().unwrap_or_else(|| format!(".{name}")), self.merge(base), *line),
+            Node::Member(base, name, line) => (
+                callee.path().or_else(|| indexed_path(base, name)).unwrap_or_else(|| format!(".{name}")),
+                self.merge(base),
+                *line,
+            ),
             // `f(x)(y)`: what is called has no name to follow.
             _ => {
                 self.value(callee, atoms);
@@ -283,8 +372,10 @@ impl<'s, S: Sink> Writer<'s, S> {
         match (&target.node, target.path()) {
             (_, Some(path)) => names.push(path),
             (Node::Declared(of, name), _) => {
-                self.typed(name, of.as_deref());
-                names.push(name.clone());
+                if !name.is_empty() {
+                    self.typed(name, of.as_deref());
+                    names.push(name.clone());
+                }
             }
             (Node::Merge(items), _) => items.iter().for_each(|item| self.targets(item, names, calls, weak)),
             (Node::Index(base, inner), _) => {

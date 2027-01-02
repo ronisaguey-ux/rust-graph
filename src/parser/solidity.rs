@@ -53,7 +53,12 @@ impl Parser<'_> {
             if !matches!(token.class, Class::Blank | Class::Comment) {
                 toks.push((token, line));
             }
-            line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            if matches!(
+                token.class,
+                Class::Blank | Class::Comment | Class::Text | Class::Pragma | Class::Import | Class::Using | Class::Type
+            ) {
+                line += self.src[token.start..token.end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            }
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
         let mut items = Vec::new();
@@ -82,8 +87,13 @@ impl<'a> Reader<'a> {
 
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
-        if let Some((_, line)) = self.toks.get(self.at) {
-            self.line = line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+        if let Some((token, line)) = self.toks.get(self.at) {
+            let nl = if matches!(token.class, Class::Text | Class::Pragma | Class::Import | Class::Using | Class::Type) {
+                text.iter().filter(|byte| **byte == b'\n').count() as u32
+            } else {
+                0
+            };
+            self.line = line + nl;
             self.at += 1;
         }
         text
