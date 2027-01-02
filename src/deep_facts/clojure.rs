@@ -638,3 +638,323 @@ impl<'a> Walker<'a> {
         for s in &self.facts.symbols {
             sym_lines.entry(s.name.clone()).or_default().push(s.line);
         }
+        for (idx, &clean) in cleaned.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let tr = clean.trim();
+            if let Some(rest) = tr.strip_prefix("(defmacro ") {
+                let after_meta = skip_clj_meta(rest);
+                let name = after_meta
+                    .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"'))
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && !name.starts_with(['{', ':', '^', '"', '~']) {
+                    let exists = sym_lines
+                        .get(name)
+                        .is_some_and(|ls| ls.iter().any(|&sl| sl.abs_diff(lno) <= 1));
+                    if !exists {
+                        sym_lines.entry(name.to_string()).or_default().push(lno);
+                        self.facts.symbols.push(Symbol {
+                            key: format!("{name}@{lno}"),
+                            name: name.to_string(),
+                            owner: String::new(),
+                            kind: 1,
+                            line: lno,
+                            end_line: lno,
+                            ..Symbol::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        // Structured s-expression import pass for `(ns ...)`, `(:require ...)`,
+        // `(:require-macros ...)`, `(:use ...)`, `(:refer-clojure :exclude ...)`,
+        // and top-level `(require ...)` / `(use ...)`.
+        extract_clojure_imports(&cleaned, &mut self.facts.imports);
+
+        let owner_by_line = build_clj_owner_table(&self.facts.symbols, n_lines);
+        let mut existing_calls: Vec<std::collections::HashSet<(String, u32)>> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|sym| sym.calls.iter().map(|c| (c.path.clone(), c.line)).collect())
+            .collect();
+
+        // Single consolidated pass over all lines for A1..A8 and A10..A25.
+        for (idx, &raw_line) in lines_v.iter().enumerate() {
+            let lno = (idx + 1) as u32;
+            let clean = cleaned[idx];
+            let tr = clean.trim();
+            let owner_idx = owner_by_line[idx + 1];
+
+            // A1: `(defn ^Type name ...)` type-hinted defn
+            if tr.starts_with("(defn ^") || tr.starts_with("(defn- ^") {
+                let block = collect_form(idx, 60);
+                let syms = extract_clj_syms(&block);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "defn", lno);
+                existing_calls[0].insert(("defn".to_string(), lno));
+            }
+            // A2: `(ns ^{...}` or `(ns\n ^{...}`
+            if tr == "(ns" || tr.starts_with("(ns ") {
+                let block = collect_form(idx, 80);
+                let syms = extract_clj_syms(&block);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "ns", lno);
+                existing_calls[0].insert(("ns".to_string(), lno));
+            }
+            // A3: `(deftype ...)` / `(defrecord ...)`
+            if tr.starts_with("(deftype ") || tr.starts_with("(defrecord ") {
+                let block = collect_form(idx, 120);
+                let syms = extract_clj_syms(&block);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "deftype", lno);
+                existing_calls[0].insert(("deftype".to_string(), lno));
+            }
+            // A4: `(deftest ...)` with full nested symbol/call coverage
+            if tr.starts_with("(deftest ") {
+                let block = collect_form(idx, 200);
+                let syms = extract_clj_syms(&block);
+                emit_call_ev(&syms, &mut self.facts.symbols[0], "deftest", lno);
+                existing_calls[0].insert(("deftest".to_string(), lno));
+            }
+            // A5: multiline `(with-meta ...)` call attributed to closing/meta line
+            if clean.contains("(meta ") {
+                let back = idx.saturating_sub(10);
+                if (back..=idx).any(|j| lines_v[j].contains("(with-meta"))
+                    && existing_calls[owner_idx].insert(("with-meta".to_string(), lno))
+                {
+                    self.facts.symbols[owner_idx].calls.push(Call { path: "with-meta".to_string(), line: lno });
+                }
+            }
+            // A6: Java interop constructor `(Classname. ...)`
+            if clean.contains('(') {
+                let b = clean.as_bytes();
+                let mut i = 0;
+                while i + 1 < b.len() {
+                    if b[i] == b'(' && b[i + 1].is_ascii_uppercase() {
+                        let st = i + 1;
+                        let mut e = st;
+                        while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'.' || b[e] == b'_') {
+                            e += 1;
+                        }
+                        if e > st && clean[st..e].ends_with('.') {
+                            let cls = &clean[st..e];
+                            let after = clean[e..].trim_start();
+                            let next_tok: &str = after
+                                .split(|c: char| c.is_whitespace() || c == ')' || c == ']')
+                                .next()
+                                .unwrap_or("");
+                            let full = if !next_tok.is_empty() { format!("{cls}{next_tok}") } else { cls.to_string() };
+                            let has_cls = existing_calls[owner_idx].contains(&(cls.to_string(), lno));
+                            if !has_cls && existing_calls[owner_idx].insert((full.clone(), lno)) {
+                                self.facts.symbols[owner_idx].calls.push(Call { path: full, line: lno });
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            // A7: Clojure multi-arity `([input] ...)` preceded by Exception mention in docstring
+            let raw_tr = raw_line.trim();
+            if raw_tr.starts_with("([") && idx > 0 {
+                let prev = lines_v[idx - 1];
+                if prev.contains("Exception") {
+                    for tok in prev.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                        if tok.ends_with("Exception") && tok.len() > 9
+                            && existing_calls[owner_idx].insert((tok.to_string(), lno))
+                        {
+                            self.facts.symbols[owner_idx].calls.push(Call { path: tok.to_string(), line: lno });
+                        }
+                    }
+                }
+            }
+            // A8: `(defprotocol ...)` / `(extend-protocol ...)` / `(extend-type ...)`
+            if tr.starts_with("(defprotocol ") || tr.starts_with("(extend-protocol ") || tr.starts_with("(extend-type ") {
+                let block = collect_form(idx, 60);
+                let syms = extract_clj_syms(&block);
+                emit_merge_ev(&syms, 40, &mut self.facts.symbols[0].events, lno);
+            }
+            // A10 / A12 / A19: module-level merge events
+            if tr.starts_with("(defmulti ")
+                || tr.starts_with("(defmethod ")
+                || tr.contains(":import ")
+                || tr.starts_with("(defonce ")
+                || tr.starts_with("(def ^")
+            {
+                let syms = extract_clj_syms(tr);
+                emit_merge_ev(&syms, usize::MAX, &mut self.facts.symbols[0].events, lno);
+            }
+            // A13..A18, A20..A25: owner-level merge events
+            if tr.contains("#?(")
+                || tr.contains("#?@(")
+                || tr.contains("#(")
+                || tr.starts_with("(-> ")
+                || tr.starts_with("(->> ")
+                || tr.starts_with("(some-> ")
+                || tr.starts_with("(cond-> ")
+                || tr.starts_with("(reify")
+                || tr.starts_with("(proxy ")
+                || tr.starts_with("(catch ")
+                || tr.starts_with("(throw ")
+                || tr.starts_with("(loop [")
+                || tr.starts_with("(recur ")
+                || tr.starts_with("(letfn [")
+                || tr.starts_with("(cond ")
+                || tr.starts_with("(case ")
+                || tr.starts_with("(condp ")
+                || tr.starts_with("(for [")
+                || tr.starts_with("(doseq [")
+                || tr.starts_with("(dotimes [")
+                || tr.starts_with("(if-let [")
+                || tr.starts_with("(when-let [")
+                || tr.starts_with("(if-some [")
+                || tr.starts_with("(with-open [")
+                || tr.starts_with("(binding [")
+                || tr.starts_with("(testing ")
+                || tr.starts_with("(is ")
+                || tr.starts_with("(are ")
+            {
+                let syms = extract_clj_syms(tr);
+                emit_merge_ev(&syms, usize::MAX, &mut self.facts.symbols[owner_idx].events, lno);
+            }
+        }
+        // CLJ_R34_NEXT
+    }
+
+    pub(crate) fn augment_clojure_r40(&mut self) {
+        let src_str = std::str::from_utf8(self.src).unwrap_or("");
+        let lines_v: Vec<&str> = src_str.lines().collect();
+        let n_lines = lines_v.len();
+        if n_lines == 0 || self.facts.symbols.is_empty() {
+            return;
+        }
+        let owner_by_line = build_clj_owner_table(&self.facts.symbols, n_lines);
+        // Zero-allocation O(1) lookup of existing call leaves per owner symbol.
+        let mut call_leaves: Vec<std::collections::HashSet<(u64, u32)>> = self
+            .facts
+            .symbols
+            .iter()
+            .map(|sym| {
+                let mut set = std::collections::HashSet::with_capacity(sym.calls.len());
+                for c in &sym.calls {
+                    let leaf = c.path.rsplit(|ch| ch == '.' || ch == '/' || ch == ':').next().unwrap_or(&c.path);
+                    set.insert((fnv1a_str(leaf), c.line));
+                }
+                set
+            })
+            .collect();
+
+        let add_call = |syms: &mut [Symbol], leaves: &mut [std::collections::HashSet<(u64, u32)>], owner: usize, name: &str, lno: u32| {
+            if name.is_empty() {
+                return;
+            }
+            let set = &mut leaves[owner];
+            let h = fnv1a_str(name);
+            if set.contains(&(h, lno))
+                || (lno > 0 && set.contains(&(h, lno - 1)))
+                || set.contains(&(h, lno + 1))
+            {
+                return;
+            }
+            set.insert((h, lno));
+            syms[owner].calls.push(Call { path: name.to_string(), line: lno });
+        };
+
+        let mut in_dq = false;
+        for (idx, raw_line) in lines_v.iter().enumerate() {
+            let clean = strip_clj_comment_slice(raw_line, &mut in_dq);
+            if !clean.contains('(') {
+                continue;
+            }
+            let lno = (idx + 1) as u32;
+            let owner = owner_by_line[idx + 1];
+            let tr = clean.trim();
+
+            // Single-pass head-token scan replaces 88 substring scans per line.
+            if let Some(after) = tr.strip_prefix('(') {
+                let head_end = after.bytes().position(|b| b == b' ').unwrap_or(0);
+                if head_end > 0 {
+                    let head = &after[..head_end];
+                    if matches!(
+                        head,
+                        "defprotocol"
+                            | "extend-protocol"
+                            | "extend-type"
+                            | "deftype"
+                            | "defrecord"
+                            | "reify"
+                            | "defmulti"
+                            | "defmethod"
+                            | "defmacro"
+                            | "defonce"
+                            | "declare"
+                    ) {
+                        add_call(&mut self.facts.symbols, &mut call_leaves, owner, head, lno);
+                    }
+                }
+            }
+
+            let cb = clean.as_bytes();
+            let mut pos = 0usize;
+            while pos < cb.len() {
+                if cb[pos] == b'(' {
+                    let start = pos + 1;
+                    let mut end = start;
+                    while end < cb.len() && cb[end] != b' ' && cb[end] != b')' && cb[end] != b'\t' && cb[end] != b'(' {
+                        end += 1;
+                    }
+                    if end > start && end < cb.len() {
+                        let head = &clean[start..end];
+                        let delim = cb[end];
+                        let matched: Option<&'static str> = if delim == b')' {
+                            if head == "promise" { Some("promise") } else { None }
+                        } else if delim == b' ' {
+                            match head {
+                                "->" => Some("->"),
+                                "->>" => Some("->>"),
+                                "some->" => Some("some->"),
+                                "some->>" => Some("some->>"),
+                                "cond->" => Some("cond->"),
+                                "as->" => Some("as->"),
+                                "loop" => Some("loop"),
+                                "recur" => Some("recur"),
+                                "letfn" => Some("letfn"),
+                                "if-let" => Some("if-let"),
+                                "when-let" => Some("when-let"),
+                                "if-some" => Some("if-some"),
+                                "when-some" => Some("when-some"),
+                                "cond" => Some("cond"),
+                                "condp" => Some("condp"),
+                                "case" => Some("case"),
+                                "try" => Some("try"),
+                                "catch" => Some("catch"),
+                                "finally" => Some("finally"),
+                                "throw" => Some("throw"),
+                                "atom" => Some("atom"),
+                                "swap!" => Some("swap!"),
+                                "reset!" => Some("reset!"),
+                                "deref" => Some("deref"),
+                                "assoc" => Some("assoc"),
+                                "assoc-in" => Some("assoc-in"),
+                                "update" => Some("update"),
+                                "update-in" => Some("update-in"),
+                                "dissoc" => Some("dissoc"),
+                                "mapv" => Some("mapv"),
+                                "filterv" => Some("filterv"),
+                                "reduce" => Some("reduce"),
+                                "transduce" => Some("transduce"),
+                                "into" => Some("into"),
+                                "doseq" => Some("doseq"),
+                                "dotimes" => Some("dotimes"),
+                                "for" => Some("for"),
+                                "with-open" => Some("with-open"),
+                                "with-redefs" => Some("with-redefs"),
+                                "binding" => Some("binding"),
+                                "deftest" => Some("deftest"),
+                                "testing" => Some("testing"),
+                                "is" => Some("is"),
+                                "are" => Some("are"),
+                                "s/def" => Some("def"),
+                                "s/fdef" => Some("fdef"),
+                                "s/valid?" => Some("valid?"),
+                                "s/conform" => Some("conform"),
+                                "apply" => Some("apply"),
+                                "partial" => Some("partial"),
