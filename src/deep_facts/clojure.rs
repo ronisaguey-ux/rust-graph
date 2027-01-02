@@ -958,3 +958,323 @@ impl<'a> Walker<'a> {
                                 "s/conform" => Some("conform"),
                                 "apply" => Some("apply"),
                                 "partial" => Some("partial"),
+                                "comp" => Some("comp"),
+                                "juxt" => Some("juxt"),
+                                "ex-info" => Some("ex-info"),
+                                "ex-data" => Some("ex-data"),
+                                "ex-message" => Some("ex-message"),
+                                "future" => Some("future"),
+                                "deliver" => Some("deliver"),
+                                "delay" => Some("delay"),
+                                "dosync" => Some("dosync"),
+                                "alter" => Some("alter"),
+                                "ref-set" => Some("ref-set"),
+                                "commute" => Some("commute"),
+                                "doto" => Some("doto"),
+                                "proxy" => Some("proxy"),
+                                "gen-class" => Some("gen-class"),
+                                "lazy-seq" => Some("lazy-seq"),
+                                "lazy-cat" => Some("lazy-cat"),
+                                "doall" => Some("doall"),
+                                "dorun" => Some("dorun"),
+                                "with-meta" => Some("with-meta"),
+                                "vary-meta" => Some("vary-meta"),
+                                "meta" => Some("meta"),
+                                "require" => Some("require"),
+                                "refer" => Some("refer"),
+                                "in-ns" => Some("in-ns"),
+                                "alias" => Some("alias"),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(name) = matched {
+                            add_call(&mut self.facts.symbols, &mut call_leaves, owner, name, lno);
+                        }
+                        pos = end;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+
+            // A17: reader conditionals
+            if clean.contains("#?(") || clean.contains("#?@(") {
+                let b = clean.as_bytes();
+                let mut parts: Vec<String> = Vec::new();
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let mut in_s = false;
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'\\' && in_s { i += 2; continue; }
+                    if b[i] == b'"' { in_s = !in_s; i += 1; continue; }
+                    if !in_s && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                        let st = i;
+                        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'?' | b'!')) {
+                            i += 1;
+                        }
+                        let tok = &clean[st..i];
+                        if !tok.is_empty() && seen.insert(tok) {
+                            parts.push(format!("[\"n\",\"{tok}\"]"));
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                if !parts.is_empty() {
+                    let ev = format!("{{\"k\":\"x\",\"l\":{lno},\"t\":[],\"v\":[\"m\",[{}]]}}", parts.join(","));
+                    let events = &mut self.facts.symbols[owner].events;
+                    if !events.is_empty() {
+                        events.push(',');
+                    }
+                    events.push_str(&ev);
+                }
+            }
+        }
+    }
+}
+
+/// Token for lightweight s-expression parsing of Clojure `ns` / `require` / `use` forms.
+enum CljSex<'a> {
+    Open(u8, u32),   // b'(' | b'[' | b'{'
+    Close,
+    Atom(&'a str, u32),
+    Str(&'a str, u32),
+}
+
+fn tokenize_clj_sex<'a>(cleaned: &[&'a str], start_line: usize, max_lines: usize) -> Vec<CljSex<'a>> {
+    let mut out = Vec::with_capacity(64);
+    let mut depth = 0i32;
+    let mut in_dq = false;
+    for j in start_line..cleaned.len().min(start_line + max_lines) {
+        let lno = (j + 1) as u32;
+        let line = cleaned[j];
+        let b = line.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if in_dq {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    in_dq = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b[i] {
+                b';' => break,
+                b' ' | b'\t' | b'\r' | b'\n' | b',' | b'\'' | b'`' | b'~' | b'@' => {
+                    i += 1;
+                }
+                b'#' => {
+                    // Skip reader conditional `#?(` / `#?@(` prefix, keeping the `(`.
+                    i += 1;
+                    if i < b.len() && b[i] == b'?' {
+                        i += 1;
+                        if i < b.len() && b[i] == b'@' {
+                            i += 1;
+                        }
+                    } else if i < b.len() && b[i] == b'_' {
+                        i += 1;
+                    }
+                }
+                b'^' => {
+                    // Skip metadata annotation `^:foo`, `^Type`, or `^{...}`.
+                    i += 1;
+                    if i < b.len() && b[i] == b'{' {
+                        let mut md = 0i32;
+                        let mut md_dq = false;
+                        while i < b.len() {
+                            if md_dq {
+                                if b[i] == b'\\' && i + 1 < b.len() { i += 2; continue; }
+                                if b[i] == b'"' { md_dq = false; }
+                            } else if b[i] == b'"' {
+                                md_dq = true;
+                            } else if b[i] == b'{' {
+                                md += 1;
+                            } else if b[i] == b'}' {
+                                md -= 1;
+                                if md == 0 { i += 1; break; }
+                            }
+                            i += 1;
+                        }
+                    } else {
+                        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+                            i += 1;
+                        }
+                    }
+                }
+                b'"' => {
+                    let st = i + 1;
+                    i += 1;
+                    let mut closed = false;
+                    while i < b.len() {
+                        if b[i] == b'\\' && i + 1 < b.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if b[i] == b'"' {
+                            out.push(CljSex::Str(&line[st..i], lno));
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        in_dq = true;
+                    }
+                }
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    out.push(CljSex::Open(b[i], lno));
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    out.push(CljSex::Close);
+                    i += 1;
+                    if depth <= 0 {
+                        return out;
+                    }
+                }
+                _ => {
+                    let st = i;
+                    while i < b.len()
+                        && !b[i].is_ascii_whitespace()
+                        && !matches!(b[i], b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b',' | b';')
+                    {
+                        i += 1;
+                    }
+                    if i > st {
+                        out.push(CljSex::Atom(&line[st..i], lno));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if depth <= 0 && !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+fn skip_sex_form(toks: &[CljSex<'_>], mut i: usize) -> usize {
+    if i >= toks.len() {
+        return i;
+    }
+    match toks[i] {
+        CljSex::Open(_, _) => {
+            let mut d = 1i32;
+            i += 1;
+            while i < toks.len() && d > 0 {
+                match toks[i] {
+                    CljSex::Open(_, _) => d += 1,
+                    CljSex::Close => d -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i
+        }
+        _ => i + 1,
+    }
+}
+
+fn push_unique_import(
+    imports: &mut Vec<Import>,
+    seen: &mut std::collections::HashSet<(String, String, String, u8)>,
+    line: u32,
+    module: String,
+    name: String,
+    alias: String,
+    kind: u8,
+) {
+    if module.is_empty() {
+        return;
+    }
+    let key = (module.clone(), name.clone(), alias.clone(), kind);
+    if seen.insert(key) {
+        imports.push(Import { line, module, name, alias, kind });
+    }
+}
+
+fn parse_clj_require_spec(
+    toks: &[CljSex<'_>],
+    start: usize,
+    prefix: Option<&str>,
+    is_use: bool,
+    imports: &mut Vec<Import>,
+    seen: &mut std::collections::HashSet<(String, String, String, u8)>,
+) -> usize {
+    if start >= toks.len() {
+        return start;
+    }
+    match toks[start] {
+        CljSex::Atom(sym, lno) => {
+            if !sym.starts_with(':') {
+                let module = match prefix {
+                    Some(p) => format!("{p}.{sym}"),
+                    None => sym.to_string(),
+                };
+                if is_use {
+                    push_unique_import(imports, seen, lno, module, String::new(), String::new(), crate::facts::IMPORT_STAR);
+                } else {
+                    push_unique_import(imports, seen, lno, module.clone(), String::new(), module, crate::facts::IMPORT_MODULE);
+                }
+            }
+            start + 1
+        }
+        CljSex::Open(open_ch, open_lno) if open_ch == b'[' || open_ch == b'(' => {
+            let end = skip_sex_form(toks, start);
+            let inner = &toks[start + 1..end.saturating_sub(1)];
+            if inner.is_empty() {
+                return end;
+            }
+            let (raw_ns, ns_lno) = match inner[0] {
+                CljSex::Atom(s, l) if !s.starts_with(':') => (s, l),
+                CljSex::Str(s, l) if !s.is_empty() => (s, l),
+                _ => {
+                    // Reader conditional `(:clj [...] :cljs [...])` inside a clause.
+                    let mut k = 0;
+                    while k < inner.len() {
+                        if let CljSex::Atom(s, _) = inner[k] {
+                            if s.starts_with(':') && k + 1 < inner.len() {
+                                k = parse_clj_require_spec(inner, k + 1, prefix, is_use, imports, seen);
+                                continue;
+                            }
+                        }
+                        k = skip_sex_form(inner, k);
+                    }
+                    return end;
+                }
+            };
+            let module = match prefix {
+                Some(p) => format!("{p}.{raw_ns}"),
+                None => raw_ns.to_string(),
+            };
+            // Check for prefix list: `[clojure [string :as str] [set :refer [union]]]`
+            let is_prefix_list = inner.len() > 1
+                && match inner[1] {
+                    CljSex::Open(b'[' | b'(', _) => true,
+                    CljSex::Atom(s, _) => !s.starts_with(':'),
+                    _ => false,
+                };
+            if is_prefix_list {
+                let mut k = 1;
+                while k < inner.len() {
+                    k = parse_clj_require_spec(inner, k, Some(&module), is_use, imports, seen);
+                }
+                return end;
+            }
+
+            let mut alias: Option<String> = None;
+            let mut had_refer = false;
+            let mut had_star = false;
+            let mut k = 1;
+            while k < inner.len() {
