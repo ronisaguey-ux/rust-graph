@@ -202,3 +202,90 @@ let use_it x =
     ];
     both("external_types", body, &facts, &[r#"["word""#, r#"["w1""#, r#"["raw_t""#, r#"["local""#]);
 }
+
+/// Build a multi-file OCaml project and return the graph JSON for `reader`.
+fn build_tree(name: &str, files: &[(&str, &str)], reader: Option<&str>) -> String {
+    let folder = format!("rg-ocaml-tree-{}-{name}{}", std::process::id(), reader.unwrap_or("--both"));
+    let dir = std::env::temp_dir().join(folder);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("clean stale temp dir");
+    }
+    for (rel, body) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(path, body).expect("write sample file");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+        .args(reader)
+        .env("RG_AUDIT", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(&dir).expect("the directory is removed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+#[test]
+fn module_imports_and_qualified_calls_resolve_across_files() {
+    let files = [
+        ("stdlib.ml", "let invalid_arg msg = msg\n"),
+        ("utils.mli", "val helper : int -> int\n"),
+        ("utils.ml", "let helper x = x + 1\n"),
+        ("iface.mli", "val only_sig : int -> int\n"),
+        ("camelCase.ml", "let step x = x + 2\n"),
+        ("extra.ml", "let bump x = x + 3\n"),
+        (
+            "foo.ml",
+            "module Sub = struct\n  let inner x = x\nend\nmodule Local = struct\n  let exported x = x\nend\ninclude Local\nmodule Private = struct\n  let hidden x = x\nend\nopen Private\n",
+        ),
+        ("dir_a/dup.ml", "let collide x = x\n"),
+        ("dir_b/dup.ml", "let collide x = x\n"),
+        (
+            "main.ml",
+            r#"open Utils
+open Foo.Sub
+module C = CamelCase
+module E = Stdlib__Extra
+module I = Iface
+let run x =
+  let a = helper x in
+  let b = Utils.helper a in
+  let c = inner b in
+  let d = Foo.exported c in
+  let e = C.step d in
+  let f = E.bump e in
+  let g = Stdlib.Utils.helper f in
+  let h = invalid_arg g in
+  let _ = Foo.hidden h in
+  Dup.collide h
+"#,
+        ),
+    ];
+    let audited = build_tree("resolve", &files, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "resolve falls back:\n{audited}");
+    for reader in ["--lexer", "--deep"] {
+        let graph = build_tree("resolve", &files, Some(reader));
+        for expected in [
+            r#""file":"main.ml","line":1,"module":"Utils","name":"","alias":"Utils","star":true,"target":"utils.ml""#,
+            r#""file":"main.ml","line":2,"module":"Foo.Sub","name":"","alias":"Foo.Sub","star":true,"target":"foo.ml""#,
+            r#""file":"main.ml","line":3,"module":"CamelCase","name":"","alias":"C","star":false,"target":"camelCase.ml""#,
+            r#""file":"main.ml","line":4,"module":"Stdlib__Extra","name":"","alias":"E","star":false,"target":"extra.ml""#,
+            r#""file":"main.ml","line":5,"module":"Iface","name":"","alias":"I","star":false,"target":"iface.mli""#,
+            r#"["helper",7,"utils.ml:helper""#,
+            r#"["Utils.helper",8,"utils.ml:helper""#,
+            r#"["inner",9,"foo.ml:Sub.inner""#,
+            r#"["Foo.exported",10,"foo.ml:Local.exported""#,
+            r#"["C.step",11,"camelCase.ml:step""#,
+            r#"["E.bump",12,"extra.ml:bump""#,
+            r#"["Stdlib.Utils.helper",13,"utils.ml:helper""#,
+            r#"["invalid_arg",14,"stdlib.ml:invalid_arg""#,
+            r#"["Foo.hidden",15,null"#,
+            r#"["Dup.collide",16,null"#,
+        ] {
+            assert!(graph.contains(expected), "{reader} missing {expected} in:\n{graph}");
+        }
+    }
+}

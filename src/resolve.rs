@@ -1008,6 +1008,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.is_scala_file(from) {
             return self.scala_module_file(module, from);
         }
+        if self.index.families[from as usize] == family("ML") {
+            return self.ocaml_module_file(module, from);
+        }
         if self.index.families[from as usize] == family("PHP") && !module.contains('/') && !module.ends_with(".php") {
             return None;
         }
@@ -1306,6 +1309,164 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             return try_std(&lower, false);
         }
         None
+    }
+
+    /// Look up an OCaml compilation unit by its exact stem (`fooBar`, `foobar`,
+    /// or `FooBar`). Within `family("ML")`, prefers `.ml` over `.mli` (an
+    /// interface paired with an implementation is one module, not an ambiguity),
+    /// and prefers the importer's directory before a unique match in the tree.
+    fn ocaml_stem_file(&self, stem: &str, from: u32) -> Option<u32> {
+        let fam = family("ML");
+        let dir = parent(self.index.paths[from as usize].as_str());
+        let mut near_ml: Option<u32> = None;
+        let mut near_ml_n = 0u32;
+        let mut near_mli: Option<u32> = None;
+        let mut near_mli_n = 0u32;
+        let mut any_ml: Option<u32> = None;
+        let mut any_ml_n = 0u32;
+        let mut any_mli: Option<u32> = None;
+        let mut any_mli_n = 0u32;
+        for &candidate in self.index.candidates(stem) {
+            if candidate == from || self.index.families[candidate as usize] != fam {
+                continue;
+            }
+            let path = self.index.paths[candidate as usize].as_str();
+            let is_ml = path.ends_with(".ml");
+            let is_mli = !is_ml && path.ends_with(".mli");
+            if !is_ml && !is_mli {
+                continue;
+            }
+            let same_dir = parent(path) == dir;
+            if is_ml {
+                any_ml_n += 1;
+                if any_ml_n == 1 {
+                    any_ml = Some(candidate);
+                }
+                if same_dir {
+                    near_ml_n += 1;
+                    if near_ml_n == 1 {
+                        near_ml = Some(candidate);
+                    }
+                }
+            } else {
+                any_mli_n += 1;
+                if any_mli_n == 1 {
+                    any_mli = Some(candidate);
+                }
+                if same_dir {
+                    near_mli_n += 1;
+                    if near_mli_n == 1 {
+                        near_mli = Some(candidate);
+                    }
+                }
+            }
+        }
+        if near_ml_n == 1 {
+            return near_ml;
+        }
+        if near_ml_n == 0 && near_mli_n == 1 {
+            return near_mli;
+        }
+        if any_ml_n == 1 {
+            return any_ml;
+        }
+        if any_ml_n == 0 && any_mli_n == 1 {
+            return any_mli;
+        }
+        None
+    }
+
+    /// Resolve a single OCaml compilation unit name (e.g. `Lwt_sequence`,
+    /// `CamlinternalFormatBasics`, `Stdlib__Bytes`) to its `.ml`/`.mli` file.
+    /// Uses a stack buffer to uncapitalize/lowercase without heap allocation.
+    fn ocaml_unit_file(&self, unit: &str, from: u32) -> Option<u32> {
+        let bytes = unit.as_bytes();
+        if bytes.is_empty() || unit.contains('/') {
+            return None;
+        }
+        let lookup = |name: &str| -> Option<u32> {
+            let b = name.as_bytes();
+            if b.is_empty() {
+                return None;
+            }
+            let first_upper = b[0].is_ascii_uppercase();
+            let rest_upper = b[1..].iter().any(u8::is_ascii_uppercase);
+            if b.len() <= 128 {
+                let mut buf = [0u8; 128];
+                if first_upper {
+                    buf[..b.len()].copy_from_slice(b);
+                    buf[0] = b[0].to_ascii_lowercase();
+                    if let Ok(uncap) = std::str::from_utf8(&buf[..b.len()]) {
+                        if let Some(hit) = self.ocaml_stem_file(uncap, from) {
+                            return Some(hit);
+                        }
+                    }
+                }
+                if rest_upper {
+                    for (dst, &src) in buf[..b.len()].iter_mut().zip(b) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    if let Ok(lower) = std::str::from_utf8(&buf[..b.len()]) {
+                        if let Some(hit) = self.ocaml_stem_file(lower, from) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            } else {
+                if first_upper {
+                    let mut uncap = name.to_string();
+                    unsafe { uncap.as_bytes_mut()[0] = b[0].to_ascii_lowercase() };
+                    if let Some(hit) = self.ocaml_stem_file(&uncap, from) {
+                        return Some(hit);
+                    }
+                }
+                if rest_upper {
+                    let lower = name.to_ascii_lowercase();
+                    if let Some(hit) = self.ocaml_stem_file(&lower, from) {
+                        return Some(hit);
+                    }
+                }
+            }
+            self.ocaml_stem_file(name, from)
+        };
+        if let Some(hit) = lookup(unit) {
+            return Some(hit);
+        }
+        // Dune / OCaml stdlib wrapped unit convention: `Stdlib__Bytes` -> `bytes.ml`.
+        if let Some((_, tail)) = unit.split_once("__") {
+            if !tail.is_empty() {
+                return lookup(tail);
+            }
+        }
+        None
+    }
+
+    /// Split an OCaml module path (`Lwt.Infix`, `Stdlib.Bytes`, `Bigarray.Array1`)
+    /// into its target compilation unit file and any remaining submodule path.
+    fn ocaml_module_target<'b>(&self, module: &'b str, from: u32) -> Option<(u32, &'b str)> {
+        let clean = module.trim().trim_matches('.');
+        if clean.is_empty() {
+            return None;
+        }
+        match clean.split_once('.') {
+            None => self.ocaml_unit_file(clean, from).map(|file| (file, "")),
+            Some((head, rest)) => {
+                if head == "Stdlib" {
+                    let (sub, tail) = rest.split_once('.').unwrap_or((rest, ""));
+                    if let Some(file) = self.ocaml_unit_file(sub, from) {
+                        return Some((file, tail));
+                    }
+                }
+                self.ocaml_unit_file(head, from).map(|file| (file, rest))
+            }
+        }
+    }
+
+    /// OCaml module file resolution: maps capitalized compilation unit names
+    /// (and dotted submodule paths like `Lwt.Infix` or `Stdlib.Bytes`) to their
+    /// `.ml`/`.mli` files.
+    fn ocaml_module_file(&self, module: &str, from: u32) -> Option<u32> {
+        self.ocaml_module_target(module, from).map(|(file, _)| file)
     }
 
     #[inline]
@@ -1767,6 +1928,15 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 return rest.is_empty().then_some((row, false));
             }
         }
+        if rest.is_empty() && self.index.families[file as usize] == family("ML") {
+            for base in self.source.bases_of(file, "") {
+                if let Some(found) = self.method(file, &base, first, depth) {
+                    if glob_from.is_none_or(|from| self.glob_visible(&found, from)) {
+                        return Some((found, false));
+                    }
+                }
+            }
+        }
         if depth >= MAX_FOLLOW {
             return None;
         }
@@ -1808,7 +1978,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if own != family("ELM") {
             // One of Nim, D, Haskell or Dart hands on what it says it does, not
             // what it imports for itself.
-            let kept = [family("NIM"), family("D"), family("HS"), family("DART")].contains(&own);
+            let kept = [family("NIM"), family("D"), family("HS"), family("DART"), family("ML")].contains(&own);
             let imports = self.source.imports_of(file);
             let globs = imports.iter().filter(|import| import.kind == IMPORT_STAR && (!kept || import.alias.is_empty()));
             let mut seen = HashSet::new();
@@ -1955,7 +2125,17 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             names.push("default".to_string());
         }
         names.extend(rest.iter().cloned());
-        if let Some(target) = self.module_file(&import.module, from) {
+        if self.index.families[from as usize] == family("ML") {
+            if let Some((target, sub)) = self.ocaml_module_target(&import.module, from) {
+                if sub.is_empty() {
+                    self.enter(target, names.clone(), depth, None, walk);
+                } else {
+                    let mut path: Vec<String> = sub.split('.').map(str::to_string).collect();
+                    path.extend(names.iter().cloned());
+                    self.enter(target, path, depth, None, walk);
+                }
+            }
+        } else if let Some(target) = self.module_file(&import.module, from) {
             self.enter(target, names.clone(), depth, None, walk);
         }
         // `from app import dangerous` and `use a::b::helper` may name a module.
@@ -4288,7 +4468,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let star_idxs: Vec<usize> = self
             .import_index
             .as_ref()
-            .filter(|(_, _, _, stars)| !stars.is_empty() && self.holders(parts[0]).is_some())
+            .filter(|(_, _, _, stars)| !stars.is_empty() && (self.holders(parts[0]).is_some() || (facts.tag == "ML" && stars.iter().any(|&i| facts.imports[i].module.contains('.')))))
             .map(|(_, _, _, stars)| stars.clone())
             .unwrap_or_default();
         if !star_idxs.is_empty() {
@@ -4298,7 +4478,22 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 if self.import_hides(import, parts[0]) {
                     continue;
                 }
-                if let Some(target) = self.module_file(&import.module, file) {
+                if facts.tag == "ML" {
+                    if let Some((target, sub)) = self.ocaml_module_target(&import.module, file) {
+                        let hit = if sub.is_empty() {
+                            self.in_file(target, &parts, 0, Some(file))
+                        } else {
+                            let mut sub_parts: Vec<&str> = sub.split('.').collect();
+                            sub_parts.extend_from_slice(&parts);
+                            self.in_file(target, &sub_parts, 0, Some(file))
+                        };
+                        if let Some((row, constructor)) = hit {
+                            if !star_hits.iter().any(|(seen, _)| seen.file == row.file && seen.name == row.name) {
+                                star_hits.push((row, constructor));
+                            }
+                        }
+                    }
+                } else if let Some(target) = self.module_file(&import.module, file) {
                     if let Some((row, constructor)) = self.in_file(target, &parts, 0, Some(file)) {
                         if !star_hits.iter().any(|(seen, _)| seen.file == row.file && seen.name == row.name) {
                             star_hits.push((row, constructor));
@@ -4362,6 +4557,28 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if facts.tag == "ELM" {
             if let Some((row, constructor, strategy)) = self.elm_default_import(file, &parts) {
                 return bound(row, Tag::Extracted, strategy, constructor);
+            }
+        }
+        if facts.tag == "ML" {
+            if parts.len() >= 2 && parts[0].as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+                if parts[0] == "Stdlib" && parts.len() >= 3 {
+                    if let Some(target) = self.module_file(parts[1], file) {
+                        if let Some((row, constructor)) = self.in_file(target, &parts[2..], 0, None) {
+                            return bound(row, Tag::Extracted, "import", constructor);
+                        }
+                    }
+                }
+                if let Some(target) = self.module_file(parts[0], file) {
+                    if let Some((row, constructor)) = self.in_file(target, &parts[1..], 0, None) {
+                        return bound(row, Tag::Extracted, "import", constructor);
+                    }
+                }
+            } else if parts.len() == 1 && self.holders(parts[0]).is_some() {
+                if let Some(stdlib) = self.module_file("Stdlib", file) {
+                    if let Some((row, constructor)) = self.in_file(stdlib, &parts, 0, Some(file)) {
+                        return bound(row, Tag::Extracted, "star-import", constructor);
+                    }
+                }
             }
         }
         Outcome::Unknown
