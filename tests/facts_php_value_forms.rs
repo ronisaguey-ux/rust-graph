@@ -319,3 +319,51 @@ fn assigned_typed_params_and_properties_propagate_without_leaking() {
         assert_eq!(deep.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "deep var {name}");
     }
 }
+
+#[test]
+fn declared_and_inferred_return_types_agree_across_readers() {
+    let source = concat!(
+        "<?php\n",
+        "class Builder {\n",
+        "    protected Repo $repo;\n",
+        "    public function declared(): ?Response { return null; }\n",
+        "    public function fluent() {\n",
+        "        $inner = function () { return new Noise(); };\n",
+        "        return $this;\n",
+        "    }\n",
+        "    public function make(): static { return new static(); }\n",
+        "    public function factory($ok) {\n",
+        "        if (!$ok) { return null; }\n",
+        "        return new Product();\n",
+        "    }\n",
+        "    public function mixed($ok) {\n",
+        "        if ($ok) { return new Alpha(); }\n",
+        "        return new Beta();\n",
+        "    }\n",
+        "    public function scalar(): int|string|null { return 1; }\n",
+        "    public function useLocal() {\n",
+        "        $p = $this->factory(true);\n",
+        "        return $p;\n",
+        "    }\n",
+        "}\n",
+        "function collect($items) { return new Collection($items); }\n",
+    );
+    let (lexer, deep) = records(source);
+    let verdict = pipeline::loses_in(&lexer, &deep, source);
+    assert!(!verdict.lost(), "{source}: {}", verdict.detail());
+    for (name, expected) in [
+        ("Builder.repo", Some("Repo")),
+        ("returns Builder.declared", Some("Response")),
+        ("returns Builder.fluent", Some("self")),
+        ("returns Builder.make", Some("self")),
+        ("returns Builder.factory", Some("Product")),
+        ("returns Builder.mixed", None),
+        ("returns Builder.scalar", None),
+        ("returns Builder.useLocal", Some("Product")),
+        ("p", Some("Product")),
+        ("returns collect", Some("Collection")),
+    ] {
+        assert_eq!(lexer.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "lexer var {name}");
+        assert_eq!(deep.vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()), expected, "deep var {name}");
+    }
+}

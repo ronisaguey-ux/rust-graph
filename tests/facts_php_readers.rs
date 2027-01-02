@@ -260,3 +260,69 @@ class EncryptCookies {
     ];
     all("prop_param_propagation", &[("Crypto/Encrypter.php", encrypter), ("Http/EncryptCookies.php", middleware)], &facts, &[]);
 }
+
+#[test]
+fn return_types_fluent_chains_and_inherited_properties_resolve_cross_file() {
+    let collection = r##"<?php
+namespace App\Support;
+class Collection {
+  public function filter() { return new static(); }
+  public function first() { return null; }
+}
+function collect($items) { return new Collection($items); }
+"##;
+    let base = r##"<?php
+namespace App\Core;
+class Container {
+  public function make($id) { return $id; }
+}
+class Response {
+  public function withStatus($code) { return $this; }
+  public function send() { return 1; }
+}
+abstract class Manager {
+  protected $container;
+  public function __construct(Container $container) {
+    $this->container = $container;
+  }
+  public function tap() { return $this; }
+  abstract public function inspect(): Response;
+}
+"##;
+    let child = r##"<?php
+namespace App\Http;
+use App\Core\Manager;
+use function App\Support\collect;
+class CacheManager extends Manager {
+  public function flush() { return 1; }
+  public function inspect(): \App\Core\Response { return new \App\Core\Response(); }
+  public function run($items) {
+    collect($items)->filter()->first();
+    $this->tap()->flush();
+    $this->inspect()->withStatus(200)->send();
+    $this->container->make('cache');
+  }
+}
+"##;
+    let facts = [
+        r#"["collect",9,"Support/Collection.php:collect",null,0]"#,
+        r#"[".filter",9,"Support/Collection.php:Collection.filter",null,0]"#,
+        r#"[".first",9,"Support/Collection.php:Collection.first",null,0]"#,
+        r#"["self.tap",10,"Core/Base.php:Manager.tap",null,0]"#,
+        r#"[".flush",10,"Http/CacheManager.php:CacheManager.flush",null,0]"#,
+        r#"["self.inspect",11,"Http/CacheManager.php:CacheManager.inspect",null,0]"#,
+        r#"[".withStatus",11,"Core/Base.php:Response.withStatus",null,0]"#,
+        r#"[".send",11,"Core/Base.php:Response.send",null,0]"#,
+        r#"["self.container.make",12,"Core/Base.php:Container.make",null,0]"#,
+    ];
+    all(
+        "php_returns_and_inherited_props",
+        &[
+            ("Support/Collection.php", collection),
+            ("Core/Base.php", base),
+            ("Http/CacheManager.php", child),
+        ],
+        &facts,
+        &[],
+    );
+}
