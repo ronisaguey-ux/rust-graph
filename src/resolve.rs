@@ -373,6 +373,12 @@ pub struct Links {
     swift_types: RefCell<HashMap<u64, Rc<[u32]>>>,
     /// Per Swift file, `(vars, hash -> index)` for O(1) zero-clone cross-file field/return lookup.
     swift_vars: RefCell<HashMap<u32, Rc<[(u64, Box<str>)]>>>,
+    /// Per Dart file, compact sorted `(hash(key), type)` table for cross-file returns/field lookup.
+    dart_vars: RefCell<HashMap<u32, Rc<[(u64, Box<str>)]>, BuildHasherDefault<Mixer>>>,
+    /// Per Dart file, compact sorted `(hash(bare_name), type)` table of public top-level vars/getters.
+    dart_top_vars: RefCell<HashMap<u32, Rc<[(u64, Box<str>)]>, BuildHasherDefault<Mixer>>>,
+    /// Per Dart barrel/module file, merged sorted `(hash(bare_name), declaring_file, type)` across its export/part graph.
+    dart_barrel_vars: RefCell<HashMap<u32, Rc<[(u64, u32, Box<str>)]>, BuildHasherDefault<Mixer>>>,
     /// Per class-name hash, the sorted deduplicated Visual Basic files declaring that type or partial part.
     vb_types: RefCell<HashMap<u64, Rc<[u32]>>>,
 }
@@ -519,6 +525,12 @@ pub struct Resolver<'a, S: ImportSource> {
     /// Per (importing Dart file, hash(class_ref)) the file that declares that
     /// class/typedef via open or prefixed imports, avoiding repeated barrel walks.
     dart_type_owners: HashMap<(u32, u64), Option<u32>, BuildHasherDefault<Mixer>>,
+    /// Per (importing Dart file, hash(var_name)) the `(declaring_file, type_name)`
+    /// of an imported/re-exported top-level Dart variable or getter.
+    dart_imported_vars: HashMap<(u32, u64), Option<(u32, Box<str>)>, BuildHasherDefault<Mixer>>,
+    /// Per (owner_file, hash(class), hash(field)) the resolved `(type_file, type_leaf)`
+    /// of a Dart field or getter (including inherited bases), avoiding repeated base walks.
+    dart_member_types: HashMap<(u32, u64, u64), Option<(u32, Box<str>)>, BuildHasherDefault<Mixer>>,
     /// Per (importing D file, hash(class_ref)) the file that declares that
     /// class/struct/interface via open or qualified imports.
     d_type_owners: HashMap<(u32, u64), Option<u32>, BuildHasherDefault<Mixer>>,
@@ -678,6 +690,8 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             through_cache: HashMap::new(),
             matlab_packages: HashMap::new(),
             dart_type_owners: HashMap::default(),
+            dart_imported_vars: HashMap::default(),
+            dart_member_types: HashMap::default(),
             d_type_owners: HashMap::default(),
             ruby_type_owners: HashMap::default(),
         }
@@ -1864,6 +1878,340 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         let owner = self.dart_type_owner(file, base)?;
         let leaf = base.split_once('.').map_or(base, |(_, l)| l);
         self.method(owner, leaf, name, depth + 1)
+    }
+
+    /// FNV-1a hash of concatenated string slices (matches `hash(&format!(...))` with zero heap allocation).
+    fn hash_parts(parts: &[&str]) -> u64 {
+        let mut value = 0xcbf2_9ce4_8422_2325u64;
+        for part in parts {
+            for byte in part.bytes() {
+                value = (value ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        value
+    }
+
+    /// Loads and caches both cross-file member/return vars (`dart_vars`) and public
+    /// top-level var/getter types (`dart_top_vars`) for a Dart file in a single pass.
+    fn ensure_dart_vars(&mut self, file: u32) {
+        if self.links.dart_vars.borrow().contains_key(&file) {
+            return;
+        }
+        let vars = self.source.vars_of(file);
+        let mut member_pairs: Vec<(u64, Box<str>)> = Vec::new();
+        let mut top_pairs: Vec<(u64, Box<str>)> = Vec::new();
+        for (k, v) in vars.iter() {
+            if let Some(name) = k.strip_prefix("top ") {
+                if !name.starts_with('_') {
+                    top_pairs.push((hash(name), v.as_str().into()));
+                }
+            } else if let Some(rest) = k.strip_prefix("returns ") {
+                member_pairs.push((hash(k), v.as_str().into()));
+                if !rest.contains('.') && !rest.starts_with('_') {
+                    top_pairs.push((hash(rest), v.as_str().into()));
+                }
+            } else if k.contains('.') && !k.starts_with("self.") {
+                member_pairs.push((hash(k), v.as_str().into()));
+            }
+        }
+        member_pairs.sort_unstable_by_key(|&(h, _)| h);
+        top_pairs.sort_unstable_by_key(|&(h, _)| h);
+        top_pairs.dedup_by_key(|(h, _)| *h);
+        self.links.dart_vars.borrow_mut().insert(file, Rc::from(member_pairs));
+        self.links.dart_top_vars.borrow_mut().insert(file, Rc::from(top_pairs));
+    }
+
+    /// Looks up a cross-file Dart `returns ...` or `Owner.field` type by precomputed key hash.
+    fn dart_var_hash(&mut self, file: u32, key_hash: u64) -> Option<String> {
+        self.ensure_dart_vars(file);
+        let map = self.links.dart_vars.borrow();
+        let entry = map.get(&file)?;
+        let pos = entry.binary_search_by_key(&key_hash, |&(h, _)| h).ok()?;
+        Some(entry[pos].1.to_string())
+    }
+
+    /// Returns the merged sorted `(hash(var_name), declaring_file, type)` table of all
+    /// public top-level vars and getters exported by `root` (transitively via `export`/`part`),
+    /// computed once per barrel file and cached in `Links`.
+    fn dart_barrel_vars(&mut self, root: u32) -> Rc<[(u64, u32, Box<str>)]> {
+        if let Some(hit) = self.links.dart_barrel_vars.borrow().get(&root) {
+            return hit.clone();
+        }
+        let mut queue: VecDeque<(u32, usize, Option<Vec<u64>>, Option<Vec<u64>>)> = VecDeque::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut merged: Vec<(u64, u32, Box<str>)> = Vec::new();
+        let mut merged_keys: HashSet<u64> = HashSet::new();
+        queue.push_back((root, 0, None, None));
+        seen.insert(root);
+        while let Some((cur, depth, only, hidden)) = queue.pop_front() {
+            self.ensure_dart_vars(cur);
+            let tops = self.links.dart_top_vars.borrow().get(&cur).cloned();
+            if let Some(tops) = tops {
+                for (h, ty) in tops.iter() {
+                    if let Some(ref only_set) = only {
+                        if !only_set.contains(h) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref hide_set) = hidden {
+                        if hide_set.contains(h) {
+                            continue;
+                        }
+                    }
+                    if merged_keys.insert(*h) {
+                        merged.push((*h, cur, ty.clone()));
+                    }
+                }
+            }
+            if depth >= MAX_FOLLOW {
+                continue;
+            }
+            let imports = self.source.imports_of(cur);
+            let has_hides = imports.iter().any(|imp| imp.kind == IMPORT_HIDE);
+            if !has_hides && only.is_none() && hidden.is_none() {
+                let globs = self.globs_of(cur);
+                for &next in globs.iter() {
+                    if seen.insert(next) {
+                        queue.push_back((next, depth + 1, None, None));
+                    }
+                }
+            } else {
+                for import in imports.iter().filter(|imp| imp.kind == IMPORT_STAR && imp.alias.is_empty()) {
+                    let Some(next) = self.module_file(&import.module, cur) else { continue };
+                    if !seen.insert(next) {
+                        continue;
+                    }
+                    let mut next_hidden = hidden.clone();
+                    if has_hides {
+                        let extra: Vec<u64> = imports
+                            .iter()
+                            .filter(|h| {
+                                h.kind == IMPORT_HIDE
+                                    && h.line == import.line
+                                    && h.module == import.module
+                                    && h.alias == import.alias
+                            })
+                            .map(|h| hash(&h.name))
+                            .collect();
+                        if !extra.is_empty() {
+                            next_hidden.get_or_insert_with(Vec::new).extend(extra);
+                        }
+                    }
+                    queue.push_back((next, depth + 1, only.clone(), next_hidden));
+                }
+            }
+            // Also follow `export 'x.dart' show a, b;` (IMPORT_MODULE where alias == name && !name.is_empty())
+            let mut shown_by_target: Vec<(u32, Vec<u64>)> = Vec::new();
+            for import in imports.iter().filter(|imp| imp.kind == IMPORT_MODULE && !imp.name.is_empty() && imp.alias == imp.name) {
+                let Some(next) = self.module_file(&import.module, cur) else { continue };
+                let h = hash(&import.name);
+                if let Some(ref only_set) = only {
+                    if !only_set.contains(&h) {
+                        continue;
+                    }
+                }
+                if let Some(ref hide_set) = hidden {
+                    if hide_set.contains(&h) {
+                        continue;
+                    }
+                }
+                if let Some((_, list)) = shown_by_target.iter_mut().find(|(t, _)| *t == next) {
+                    list.push(h);
+                } else {
+                    shown_by_target.push((next, vec![h]));
+                }
+            }
+            for (next, list) in shown_by_target {
+                if seen.insert(next) {
+                    queue.push_back((next, depth + 1, Some(list), hidden.clone()));
+                }
+            }
+        }
+        merged.sort_unstable_by_key(|&(h, _, _)| h);
+        let rc: Rc<[(u64, u32, Box<str>)]> = Rc::from(merged);
+        self.links.dart_barrel_vars.borrow_mut().insert(root, rc.clone());
+        rc
+    }
+
+    /// Resolve a Dart class/typedef reference `class` written in `from_file`
+    /// (either bare `Type` or `prefix.Type`) to `(declaring_file, leaf_name)`.
+    fn dart_type_in(&mut self, from_file: u32, class: &str) -> Option<(u32, String)> {
+        let leaf = class.split_once('.').map_or(class, |(_, l)| l);
+        if !class.contains('.') && self.index.class_in(from_file, hash(leaf)) {
+            return Some((from_file, leaf.to_string()));
+        }
+        let owner = self.dart_type_owner(from_file, class)?;
+        Some((owner, leaf.to_string()))
+    }
+
+    /// Resolve a Dart top-level variable or getter `var` imported into `file`
+    /// via `show` or open (`import`/`export`/`part`) imports, respecting `hide`.
+    fn dart_imported_var(&mut self, file: u32, var: &str) -> Option<(u32, String)> {
+        if var.starts_with('_') {
+            return None;
+        }
+        let var_hash = hash(var);
+        let key = (file, var_hash);
+        if let Some(cached) = self.dart_imported_vars.get(&key) {
+            return cached.as_ref().map(|(f, ty)| (*f, ty.to_string()));
+        }
+        let imports = self.source.imports_of(file);
+        let has_hides = imports.iter().any(|imp| imp.kind == IMPORT_HIDE);
+        let mut found: Option<(u32, String)> = None;
+        for import in imports.iter().filter(|imp| imp.kind == IMPORT_MODULE && imp.alias == var && imp.name == var) {
+            if let Some(target) = self.module_file(&import.module, file) {
+                let barrel = self.dart_barrel_vars(target);
+                if let Ok(pos) = barrel.binary_search_by_key(&var_hash, |&(h, _, _)| h) {
+                    found = Some((barrel[pos].1, barrel[pos].2.to_string()));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for import in imports.iter().filter(|imp| imp.kind == IMPORT_STAR) {
+                if has_hides && Self::dart_hides(&imports, import, var) {
+                    continue;
+                }
+                if let Some(target) = self.module_file(&import.module, file) {
+                    let barrel = self.dart_barrel_vars(target);
+                    if let Ok(pos) = barrel.binary_search_by_key(&var_hash, |&(h, _, _)| h) {
+                        found = Some((barrel[pos].1, barrel[pos].2.to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+        if self.dart_imported_vars.len() >= 16_384 {
+            self.dart_imported_vars.clear();
+        }
+        self.dart_imported_vars.insert(key, found.as_ref().map(|(f, ty)| (*f, ty.as_str().into())));
+        found
+    }
+
+    /// Declared type of a Dart field (`Class.field`) or getter/method (`returns Class.field`)
+    /// on `class` declared in `owner_file`, walking base classes up to depth 4.
+    fn dart_member_type(
+        &mut self,
+        file: u32,
+        facts: &Facts,
+        owner_file: u32,
+        class: &str,
+        field: &str,
+        depth: usize,
+    ) -> Option<(u32, String)> {
+        if class.is_empty() || field.is_empty() || depth > 4 {
+            return None;
+        }
+        let cache_key = (owner_file, hash(class), hash(field));
+        if let Some(cached) = self.dart_member_types.get(&cache_key) {
+            return cached.as_ref().map(|(f, c)| (*f, c.to_string()));
+        }
+        let ty = if owner_file == file {
+            let field_key = format!("{class}.{field}");
+            self.type_of(file, facts, &field_key).or_else(|| {
+                let ret_key = format!("returns {class}.{field}");
+                self.type_of(file, facts, &ret_key)
+            })
+        } else {
+            let fh = Self::hash_parts(&[class, ".", field]);
+            self.dart_var_hash(owner_file, fh).or_else(|| {
+                let rh = Self::hash_parts(&["returns ", class, ".", field]);
+                self.dart_var_hash(owner_file, rh)
+            })
+        };
+        let found = if let Some(ty) = ty {
+            self.dart_type_in(owner_file, &ty)
+        } else {
+            let mut hit = None;
+            let bases = self.source.bases_of(owner_file, class);
+            for base in bases {
+                if let Some((base_file, base_leaf)) = self.dart_type_in(owner_file, &base) {
+                    if let Some(res) = self.dart_member_type(file, facts, base_file, &base_leaf, field, depth + 1) {
+                        hit = Some(res);
+                        break;
+                    }
+                }
+            }
+            hit
+        };
+        if self.dart_member_types.len() >= 16_384 {
+            self.dart_member_types.clear();
+        }
+        self.dart_member_types.insert(cache_key, found.as_ref().map(|(f, c)| (*f, c.as_str().into())));
+        found
+    }
+
+    /// Walks Dart property/getter segments `rest[..rest.len()-1]` starting from
+    /// `(start_file, start_class)` and resolves the final member `rest[rest.len()-1]`.
+    fn dart_chain_from(&mut self, file: u32, facts: &Facts, start_file: u32, start_class: &str, rest: &[&str]) -> Option<Row> {
+        let (&tail, middle) = rest.split_last()?;
+        let (mut cur_file, mut cur_class) = (start_file, start_class.to_string());
+        for &seg in middle {
+            let next = self.dart_member_type(file, facts, cur_file, &cur_class, seg, 0)?;
+            cur_file = next.0;
+            cur_class = next.1;
+        }
+        self.method(cur_file, &cur_class, tail, 0)
+    }
+
+    /// Resolves a Dart dotted call `parts[0].parts[1]...parts[n-1]` (`n >= 2`) by
+    /// resolving the head through locals, getters, fields, imported top-level
+    /// vars/getters (`find.byType`, `paints.rrect`), `as` prefixes, or class names,
+    /// then walking intermediate fields/getters (`tester.testTextInput.receiveAction`).
+    fn dart_chain(&mut self, file: u32, facts: &Facts, class: &str, parts: &[&str]) -> Option<Row> {
+        let (&head, rest) = parts.split_first()?;
+        if rest.is_empty() {
+            return None;
+        }
+        let resolved: Option<(u32, String, &[&str])> = if head == "self" {
+            (!class.is_empty()).then(|| (file, class.to_string(), rest))
+        } else if let Some(ty) = self.type_of(file, facts, head) {
+            if rest.len() == 1 {
+                // `typed_method` already tried `head.tail` with this local type.
+                return None;
+            }
+            self.dart_type_in(file, &ty).map(|(f, c)| (f, c, rest))
+        } else if let Some(ty) = self
+            .index
+            .top_level(file, hash(head))
+            .and_then(|_| self.type_of(file, facts, &format!("returns {head}")))
+        {
+            self.dart_type_in(file, &ty).map(|(f, c)| (f, c, rest))
+        } else if let Some((f, c)) = (!class.is_empty())
+            .then(|| self.dart_member_type(file, facts, file, class, head, 0))
+            .flatten()
+        {
+            Some((f, c, rest))
+        } else if let Some((decl_file, ty)) = self.dart_imported_var(file, head) {
+            self.dart_type_in(decl_file, &ty)
+                .or_else(|| self.dart_type_in(file, &ty))
+                .map(|(f, c)| (f, c, rest))
+        } else if rest.len() >= 2 {
+            let mut hit = None;
+            let imports = self.source.imports_of(file);
+            let has_hides = imports.iter().any(|imp| imp.kind == IMPORT_HIDE);
+            let target_hash = hash(rest[0]);
+            for import in imports.iter().filter(|imp| imp.kind == IMPORT_MODULE && imp.alias == head && imp.name.is_empty()) {
+                if has_hides && Self::dart_hides(&imports, import, rest[0]) {
+                    continue;
+                }
+                if let Some(target) = self.module_file(&import.module, file) {
+                    let barrel = self.dart_barrel_vars(target);
+                    if let Ok(pos) = barrel.binary_search_by_key(&target_hash, |&(h, _, _)| h) {
+                        let (decl_file, ty) = (barrel[pos].1, barrel[pos].2.as_ref());
+                        if let Some((f, c)) = self.dart_type_in(decl_file, ty).or_else(|| self.dart_type_in(file, ty)) {
+                            hit = Some((f, c, &rest[1..]));
+                            break;
+                        }
+                    }
+                }
+            }
+            hit.or_else(|| self.dart_type_in(file, head).map(|(f, c)| (f, c, rest)))
+        } else {
+            None
+        };
+        let (start_file, start_class, remaining) = resolved?;
+        self.dart_chain_from(file, facts, start_file, &start_class, remaining)
     }
 
     /// Resolve a D class/struct/interface reference `class` (bare `Type` via an
@@ -3596,6 +3944,30 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
         }
+        if self.index.families[row.file as usize] == family("DART") {
+            if let Some((owner, name)) = self.row_parts(row) {
+                let ret_type = if row.file == file {
+                    let ret_key = if owner.is_empty() {
+                        format!("returns {name}")
+                    } else {
+                        format!("returns {owner}.{name}")
+                    };
+                    self.type_of(file, facts, &ret_key)
+                } else {
+                    let h = if owner.is_empty() {
+                        Self::hash_parts(&["returns ", &name])
+                    } else {
+                        Self::hash_parts(&["returns ", &owner, ".", &name])
+                    };
+                    self.dart_var_hash(row.file, h)
+                };
+                if let Some(ret_type) = ret_type {
+                    if let Some((owner_file, leaf)) = self.dart_type_in(row.file, &ret_type) {
+                        return Some((owner_file, leaf));
+                    }
+                }
+            }
+        }
         // The body is only readable in the file being resolved; a function in
         // another file needs that file's facts, which this pass does not hold.
         if row.file != file {
@@ -4669,6 +5041,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     return self.accessor(file, row, Tag::Inferred, "typed-variable", false);
                 }
             }
+            if facts.tag == "DART" && parts.len() >= 3 && !class.is_empty() {
+                if let Some(row) = self.dart_chain_from(file, facts, file, class, &parts[1..]) {
+                    return self.accessor(file, row, Tag::Inferred, "typed-variable", false);
+                }
+            }
             if facts.tag == "SOL" && parts.len() > 1 {
                 let var_class = (parts.len() == 2).then(|| self.type_of(file, facts, "self")).flatten();
                 return self.attached(file, facts, var_class.as_deref(), parts[parts.len() - 1]);
@@ -4779,6 +5156,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                     }
                 }
             }
+            if facts.tag == "DART" && parts.len() >= width + 2 {
+                if let Some(row) = self.dart_chain(file, facts, class, &parts) {
+                    return self.accessor(file, row, Tag::Inferred, "typed-variable", false);
+                }
+            }
             let mut canonical = import.module.trim_start_matches("./").replace('/', ".").replace("::", ".");
             if !import.name.is_empty() {
                 canonical.push('.');
@@ -4844,6 +5226,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 }
             }
             if let Some(row) = self.swift_chain(file, facts, class, &parts) {
+                return self.accessor(file, row, Tag::Inferred, "typed-variable", false);
+            }
+        }
+        // Dart cross-file top-level vars/getters (`find.byType`, `paints.rrect`),
+        // class fields, and multi-segment property chains (`tester.testTextInput.receiveAction`).
+        if facts.tag == "DART" && parts.len() >= 2 {
+            if let Some(row) = self.dart_chain(file, facts, class, &parts) {
                 return self.accessor(file, row, Tag::Inferred, "typed-variable", false);
             }
         }
