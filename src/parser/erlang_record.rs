@@ -5,12 +5,45 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
 use super::erlang_tree::{Clause, Expr, Node, Try};
 use super::r_record::{atom, Sink};
 use crate::facts::{Import, IMPORT_MODULE, IMPORT_STAR, VIS_PUBLIC};
 use crate::json::push_string;
+
+#[inline]
+fn push_u32(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
+
+#[inline]
+fn push_usize(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
 
 /// The macros the compiler defines, which are constants.
 #[inline]
@@ -41,7 +74,10 @@ pub(crate) struct Writer {
     module: Option<String>,
     /// The modules already recorded as used by this one.
     used: HashSet<String>,
-    exports: HashMap<String, Vec<usize>>,
+    /// Exported arities `< 64` per function name as a bitmask (avoids per-name `Vec` allocs).
+    exports: HashMap<String, u64>,
+    /// Rare exported arities `>= 64`.
+    exports_wide: Vec<(String, usize)>,
     /// Same-file `-define(MOD, atom/?MODULE).` aliases for remote calls.
     macros: HashMap<String, MacroTarget>,
     /// `-compile(export_all)`
@@ -150,6 +186,7 @@ impl Writer {
             module: None,
             used: HashSet::new(),
             exports: HashMap::new(),
+            exports_wide: Vec::new(),
             macros: HashMap::new(),
             open: false,
             buf: String::with_capacity(128),
@@ -165,8 +202,15 @@ impl Writer {
         // Who includes a header has all that is in it.
         let open = self.open || self.module.is_none();
         let exports = self.exports;
+        let exports_wide = self.exports_wide;
         for symbol in &mut sink.facts().symbols {
-            if open || exports.get(symbol.name.as_str()).is_some_and(|arities| arities.contains(&symbol.params.len())) {
+            let arity = symbol.params.len();
+            let exported = if arity < 64 {
+                exports.get(symbol.name.as_str()).is_some_and(|&mask| (mask & (1u64 << arity)) != 0)
+            } else {
+                exports_wide.iter().any(|(name, a)| *a == arity && name == symbol.name.as_str())
+            };
+            if open || exported {
                 symbol.visibility = VIS_PUBLIC;
             }
         }
@@ -196,9 +240,14 @@ impl<S: Sink> Pass<'_, '_, S> {
             "module" => self.w.module = first.map(str::to_string),
             "export" => {
                 for (fname, arity) in args.iter().flat_map(items).filter_map(exported) {
-                    let entry = self.w.exports.entry(fname.to_string()).or_default();
-                    if !entry.contains(&arity) {
-                        entry.push(arity);
+                    if arity < 64 {
+                        if let Some(mask) = self.w.exports.get_mut(fname) {
+                            *mask |= 1u64 << arity;
+                        } else {
+                            self.w.exports.insert(fname.to_string(), 1u64 << arity);
+                        }
+                    } else if !self.w.exports_wide.iter().any(|(n, a)| *a == arity && n == fname) {
+                        self.w.exports_wide.push((fname.to_string(), arity));
                     }
                 }
             }
@@ -207,7 +256,7 @@ impl<S: Sink> Pass<'_, '_, S> {
                 for (fname, _) in args.iter().flat_map(items).filter_map(exported) {
                     let index = self.sink.call(fname.to_string(), line);
                     self.w.buf.clear();
-                    let _ = write!(self.w.buf, "[\"x\",{line},[\"c\",{index},0,[]]]");
+                    self.w.buf.push_str("[\"x\","); push_u32(&mut self.w.buf, line); self.w.buf.push_str(",[\"c\","); push_usize(&mut self.w.buf, index); self.w.buf.push_str(",0,[]]]");
                     self.sink.event(&self.w.buf);
                 }
             }
@@ -395,7 +444,7 @@ impl<S: Sink> Pass<'_, '_, S> {
         };
         if value != "0" {
             self.w.buf.clear();
-            let _ = write!(self.w.buf, "[\"r\",{last},{value}]");
+            self.w.buf.push_str("[\"r\","); push_u32(&mut self.w.buf, last); self.w.buf.push(','); self.w.buf.push_str(&value); self.w.buf.push(']');
             self.sink.event(&self.w.buf);
         }
     }
@@ -408,21 +457,21 @@ impl<S: Sink> Pass<'_, '_, S> {
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
             self.w.buf.clear();
-            let _ = write!(self.w.buf, "[\"x\",{line},{value}]");
+            self.w.buf.push_str("[\"x\","); push_u32(&mut self.w.buf, line); self.w.buf.push(','); self.w.buf.push_str(value); self.w.buf.push(']');
             self.sink.event(&self.w.buf);
         }
     }
 
     fn bind(&mut self, names: &[&str], value: &str, line: u32) {
         self.w.buf.clear();
-        let _ = write!(self.w.buf, "[\"a\",{line},[");
+        self.w.buf.push_str("[\"a\","); push_u32(&mut self.w.buf, line); self.w.buf.push_str(",[");
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
                 self.w.buf.push(',');
             }
             push_string(&mut self.w.buf, name);
         }
-        let _ = write!(self.w.buf, "],{value},0]");
+        self.w.buf.push_str("],"); self.w.buf.push_str(value); self.w.buf.push_str(",0]");
         self.sink.event(&self.w.buf);
     }
 
@@ -731,17 +780,128 @@ impl<S: Sink> Pass<'_, '_, S> {
                 return;
             }
         };
+        let mfa = mfa_slots(&path, args)
+            .and_then(|(m, f, a)| self.static_mfa(&args[m], &args[f]).map(|(p, l)| (p, l, a)));
         let index = self.sink.call(path, line);
         let mut out = String::with_capacity(16 + receiver.len() + args.len() * 4);
-        let _ = write!(out, "[\"c\",{index},{receiver},[");
+        out.push_str("[\"c\","); push_usize(&mut out, index); out.push(','); out.push_str(&receiver); out.push_str(",[");
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {
                 out.push(',');
+            }
+            if let Some((ref mfa_path, mfa_line, args_slot)) = mfa {
+                if i == args_slot {
+                    let mfa_index = self.sink.call(mfa_path.clone(), mfa_line);
+                    out.push_str("[\"c\","); push_usize(&mut out, mfa_index); out.push_str(",0,[");
+                    match &arg.bare().node {
+                        Node::List(items) => {
+                            for (j, item) in items.iter().enumerate() {
+                                if j > 0 {
+                                    out.push(',');
+                                }
+                                let val = self.merge(item);
+                                out.push_str(&val);
+                            }
+                        }
+                        _ => {
+                            let val = self.merge(arg);
+                            out.push_str(&val);
+                        }
+                    }
+                    out.push_str("]]");
+                    continue;
+                }
             }
             let val = self.merge(arg);
             out.push_str(&val);
         }
         out.push_str("]]");
         self.w.atoms.push(out);
+    }
+
+    /// Resolves a statically named `(Module, Function)` pair in an MFA dispatcher
+    /// (`apply`, `spawn*`, `proc_lib:*`, `rpc:*`, `erpc:*`, `timer:*`).
+    fn static_mfa(&mut self, module: &Expr<'_>, function: &Expr<'_>) -> Option<(String, u32)> {
+        let Node::Atom(fname) = &function.bare().node else { return None };
+        let is_static = match &module.bare().node {
+            Node::Atom(_) => true,
+            Node::Macro(name) if name == "MODULE" => true,
+            Node::Macro(name) => matches!(
+                self.w.macros.get(name.as_ref()),
+                Some(MacroTarget::SelfModule | MacroTarget::Module(_))
+            ),
+            _ => false,
+        };
+        if !is_static {
+            return None;
+        }
+        let (path, resolved) = self.path(module, fname, module.line);
+        resolved.then_some((path, function.line))
+    }
+}
+
+/// Argument indices `(module, function, args)` for standard Erlang/OTP MFA
+/// dispatchers (`apply/3`, `spawn*/3..5`, `proc_lib:*`, `rpc:*`, `erpc:*`, `timer:*`).
+#[inline]
+fn mfa_slots(path: &str, args: &[Expr<'_>]) -> Option<(usize, usize, usize)> {
+    let n = args.len();
+    if !(3..=6).contains(&n) || !matches!(path.as_bytes().first(), Some(b'a' | b'e' | b'p' | b'r' | b's' | b't')) {
+        return None;
+    }
+    match (path, n) {
+        ("apply" | "erlang.apply", 3) => Some((0, 1, 2)),
+        (
+            "spawn"
+            | "erlang.spawn"
+            | "spawn_link"
+            | "erlang.spawn_link"
+            | "spawn_monitor"
+            | "erlang.spawn_monitor"
+            | "proc_lib.spawn"
+            | "proc_lib.spawn_link",
+            3,
+        ) => Some((0, 1, 2)),
+        (
+            "spawn"
+            | "erlang.spawn"
+            | "spawn_link"
+            | "erlang.spawn_link"
+            | "spawn_monitor"
+            | "erlang.spawn_monitor"
+            | "proc_lib.spawn"
+            | "proc_lib.spawn_link",
+            4,
+        ) => Some((1, 2, 3)),
+        ("spawn_opt" | "erlang.spawn_opt" | "proc_lib.spawn_opt", 4) => Some((0, 1, 2)),
+        ("spawn_opt" | "erlang.spawn_opt" | "proc_lib.spawn_opt", 5) => Some((1, 2, 3)),
+        ("spawn_request" | "erlang.spawn_request", 3) => Some((0, 1, 2)),
+        ("spawn_request" | "erlang.spawn_request", 4) => {
+            if matches!(args[2].bare().node, Node::Atom(_)) && matches!(args[3].bare().node, Node::List(_)) {
+                Some((1, 2, 3))
+            } else if matches!(args[1].bare().node, Node::Atom(_)) && matches!(args[2].bare().node, Node::List(_)) {
+                Some((0, 1, 2))
+            } else {
+                None
+            }
+        }
+        ("spawn_request" | "erlang.spawn_request", 5) => Some((1, 2, 3)),
+        ("proc_lib.start" | "proc_lib.start_link" | "proc_lib.start_monitor", 3..=5) => Some((0, 1, 2)),
+        ("rpc.call" | "rpc.block_call" | "erpc.call" | "erpc.multicall", 4 | 5) => Some((1, 2, 3)),
+        ("rpc.cast" | "rpc.async_call" | "erpc.cast" | "erpc.multicast", 4) => Some((1, 2, 3)),
+        ("erpc.send_request", 4 | 6) => Some((1, 2, 3)),
+        ("rpc.multicall", 3) => Some((0, 1, 2)),
+        ("rpc.multicall", 4) => {
+            if matches!(args[2].bare().node, Node::Atom(_)) && matches!(args[3].bare().node, Node::List(_)) {
+                Some((1, 2, 3))
+            } else if matches!(args[1].bare().node, Node::Atom(_)) && matches!(args[2].bare().node, Node::List(_)) {
+                Some((0, 1, 2))
+            } else {
+                None
+            }
+        }
+        ("rpc.multicall", 5) => Some((1, 2, 3)),
+        ("timer.apply_after" | "timer.apply_interval" | "timer.apply_repeatedly", 4) => Some((1, 2, 3)),
+        ("timer.tc", 3 | 4) => Some((0, 1, 2)),
+        _ => None,
     }
 }
