@@ -62,7 +62,14 @@ fn composed(parts: &mut Vec<Vec<Expr>>, items: &mut Vec<Expr>) {
 
 fn chain(mut values: Vec<Expr>, line: u32, end: u32) -> Expr {
     if values.len() < 2 {
-        return values.into_iter().next().unwrap_or_else(|| Expr::nothing(line, end));
+        let mut expr = values.into_iter().next().unwrap_or_else(|| Expr::nothing(line, end));
+        if let Node::Operator(name) = &mut expr.node {
+            if let Some(replacement) = mapped(name) {
+                name.clear();
+                name.push_str(replacement);
+            }
+        }
+        return expr;
     }
     if !values.iter().any(|value| matches!(&value.node, Node::Operator(name) if name == ">>")) {
         for value in &mut values {
@@ -93,7 +100,7 @@ fn chain(mut values: Vec<Expr>, line: u32, end: u32) -> Expr {
 
 /// Values and what stands between them.
 pub(crate) fn expression(pieces: Vec<Piece>, line: u32, end: u32) -> Expr {
-    let mut values: Vec<Expr> = Vec::new();
+    let mut values: Vec<Expr> = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match piece {
             Piece::Value(value) => values.push(value),

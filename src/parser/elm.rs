@@ -15,6 +15,7 @@ use crate::lexer::elm_tokens::{Bracket, Class, Cutter};
 
 thread_local! {
     static CUTTER: RefCell<Cutter> = RefCell::new(Cutter::default());
+    static TOKS: RefCell<Vec<Token>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Token {
@@ -35,7 +36,12 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_elm(&mut self) {
-        let mut toks = Vec::with_capacity(self.src.len() / 4);
+        let mut toks = TOKS.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            buf.reserve(self.src.len() / 4);
+            std::mem::take(&mut *buf)
+        });
         let (mut start, mut line) = (0, 1);
         CUTTER.with(|cutter| {
             let mut cutter = cutter.borrow_mut();
@@ -57,6 +63,11 @@ impl Parser<'_> {
             items.append(&mut reader.lines());
             reader.at += 1;
         }
+        let mut toks = reader.toks;
+        toks.clear();
+        TOKS.with(|buf| {
+            *buf.borrow_mut() = toks;
+        });
         self.facts.symbols[0].end_line = line;
         self.facts.lines = line;
         Writer::write(self, &items);
