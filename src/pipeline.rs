@@ -958,3 +958,323 @@ struct WorkerState {
 
 fn drain_worker_state() -> WorkerState {
     WorkerState {
+        #[cfg(all(feature = "deep", feature = "parser"))]
+        deep: deep_run::drain_thread(),
+        #[cfg(all(feature = "deep", feature = "parser"))]
+        frce: frce::drain_thread(),
+    }
+}
+fn merge_worker_state(state: WorkerState) {
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    {
+        deep_run::merge_thread(state.deep);
+        frce::merge_thread(state.frce);
+    }
+    #[cfg(not(all(feature = "deep", feature = "parser")))]
+    let _ = state;
+}
+fn worker_count() -> usize {
+    if let Ok(value) = std::env::var("RG_THREADS") {
+        if let Ok(threads) = value.parse::<usize>() {
+            return threads.max(1);
+        }
+    }
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
+}
+
+fn parse_pass(
+    options: &Options,
+    paths: &[String],
+    old: Option<&OldPack>,
+    pack_path: &Path,
+    index: &mut Index,
+    totals: &mut Totals,
+) -> io::Result<Vec<Entry>> {
+    let mut pack = BufWriter::with_capacity(256 * 1024, File::create(pack_path)?);
+    pack.write_all(&pack_header())?;
+    let mut at = 12u64;
+    let mut entries = Vec::with_capacity(paths.len());
+    let threads = worker_count().min(paths.len());
+    let work = |(content, record): &mut (Vec<u8>, Vec<u8>), file: usize| {
+        let outcome = parse_file(options, &paths[file], old, content, record);
+        let parsed = !matches!(&outcome, FileOutcome::Done(ParsedFile { record: Record::Kept(..), .. }));
+        // Alone, this is the thread that the state is merged into.
+        Ok((outcome, (threads > 1 && parsed).then(drain_worker_state)))
+    };
+    in_order(paths.len(), threads, Default::default, work, |(outcome, state)| {
+        if let Some(state) = state {
+            merge_worker_state(state);
+        }
+        let file = match outcome {
+            FileOutcome::Skip => return Ok(()),
+            FileOutcome::TooLarge => {
+                totals.too_large += 1;
+                return Ok(());
+            }
+            FileOutcome::Done(file) => file,
+        };
+        let (offset, length, kept) = match file.record {
+            Record::Kept(offset, length) => {
+                totals.reused += 1;
+                (offset, length, true)
+            }
+            Record::Fresh(body) => {
+                totals.parsed += 1;
+                write_record(&mut pack, &file.path, &file.sha, &body)?;
+                let offset = at + 4 + file.path.len() as u64 + 32 + 4;
+                at = offset + body.len() as u64;
+                (offset, body.len() as u32, false)
+            }
+        };
+        index.add_file(&file.path, &file.facts);
+        totals.bytes += file.bytes;
+        entries.push(Entry { path: file.path, sha: file.sha, bytes: file.bytes, offset, length, kept });
+        Ok(())
+    })?;
+    pack.flush()?;
+    Ok(entries)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+struct Sections {
+    sources: Section,
+    symbols: Section,
+    edges: Section,
+    imports: Section,
+    unresolved: Section,
+    flows: Section,
+}
+
+impl Sections {
+    fn memory() -> Self {
+        Sections {
+            sources: Section::memory(),
+            symbols: Section::memory(),
+            edges: Section::memory(),
+            imports: Section::memory(),
+            unresolved: Section::memory(),
+            flows: Section::memory(),
+        }
+    }
+
+    fn append(&mut self, other: &mut Sections) -> io::Result<()> {
+        self.sources.append(&mut other.sources)?;
+        self.symbols.append(&mut other.symbols)?;
+        self.edges.append(&mut other.edges)?;
+        self.imports.append(&mut other.imports)?;
+        self.unresolved.append(&mut other.unresolved)?;
+        self.flows.append(&mut other.flows)
+    }
+}
+
+/// The two sides of a JNI name, collected while files resolve and linked once
+/// every file has been seen: the C export may be written before the Java
+/// class it belongs to.
+#[derive(Default)]
+struct JniRefs {
+    exports: Vec<JniExport>,
+    java: Vec<JniMethod>,
+}
+
+struct JniExport {
+    id: String,
+    module: String,
+    class: String,
+    method: String,
+    line: u32,
+}
+
+struct JniMethod {
+    owner: String,
+    name: String,
+    id: String,
+}
+
+impl JniRefs {
+    fn merge(&mut self, other: JniRefs) {
+        self.exports.extend(other.exports);
+        self.java.extend(other.java);
+    }
+}
+
+/// The class and method a JNI export name encodes: `Java_com_x_Y_foo` is
+/// `Y.foo`, and an overload's signature suffix (`Java_com_x_Y_foo__I`) is
+/// dropped. `_1`, `_2`, `_3` and `_0xxxx` are JNI's escapes for `_`, `;`,
+/// `[` and a unicode code point.
+///
+/// Only the simple class name survives: a record has no package declaration,
+/// so `com.x.Y` and `org.z.Y` are the same owner here. The linker below
+/// refuses a name two classes declare rather than picking one.
+fn jni_target(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("Java_")?;
+    let rest = rest.split("__").next().unwrap_or(rest);
+    let mut segments = vec![String::new()];
+    let bytes = rest.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'_' {
+            segments.last_mut()?.push(bytes[at] as char);
+            at += 1;
+            continue;
+        }
+        match bytes.get(at + 1) {
+            Some(b'1') => {
+                segments.last_mut()?.push('_');
+                at += 2;
+            }
+            Some(b'2') => {
+                segments.last_mut()?.push(';');
+                at += 2;
+            }
+            Some(b'3') => {
+                segments.last_mut()?.push('[');
+                at += 2;
+            }
+            Some(b'0') if at + 6 <= bytes.len() => {
+                let code = u32::from_str_radix(&rest[at + 2..at + 6], 16).ok()?;
+                segments.last_mut()?.push(char::from_u32(code)?);
+                at += 6;
+            }
+            _ => {
+                segments.push(String::new());
+                at += 1;
+            }
+        }
+    }
+    let method = segments.pop()?;
+    let class = segments.pop()?;
+    (!class.is_empty() && !method.is_empty()).then_some((class, method))
+}
+
+/// Writes the JNI links. The export is an entry point whether or not the Java
+/// side is in the tree: the JVM loads it by name. When exactly one declaration
+/// has the decoded owner and name it is referenced too, so it is not read as
+/// dead; an overload set the name cannot decide stays unlinked.
+fn jni_links(jni: &JniRefs, out: &mut Sections) -> io::Result<()> {
+    for export in &jni.exports {
+        let mut edge = String::from("{\"caller\":");
+        push_string(&mut edge, &export.module);
+        edge.push_str(",\"callee\":");
+        push_string(&mut edge, &export.id);
+        edge.push_str(&format!(
+            ",\"line\":{},\"kind\":\"include\",\"tag\":\"EXTRACTED\",\"strategy\":\"jni-export\"}}",
+            export.line
+        ));
+        out.edges.row(&edge)?;
+        let mut hits = jni.java.iter().filter(|method| method.owner == export.class && method.name == export.method);
+        if let (Some(method), None) = (hits.next(), hits.next()) {
+            let mut edge = String::from("{\"caller\":");
+            push_string(&mut edge, &export.id);
+            edge.push_str(",\"callee\":");
+            push_string(&mut edge, &method.id);
+            edge.push_str(&format!(
+                ",\"line\":{},\"kind\":\"jni\",\"tag\":\"EXTRACTED\",\"strategy\":\"native\"}}",
+                export.line
+            ));
+            out.edges.row(&edge)?;
+        }
+    }
+    Ok(())
+}
+
+fn reference_edge(out: &mut Section, caller: &str, target: &str, line: u32, strategy: &str) -> io::Result<()> {
+    let mut edge = String::from("{\"caller\":");
+    push_string(&mut edge, caller);
+    edge.push_str(",\"callee\":");
+    push_string(&mut edge, target);
+    edge.push_str(&format!(
+        ",\"line\":{line},\"kind\":\"call\",\"tag\":\"EXTRACTED\",\"strategy\":\"{strategy}\"}}"
+    ));
+    out.row(&edge)
+}
+
+
+/// Whether an import row is a re-export. A star row is one if the file exports
+/// something of that module, as `export * from` does; a `require` that is only
+/// used has the same row. A named re-export's name appears in the file's export
+/// table (or is the default forwarded by `export { default as X }`).
+fn is_reexport_import(import: &Import, facts: &Facts) -> bool {
+    match import.kind {
+        IMPORT_STAR => facts.reexports.iter().any(|(module, _)| *module == import.module),
+        IMPORT_MODULE => import.name == "default" || facts.exports.iter().any(|(name, _)| *name == import.alias || *name == import.name),
+        _ => false,
+    }
+}
+
+/// What a barrel that leads to a file takes from it. A row goes by its place
+/// among those of the file.
+struct Barrel {
+    /// Each exported top-level name: the row it stands for, and its line.
+    names: Vec<(u32, u32)>,
+    /// The same for the default export.
+    default: Option<(u32, u32)>,
+    forwards: Vec<Forward>,
+}
+
+/// A re-export of a file that is in the tree, its names as hashes. The name of
+/// a star is `*` for `export *`, and none for a module that is passed on whole.
+struct Forward {
+    target: u32,
+    line: u32,
+    name: u64,
+    alias: u64,
+    star: bool,
+}
+
+impl Barrel {
+    fn read(file: u32, facts: &Facts, reader: &mut PackReader, index: &Index) -> Barrel {
+        let (unnamed, default) = (hash(""), hash("default"));
+        let rows = index.rows_in(file);
+        // The first row of a name stands for it, whatever its owner.
+        let mut first: HashMap<u64, u32> = HashMap::new();
+        for (at, row) in (0..).zip(rows) {
+            first.entry(row.name).or_insert(at);
+        }
+        let top_level = || rows.iter().filter(|row| row.owner == 0 && row.name != unnamed);
+        let exported: HashSet<u64> = facts.exports.iter().map(|(name, _)| hash(name)).collect();
+        // A star re-export takes every public/exported top-level symbol, but
+        // never the default export.
+        let public = top_level().filter(|row| row.name != default && (row.visibility == VIS_PUBLIC || exported.contains(&row.name)));
+        let names = public.map(|row| (first[&row.name], row.line)).collect();
+        let stated = facts.exports.iter().find_map(|(name, _)| first.get(&hash(name)));
+        let default = stated.map(|at| (*at, rows[*at as usize].line)).or_else(|| {
+            let mut rows = top_level();
+            let only = rows.next().filter(|_| rows.next().is_none())?;
+            Some((first[&only.name], only.line))
+        });
+        let mut resolver = Resolver::new(index, reader);
+        let mut forwards = Vec::new();
+        for import in facts.imports.iter().filter(|import| is_reexport_import(import, facts)) {
+            let Some(target) = import_file(&mut resolver, import, file) else { continue };
+            let mut forward = |name: &str, star: bool| {
+                forwards.push(Forward { target, line: import.line, name: hash(name), alias: hash(&import.alias), star });
+            };
+            if import.kind != IMPORT_STAR {
+                forward(&import.name, false);
+                continue;
+            }
+            // The row of a `require` is the same whatever the file takes of it.
+            let taken = || facts.reexports.iter().filter(|(module, _)| *module == import.module).map(|(_, name)| name.as_str());
+            match taken().find(|name| matches!(*name, "" | "*")) {
+                Some(all) => forward(all, true),
+                None => taken().for_each(|name| forward(name, false)),
+            }
+        }
+        Barrel { names, default, forwards }
+    }
+}
+
+/// Every symbol a barrel exports, followed through its own re-exports: its
+/// file, its row and its line. `* as ns` is the target's module, which has no
+/// row. With a `name`, only what the file exports as that.
+fn barrel_exports(
+    file: u32,
+    name: Option<u64>,
+    reader: &mut PackReader,
