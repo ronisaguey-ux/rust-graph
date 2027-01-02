@@ -47,14 +47,15 @@ fn power(level: Level) -> (u8, bool) {
 
 struct Token {
     class: Class,
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
     line: u32,
+    end_line: u32,
 }
 
 struct Reader<'a> {
     src: &'a [u8],
-    toks: Vec<Token>,
+    toks: &'a [Token],
     at: usize,
     depth: u32,
     /// The last line read.
@@ -90,46 +91,74 @@ impl Parser<'_> {
     }
 
     fn crystal_program(&mut self, ruby: bool, mut cut: impl FnMut(&[u8], usize) -> (Class, usize)) -> Expr {
-        let mut toks = Vec::with_capacity((self.src.len() / 6).max(16));
-        let (mut start, mut line) = (0, 1);
-        while start < self.src.len() {
-            let (class, end) = cut(self.src, start);
-            if !matches!(class, Class::Blank | Class::Comment) {
-                toks.push(Token { class, start, end, line });
-            }
-            match class {
-                Class::Newline if end == start + 1 && self.src[start] == b'\n' => line += 1,
-                Class::Blank
-                | Class::Comment
-                | Class::Newline
-                | Class::Text
-                | Class::Regex
-                | Class::Broken
-                | Class::StringOpen
-                | Class::StringText
-                | Class::StringClose
-                | Class::HeredocOpen
-                | Class::Label
-                | Class::Symbol => {
-                    for &byte in &self.src[start..end] {
-                        if byte == b'\n' {
+        thread_local! {
+            static TOKS: std::cell::RefCell<Vec<Token>> = std::cell::RefCell::new(Vec::new());
+        }
+        TOKS.with(|cell| {
+            let mut toks = cell.borrow_mut();
+            toks.clear();
+            let (mut start, mut line) = (0usize, 1u32);
+            while start < self.src.len() {
+                let (class, end) = cut(self.src, start);
+                let token_line = line;
+                match class {
+                    Class::Newline | Class::HeredocOpen | Class::LeadOpen
+                        if end == start + 1 && self.src[start] == b'\n' =>
+                    {
+                        line += 1;
+                    }
+                    Class::Blank | Class::Argument if end == start + 1 => {
+                        if self.src[start] == b'\n' {
                             line += 1;
                         }
                     }
+                    Class::Blank
+                    | Class::Argument
+                    | Class::Comment
+                    | Class::Newline
+                    | Class::Text
+                    | Class::Regex
+                    | Class::Broken
+                    | Class::StringOpen
+                    | Class::StringText
+                    | Class::StringClose
+                    | Class::HeredocOpen
+                    | Class::LeadOpen
+                    | Class::Label
+                    | Class::Symbol => {
+                        for &byte in &self.src[start..end] {
+                            if byte == b'\n' {
+                                line += 1;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                if !matches!(class, Class::Blank | Class::Comment) {
+                    toks.push(Token {
+                        class,
+                        start: start as u32,
+                        end: end as u32,
+                        line: token_line,
+                        end_line: line,
+                    });
+                }
+                start = end;
             }
-            start = end;
-        }
-        let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1, ruby };
-        let mut items = Vec::new();
-        while reader.at < reader.toks.len() {
-            items.append(&mut reader.list());
-            reader.at += 1;
-        }
-        self.facts.symbols[0].end_line = line;
-        self.facts.lines = line;
-        Expr::new(Node::Body(items), 1, line)
+            let mut reader = Reader { src: self.src, toks: &toks, at: 0, depth: 0, line: 1, ruby };
+            let mut items = Vec::new();
+            while reader.at < reader.toks.len() {
+                items.append(&mut reader.list());
+                reader.at += 1;
+            }
+            if toks.capacity() > 65_536 {
+                toks.clear();
+                toks.shrink_to_fit();
+            }
+            self.facts.symbols[0].end_line = line;
+            self.facts.lines = line;
+            Expr::new(Node::Body(items), 1, line)
+        })
     }
 }
 
@@ -139,7 +168,9 @@ impl<'a> Reader<'a> {
     }
 
     fn text(&self) -> &'a [u8] {
-        self.toks.get(self.at).map_or(b"", |token| &self.src[token.start..token.end])
+        self.toks
+            .get(self.at)
+            .map_or(b"", |token| &self.src[token.start as usize..token.end as usize])
     }
 
     fn here(&self) -> u32 {
@@ -151,12 +182,14 @@ impl<'a> Reader<'a> {
     }
 
     fn bump(&mut self) -> &'a [u8] {
-        let text = self.text();
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+            let text = &self.src[token.start as usize..token.end as usize];
+            self.line = token.end_line;
             self.at += 1;
+            text
+        } else {
+            b""
         }
-        text
     }
 
     fn accept(&mut self, class: Class) -> bool {
