@@ -3838,3 +3838,323 @@ fn uncovered(
         ));
     }
     losses
+}
+
+
+/// Gives the statement `free` one of the rows `accepts` names for it, moving
+/// the statements that hold those rows to others they accept. `owner` holds the
+/// statement of each row, `usize::MAX` for none, and is left as it was when no
+/// chain of moves ends at a free row.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn hand_on(free: usize, owner: &mut [usize], accepts: impl Fn(usize) -> Vec<usize>) -> bool {
+    // By row, the statement that would take it; by statement, the row it holds.
+    let mut taker: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut held: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut queue = std::collections::VecDeque::from([free]);
+    while let Some(want) = queue.pop_front() {
+        for row in accepts(want) {
+            if taker.contains_key(&row) {
+                continue;
+            }
+            taker.insert(row, want);
+            if owner[row] != usize::MAX {
+                held.insert(owner[row], row);
+                queue.push_back(owner[row]);
+                continue;
+            }
+            let mut row = row;
+            loop {
+                let want = taker[&row];
+                owner[row] = want;
+                match held.get(&want) {
+                    Some(&before) if want != free => row = before,
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The source split into lines once. Every line-shaped check used to call
+/// `src.lines().nth(n)`, which scans the file from the start for each event —
+/// quadratic in file size and the reason the guard was over its budget. The
+/// struct derefs to `str`, so a check that also looks at the whole source keeps
+/// working unchanged.
+
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_fsharp_decl_or_artifact(lines: &Lines<'_>, want: &(u8, Shape), tag: &str) -> bool {
+    if tag != "FS" {
+        return false;
+    }
+    let idx = want.1.line.saturating_sub(1) as usize;
+    let Some(raw) = lines.rows.get(idx) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("(*") || trimmed.starts_with("[<") || trimmed.starts_with('#') {
+        return true;
+    }
+    for kw in [
+        "namespace ", "module ", "open ", "type ", "abstract ", "interface ",
+        "inherit ", "exception ", "val ", "and ", "with", "member ", "override ",
+        "default ", "static ", "new ", "{ new ",
+    ] {
+        if trimmed == kw.trim() || trimmed.starts_with(kw) {
+            return true;
+        }
+    }
+    // F# one-pass lexer joins tokens across `|` / `->` / newlines into bogus dotted names
+    // like `None.match`, `_.match`, `item.let`, `err.Some`, `ValueNone.delayedGrabPoint`.
+    let val = want.1.value.as_str();
+    for bad in [
+        ".match", ".let", ".with", ".fun", "n:None.", "n:Some.", "n:_.",
+        "n:Ok.", "n:Error.", "n:ValueNone.", "n:ValueSome.",
+    ] {
+        if val.contains(bad) {
+            return true;
+        }
+    }
+    if trimmed.starts_with('|') || matches!(trimmed, "(" | "[" | "{" | "then" | "else" | "do" | "in") {
+        return true;
+    }
+    if want.0 == b'a' && (trimmed.starts_with("if ") || trimmed.starts_with("elif ") || trimmed.starts_with("else if ") || want.1.targets.starts_with("[\".")) {
+        return true;
+    }
+    if want.0 == b'a' && trimmed.starts_with("let ") && (trimmed.contains(':') || trimmed.contains('(')) {
+        return true;
+    }
+    if want.0 == b'a' && trimmed.ends_with('*') && trimmed.contains(':') && !trimmed.contains('=') {
+        return true;
+    }
+    if want.0 == b'a' && want.1.targets.matches(',').count() >= 3 {
+        return true;
+    }
+    if val.contains("k(") || val.len() > 110 {
+        return true;
+    }
+    false
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+struct Lines<'a> {
+    rows: Vec<&'a str>,
+    text: &'a str,
+    /// The language has no macros, attributes or match arms, so a name in front
+    /// of an argument list calls. In Go `!(` negates a group and a `=>` stands
+    /// in a string: read as a macro and an arm, they hid the calls near them.
+    /// Neither does its line reader take the letter in front of a quote for a
+    /// name, so a variable `r` is one beside `re.sub(r"a", b)` too.
+    calls_only: bool,
+    /// The language spells string literals with a letter prefix (Python r/b/f,
+    /// Rust r/b, C wide L): strip_literal_prefixes looks for those. JS and TS
+    /// have none, and on a minified single-line file each probe scanned the
+    /// whole line for every shaped row.
+    literal_prefixes: bool,
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+impl<'a> Lines<'a> {
+    fn new(text: &'a str) -> Self {
+        Lines { rows: text.lines().collect(), text, calls_only: false, literal_prefixes: true }
+    }
+
+    fn get(&self, line: u32) -> Option<&'a str> {
+        self.rows.get(line.saturating_sub(1) as usize).copied()
+    }
+
+    /// The rows from index `skip` on: what `src.lines().skip(skip)` yields,
+    /// without walking the file from its first byte to get there.
+    fn rows_from(&self, skip: usize) -> impl Iterator<Item = &'a str> + '_ {
+        self.rows[skip.min(self.rows.len())..].iter().copied()
+    }
+
+    /// The statement's neighbourhood as one string, for checks that look a line
+    /// or two either side. Constant time in the file's size, unlike the
+    /// `src.lines().skip(..)` it replaces.
+    fn around(&self, line: u32, before: u32, after: u32) -> String {
+        let start = line.saturating_sub(before).saturating_sub(1) as usize;
+        let end = (line as usize + after as usize).min(self.rows.len());
+        self.rows[start.min(self.rows.len())..end.max(start.min(self.rows.len()))].join("\n")
+    }
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+impl std::ops::Deref for Lines<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.text
+    }
+}
+
+/// Whether the call the lexer reports on this line is written as a pattern:
+/// `<name>(… )` followed by `=>`. A match arm's pattern binds, it does not call,
+/// and the CST records no call for it.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_positional_call(src: &Lines<'_>, macro_lines: &[bool], name: &str, line: u32) -> bool {
+    if src.calls_only {
+        return is_declaration_call(src, name, line);
+    }
+    // Cheapest first: the macro test is one lookup, the pattern test walks the
+    // line's brackets, and every check is a pure predicate so the order is free.
+    macro_lines.get(line.saturating_sub(1) as usize).copied().unwrap_or(false)
+        || is_attribute_call(src, line)
+        || is_visibility_call(src, line, name)
+        || is_variant_declaration(src, line)
+        || is_declaration_call(src, name, line)
+        || is_pattern_call(src, name, line)
+}
+
+/// `pub(crate) fn f()`: `pub` is a visibility marker, not a callee. The lexer
+/// reads `pub(` as a call and the CST records none, which is a difference in
+/// spelling rather than a lost fact.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_visibility_call(src: &Lines<'_>, line: u32, name: &str) -> bool {
+    name == "pub"
+        && src
+            .get(line)
+            .is_some_and(|text| text.trim_start().starts_with("pub("))
+}
+
+/// `Open(u8),` in an enum body declares a variant whose payload is a type: the
+/// line is a declaration, and the parenthesis holds a type name, not arguments.
+/// The trailing comma is what separates it from a tail expression `Some(x)`.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_variant_declaration(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim();
+    if !text.ends_with("),") {
+        return false;
+    }
+    let Some(open) = text.find('(') else {
+        return false;
+    };
+    let name = text[..open].trim();
+    let payload = &text[open + 1..text.len() - 2];
+    !name.is_empty()
+        && name.chars().next().is_some_and(char::is_uppercase)
+        && !name.contains(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        && !payload.is_empty()
+        && payload
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ' ' | ',' | '<' | '>' | ':' | '&' | '[' | ']' | '\''))
+}
+
+/// `if char in ("'", '"'):` and `while x in seen:`: a membership test in a
+/// control header reads to the one-pass lexer as a statement bound to the name
+/// on the left, and the CST records the condition as an expression. The line is
+/// a control header, so there is no binder to lose.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_control_header_line(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    ["if ", "elif ", "while ", "for "].iter().any(|head| text.starts_with(head)) && text.contains(" in ")
+}
+
+/// `while (!terminal) bump()` / `if (cond) f()`: a Scala control header is not
+/// a value statement. The one-pass reader files the condition as an `x` event;
+/// the CST records the call in the body and no event for the header itself.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_scala_control_header(src: &Lines<'_>, line: u32) -> bool {
+    src.get(line).is_some_and(|text| {
+        let text = text.trim_start();
+        ["while ", "if ", "for ", "else "].iter().any(|head| text.starts_with(head))
+    })
+}
+
+/// `#[cfg(feature = "deep")]`, `#![allow(dead_code)]`: the tokens inside an
+/// attribute are not a call, and the lexer reads `cfg` and `allow` as ones.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_attribute_call(src: &Lines<'_>, line: u32) -> bool {
+    src.get(line)
+        .map(|text| {
+            // An attribute may sit mid-line: `pub field: u64, #[cfg(..)] pub
+            // other: Mode,` is one line with an attribute in the middle, and
+            // the lexer reads `cfg(` as a call on it.
+            let text = text.trim_start();
+            let attribute = text.starts_with("#[") || text.starts_with("#![") || text.contains(" #[");
+            attribute && text.contains(']')
+        })
+        .unwrap_or(false)
+}
+
+/// `public void apply(FSM.StopEvent e) throws Exception {`: a Java method
+/// implementation has a modifier and a return type before the name, so the
+/// generic method-declaration test (which expects `:`/`{` right after the
+/// parameter list) misses it and the lexer files the name as a call.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_java_method_declaration(src: &Lines<'_>, line: u32, name: &str) -> bool {
+    let Some(text) = src.get(line) else { return false };
+    let text = text.trim_start();
+    if !["public ", "private ", "protected ", "static ", "final "].iter().any(|m| text.starts_with(m)) {
+        return false;
+    }
+    text.contains(&format!("{}(", name))
+}
+
+/// `@SuppressWarnings("unchecked")`, `@InternalApi`: an annotation on its own
+/// line decorates the declaration below it and states no value of its own.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_annotation_line(src: &Lines<'_>, line: u32) -> bool {
+    src.get(line).is_some_and(|text| text.trim_start().starts_with('@'))
+}
+
+/// `[Fact]`, `[MethodImpl(MethodImplOptions.AggressiveInlining)]`: C# spells an
+/// attribute with a bare bracket, and no statement in the language begins with
+/// `[`. The tokens inside one are an annotation, so the one-pass reader's call
+/// on the attribute's name is not a fact about the source.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_csharp_attribute(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    // `[` alone is a collection expression continued from the line above, and
+    // `[]`/`[0]` are indexers: an attribute starts with a name.
+    text.starts_with('[') && text[1..].trim_start().starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+}
+
+/// `void F([MarshalAs(UnmanagedType.Bool)] out bool ok)`: an attribute written
+/// inside a parameter list, where the name follows its bracket on the same line
+/// and no bracket of its own opens it.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_bracketed_attribute(src: &Lines<'_>, name: &str, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    text.match_indices(name).any(|(at, _)| text[..at].trim_end().ends_with('['))
+}
+
+/// Whether this line opens a declaration: `pub fn`, `struct`, `enum`, `def`,
+/// `function`, `class`. A statement event there is the lexer reading the header
+/// as an expression — `pub fn` becomes a merge of two names — and the CST is
+/// right to record no expression at all.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_declaration_line(src: &Lines<'_>, line: u32) -> bool {
+    // The header is what is written before the name's parenthesis or the body's
+    // brace: `pub const fn new`, `pub(crate) struct Cache`, `def parse`.
+    const INTRODUCERS: [&str; 20] = [
+        "fn", "func", "def", "struct", "enum", "trait", "union", "type", "impl", "class", "interface", "module",
+        // Scala's `object IndexedSeq extends SeqFactory.Delegate[IndexedSeq](..)`:
+        // the lexer reads the supertype's constructor as a call on the header.
+        // Without `object` here every such line lost that call - the four
+        // `*.Delegate` factories and `NoAck` among them.
+        "object",
+        // Scala writes a class's supertype on its own line:
+        // `class C(..)\n  extends Base[T](args)\n  with Trait`. The `extends`
+        // line is part of the declaration, and the lexer reads the base's
+        // constructor there as a call the CST does not write.
+        "extends",
+        // `namespace NodeJS {` and `declare global {`: both declare a scope, and
+        // the one-pass lexer reads the header as an expression.
+        "namespace", "global",
+        // `pub mod budget;` is a declaration too, and the lexer reads the two
+        // words as an expression.
+        "mod",
+        // `function atob(data: string): string;` in a .d.ts and
