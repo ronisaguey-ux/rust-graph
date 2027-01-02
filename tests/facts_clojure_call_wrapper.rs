@@ -116,3 +116,78 @@ fn defmacro_metadata_is_skipped_and_calls_are_deduplicated() {
     assert!(!stdout.contains(r#""name":":no-doc""#), "spurious :no-doc symbol:\n{stdout}");
     assert!(!stdout.contains(r#""name":":private""#), "spurious :private symbol:\n{stdout}");
 }
+
+#[test]
+fn clojure_namespaces_imports_and_qualified_calls_resolve() {
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rg-clojure-resolve-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files: &[(&str, &str)] = &[
+        ("src/clojure/core.clj", "(ns clojure.core)\n(defn inc [x] (+ x 1))\n(defn mapv [f xs] xs)\n"),
+        ("src/cljs/core.cljs", "(ns cljs.core)\n(defn inc [x] (+ x 1))\n"),
+        ("src/clojure/string.clj", "(ns clojure.string)\n(defn join [sep xs] sep)\n"),
+        ("src/clojure/string.cljs", "(ns clojure.string)\n(defn join [sep xs] sep)\n"),
+        ("src/cljs/source_map.cljs", "(ns cljs.source-map)\n(defn decode [m] m)\n"),
+        ("src/app/alpha.clj", "(ns app.alpha)\n(defn compute [x] x)\n"),
+        ("src/app/beta.clj", "(ns app.beta)\n(defn pick [x] x)\n(defn extra [x] x)\n"),
+        ("src/app/macros.clj", "(ns app.macros)\n(defmacro with-guard [x] x)\n"),
+        ("src/app/macros.cljs", "(ns app.macros)\n(defn runtime-fn [x] x)\n"),
+        (
+            "src/app/main.clj",
+            "(ns app.main\n  (:refer-clojure :exclude [inc])\n  (:require [clojure.string :as str]\n            [app [alpha :as a] [beta :refer [pick] :rename {extra renamed-extra}]]))\n\n(defn run [xs]\n  (str/join \",\" xs)\n  (a/compute xs)\n  (pick xs)\n  (renamed-extra xs)\n  (app.beta/extra xs)\n  (mapv str xs)\n  (inc xs))\n",
+        ),
+        (
+            "src/app/client.cljs",
+            "(ns app.client\n  (:require [clojure.string :as str]\n            [cljs.source-map :as sm]\n            [app.macros :as m]))\n\n(defn render [xs]\n  (str/join \"-\" xs)\n  (sm/decode xs)\n  (m/runtime-fn xs)\n  (m/with-guard xs)\n  (inc xs))\n",
+        ),
+    ];
+    for (rel, body) in files {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create parent dir");
+        std::fs::write(&path, body).expect("write fixture");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+        .args(["build", dir.to_str().expect("UTF-8 path"), "--no-cache", "--stdout"])
+        .env("RG_AUDIT", "1")
+        .env("RG_LOSSES", "1")
+        .output()
+        .expect("build runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("loss\t"), "unexpected loss:\n{stderr}");
+    let stdout = String::from_utf8(out.stdout).expect("UTF-8 output");
+    assert!(stdout.contains(r#""fallbacks":0"#), "unexpected fallback:\n{stdout}");
+
+    for expected in [
+        // Paired .clj/.cljs extension disambiguation
+        r#""file":"src/app/main.clj","line":3,"module":"clojure.string","name":"","alias":"str","star":false,"target":"src/clojure/string.clj""#,
+        r#""file":"src/app/client.cljs","line":2,"module":"clojure.string","name":"","alias":"str","star":false,"target":"src/clojure/string.cljs""#,
+        // Hyphen-to-underscore namespace mapping
+        r#""file":"src/app/client.cljs","line":3,"module":"cljs.source-map","name":"","alias":"sm","star":false,"target":"src/cljs/source_map.cljs""#,
+        // Prefix-list require + :as + :refer + :rename
+        r#""file":"src/app/main.clj","line":4,"module":"app.alpha","name":"","alias":"a","star":false,"target":"src/app/alpha.clj""#,
+        r#""file":"src/app/main.clj","line":4,"module":"app.beta","name":"pick","alias":"pick","star":false,"target":"src/app/beta.clj""#,
+        r#""file":"src/app/main.clj","line":4,"module":"app.beta","name":"extra","alias":"renamed-extra","star":false,"target":"src/app/beta.clj""#,
+        // Qualified alias/fn, :refer, :rename, full-ns/fn, and implicit core edges
+        r#""caller":"src/app/main.clj:run","callee":"src/clojure/string.clj:join","line":7,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/main.clj:run","callee":"src/app/alpha.clj:compute","line":8,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/main.clj:run","callee":"src/app/beta.clj:pick","line":9,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/main.clj:run","callee":"src/app/beta.clj:extra","line":10,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/main.clj:run","callee":"src/app/beta.clj:extra","line":11,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/main.clj:run","callee":"src/clojure/core.clj:mapv","line":12,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#,
+        // CLJS calls: .cljs string, hyphenated source-map, companion .clj macro, and implicit cljs.core
+        r#""caller":"src/app/client.cljs:render","callee":"src/clojure/string.cljs:join","line":7,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/client.cljs:render","callee":"src/cljs/source_map.cljs:decode","line":8,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/client.cljs:render","callee":"src/app/macros.cljs:runtime-fn","line":9,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/client.cljs:render","callee":"src/app/macros.clj:with-guard","line":10,"kind":"call","tag":"EXTRACTED","strategy":"import""#,
+        r#""caller":"src/app/client.cljs:render","callee":"src/cljs/core.cljs:inc","line":11,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#,
+    ] {
+        assert!(stdout.contains(expected), "missing expected edge/import:\n{expected}\n\nin:\n{stdout}");
+    }
+    // `:refer-clojure :exclude [inc]` prevents implicit clojure.core:inc edge in main.clj
+    assert!(
+        !stdout.contains(r#""caller":"src/app/main.clj:run","callee":"src/clojure/core.clj:inc""#),
+        "excluded core symbol inc should not resolve to clojure.core:inc:\n{stdout}"
+    );
+}

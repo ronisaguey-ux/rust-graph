@@ -933,7 +933,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         // Ruby and Crystal classes, modules, and top-level definitions are
         // visible across `require` / `require_relative` / `load`.
-        if matches!(self.index.families[row.file as usize], f if f == family("RB") || f == family("CR")) {
+        if matches!(self.index.families[row.file as usize], f if f == family("RB") || f == family("CR") || f == family("CLJ")) {
             return true;
         }
         let Some((_, here)) = self.rust_module(from) else { return false };
@@ -1010,6 +1010,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         }
         if self.index.families[from as usize] == family("ML") {
             return self.ocaml_module_file(module, from);
+        }
+        if self.index.families[from as usize] == family("CLJ") {
+            return self.clojure_module_file(module, from);
         }
         if self.index.families[from as usize] == family("PHP") && !module.contains('/') && !module.ends_with(".php") {
             return None;
@@ -1467,6 +1470,169 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     /// `.ml`/`.mli` files.
     fn ocaml_module_file(&self, module: &str, from: u32) -> Option<u32> {
         self.ocaml_module_target(module, from).map(|(file, _)| file)
+    }
+
+    /// Clojure/ClojureScript module file resolution: maps dotted namespaces
+    /// with `-` -> `_` (e.g. `cljs.source-map` -> `cljs/source_map`), preferring
+    /// compatible extensions (`.clj` -> `.clj`/`.cljc`/`.cljs`; `.cljs` ->
+    /// `.cljs`/`.cljc`/`.clj`; `.cljc` -> `.cljc`/`.clj`/`.cljs`) and deeper
+    /// shared directory prefix with `from` so paired `.clj`/`.cljs` namespaces
+    /// resolve cleanly instead of colliding as ambiguous.
+    fn clojure_module_file_excluding(&self, module: &str, from: u32, exclude: Option<u32>) -> Option<u32> {
+        let clean = module.trim().trim_matches('.');
+        if clean.is_empty() || clean.contains('/') {
+            return None;
+        }
+        let fam = family("CLJ");
+        let from_path = self.index.paths[from as usize].as_str();
+        let from_ext = if from_path.ends_with(".cljs") {
+            1u8
+        } else if from_path.ends_with(".cljc") {
+            2u8
+        } else {
+            0u8
+        };
+        let ext_rank = |path: &str| -> Option<u8> {
+            let cand_ext = if path.ends_with(".cljs") {
+                1u8
+            } else if path.ends_with(".cljc") {
+                2u8
+            } else if path.ends_with(".clj") {
+                0u8
+            } else {
+                return None;
+            };
+            Some(match (from_ext, cand_ext) {
+                (0, 0) | (1, 1) | (2, 2) => 0,
+                (0, 2) | (1, 2) | (2, 0) => 1,
+                _ => 2,
+            })
+        };
+        let shared_prefix = |a: &str, b: &str| -> usize {
+            a.split('/').zip(b.split('/')).take_while(|(x, y)| x == y).count()
+        };
+        // Convert `.` -> `/` and `-` -> `_` on the stack when short.
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf = String::new();
+        let rel_path: &str = if clean.len() <= stack_buf.len() {
+            for (dst, &b) in stack_buf[..clean.len()].iter_mut().zip(clean.as_bytes()) {
+                *dst = match b {
+                    b'.' => b'/',
+                    b'-' => b'_',
+                    _ => b,
+                };
+            }
+            std::str::from_utf8(&stack_buf[..clean.len()]).ok()?
+        } else {
+            heap_buf.reserve(clean.len());
+            for ch in clean.chars() {
+                heap_buf.push(match ch {
+                    '.' => '/',
+                    '-' => '_',
+                    _ => ch,
+                });
+            }
+            heap_buf.as_str()
+        };
+        let last = rel_path.rsplit('/').next()?;
+        let mut best_rank: Option<(u8, usize)> = None; // (ext_rank, shared_prefix); lower ext_rank, higher shared_prefix wins
+        let mut best_file: Option<u32> = None;
+        let mut best_count = 0u32;
+        for &candidate in self.index.candidates(last) {
+            if candidate == from || exclude == Some(candidate) || self.index.families[candidate as usize] != fam {
+                continue;
+            }
+            let path = self.index.paths[candidate as usize].as_str();
+            let Some(er) = ext_rank(path) else {
+                continue;
+            };
+            let stem = path.rsplit_once('.').map_or(path, |(s, _)| s);
+            let matches = stem == rel_path
+                || (stem.len() > rel_path.len()
+                    && stem.ends_with(rel_path)
+                    && stem.as_bytes()[stem.len() - rel_path.len() - 1] == b'/');
+            if !matches {
+                continue;
+            }
+            let sp = shared_prefix(from_path, path);
+            match best_rank {
+                None => {
+                    best_rank = Some((er, sp));
+                    best_file = Some(candidate);
+                    best_count = 1;
+                }
+                Some((cur_er, cur_sp)) => {
+                    if er < cur_er || (er == cur_er && sp > cur_sp) {
+                        best_rank = Some((er, sp));
+                        best_file = Some(candidate);
+                        best_count = 1;
+                    } else if er == cur_er && sp == cur_sp {
+                        best_count += 1;
+                    }
+                }
+            }
+        }
+        if best_count == 1 { best_file } else { None }
+    }
+
+    fn clojure_module_file(&self, module: &str, from: u32) -> Option<u32> {
+        self.clojure_module_file_excluding(module, from, None)
+    }
+
+    fn clojure_slash_call(&mut self, path: &str, file: u32, facts: &Facts) -> Outcome {
+        let Some((ns_part, sym_part)) = path.rsplit_once('/') else {
+            return Outcome::Unknown;
+        };
+        if ns_part.is_empty() || sym_part.is_empty() {
+            return Outcome::Unknown;
+        }
+        let bound = |row: Row, constructor: bool| {
+            Outcome::Bound(Bound { row, tag: Tag::Extracted, strategy: "import", constructor })
+        };
+        self.ensure_imports(file, facts);
+        let mut matched_module: Option<&str> = None;
+        let mut matched_idxs = [0usize; 8];
+        let mut n_matched = 0usize;
+        let head = ns_part.split('.').next().unwrap_or(ns_part);
+        if let Some(indices) = self.import_index.as_ref().and_then(|(_, _, by_head, _)| by_head.get(head)) {
+            for &idx in indices {
+                let import = &facts.imports[idx];
+                if import.name.is_empty() && import.alias == ns_part {
+                    matched_module = Some(import.module.as_str());
+                    if n_matched < matched_idxs.len() {
+                        matched_idxs[n_matched] = idx;
+                        n_matched += 1;
+                    }
+                }
+            }
+        }
+        for &idx in &matched_idxs[..n_matched] {
+            let module = facts.imports[idx].module.as_str();
+            if let Some(target) = self.clojure_module_file(module, file) {
+                if let Some((row, constructor)) = self.in_file(target, &[sym_part], 0, None) {
+                    return bound(row, constructor);
+                }
+                if let Some(companion) = self.clojure_module_file_excluding(module, file, Some(target)) {
+                    if let Some((row, constructor)) = self.in_file(companion, &[sym_part], 0, None) {
+                        return bound(row, constructor);
+                    }
+                }
+            }
+        }
+        if let Some(target) = self.clojure_module_file(ns_part, file) {
+            if let Some((row, constructor)) = self.in_file(target, &[sym_part], 0, None) {
+                return bound(row, constructor);
+            }
+            if let Some(companion) = self.clojure_module_file_excluding(ns_part, file, Some(target)) {
+                if let Some((row, constructor)) = self.in_file(companion, &[sym_part], 0, None) {
+                    return bound(row, constructor);
+                }
+            }
+        }
+        if let Some(module) = matched_module {
+            return Outcome::External(format!("{module}.{sym_part}"));
+        }
+        Outcome::Unknown
     }
 
     #[inline]
@@ -4093,6 +4259,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if facts.tag == "PHP" {
             return self.php(path, file, class, facts);
         }
+        if facts.tag == "CLJ" && path.contains('/') {
+            return self.clojure_slash_call(path, file, facts);
+        }
         if let Some((class, method)) = path.split_once("().") {
             let class = class.rsplit('.').next().unwrap_or(class);
             return match self.method_of_class(file, facts, class, method) {
@@ -4576,6 +4745,25 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             } else if parts.len() == 1 && self.holders(parts[0]).is_some() {
                 if let Some(stdlib) = self.module_file("Stdlib", file) {
                     if let Some((row, constructor)) = self.in_file(stdlib, &parts, 0, Some(file)) {
+                        return bound(row, Tag::Extracted, "star-import", constructor);
+                    }
+                }
+            }
+        }
+        if facts.tag == "CLJ" && parts.len() == 1 && self.holders(parts[0]).is_some() {
+            let core_ns = if self.index.paths[file as usize].ends_with(".cljs") {
+                "cljs.core"
+            } else {
+                "clojure.core"
+            };
+            let excluded = facts.imports.iter().any(|im| {
+                im.kind == crate::facts::IMPORT_HIDE
+                    && (im.module == core_ns || im.module == "clojure.core")
+                    && im.name == parts[0]
+            });
+            if !excluded {
+                if let Some(core_file) = self.clojure_module_file(core_ns, file) {
+                    if let Some((row, constructor)) = self.in_file(core_file, &parts, 0, Some(file)) {
                         return bound(row, Tag::Extracted, "star-import", constructor);
                     }
                 }
