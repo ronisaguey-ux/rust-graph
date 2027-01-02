@@ -6718,3 +6718,323 @@ fn merge_branch_facts(mut base: Facts, other: Facts) -> Facts {
         if let Some(idx) = matched {
             caller_map.push(idx as u32);
             let target = &mut base.symbols[idx];
+            target.line = target.line.min(sym.line);
+            target.end_line = target.end_line.max(sym.end_line);
+            target.visibility = target.visibility.max(sym.visibility);
+            for p in sym.params {
+                if !target.params.contains(&p) {
+                    target.params.push(p);
+                }
+            }
+            for b in sym.bases {
+                if !target.bases.contains(&b) {
+                    target.bases.push(b);
+                }
+            }
+            for a in sym.annotations {
+                if !target.annotations.contains(&a) {
+                    target.annotations.push(a);
+                }
+            }
+            let mut call_map: Vec<usize> = Vec::with_capacity(sym.calls.len());
+            let mut existing_calls: HashMap<(String, u32), usize> = target
+                .calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ((c.path.clone(), c.line), i))
+                .collect();
+            for call in sym.calls {
+                let ckey = (call.path.clone(), call.line);
+                let new_idx = if let Some(&ci) = existing_calls.get(&ckey) {
+                    ci
+                } else {
+                    let ci = target.calls.len();
+                    target.calls.push(call);
+                    existing_calls.insert(ckey, ci);
+                    ci
+                };
+                call_map.push(new_idx);
+            }
+            if !sym.events.is_empty() && sym.events != "[]" {
+                let remapped = remap_call_indices(&sym.events, &call_map);
+                let mut merged_events: Vec<String> =
+                    split_json_events(&target.events).into_iter().map(str::to_string).collect();
+                let mut seen_events: HashSet<String> = merged_events.iter().cloned().collect();
+                for ev in split_json_events(&remapped) {
+                    if seen_events.insert(ev.to_string()) {
+                        merged_events.push(ev.to_string());
+                    }
+                }
+                if !merged_events.is_empty() {
+                    target.events = merged_events.join(",");
+                }
+            }
+        } else {
+            let new_idx = base.symbols.len();
+            caller_map.push(new_idx as u32);
+            sym_index.insert(key, new_idx);
+            base.symbols.push(sym);
+        }
+    }
+
+    let mut seen_attrs: HashSet<(u32, String, String, u8, u32)> = base
+        .attrs
+        .iter()
+        .map(|a| (a.caller, a.owner.clone(), a.name.clone(), a.mode, a.line))
+        .collect();
+    for mut attr in other.attrs {
+        if let Some(&mapped) = caller_map.get(attr.caller as usize) {
+            attr.caller = mapped;
+        }
+        let key = (attr.caller, attr.owner.clone(), attr.name.clone(), attr.mode, attr.line);
+        if seen_attrs.insert(key) {
+            base.attrs.push(attr);
+        }
+    }
+    base
+}
+
+/// When a C# file has CST errors (e.g. `#if`/`#else` cutting a construct in
+/// half), parse each preprocessor arm independently with line-preserving space
+/// masking and merge their facts if total CST errors strictly decrease.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn parse_csharp_pp_branches(
+    bytes: &[u8],
+    lang: gate::deep_integration::Lang,
+    base_errors: u32,
+) -> Option<(Facts, u32, bool)> {
+    let arms = mask_csharp_pp_arms(bytes)?;
+    let mut parsed = Vec::with_capacity(arms.len());
+    let mut total_errors = 0u32;
+    let mut any_degraded = false;
+    for arm in arms {
+        let cst = gate::deep_integration::parse_file(&arm, lang)?;
+        total_errors += cst.errors;
+        any_degraded |= cst.degraded();
+        if total_errors >= base_errors {
+            return None;
+        }
+        parsed.push((arm, cst));
+    }
+    let mut iter = parsed.into_iter();
+    let (first_arm, first_cst) = iter.next()?;
+    let mut merged = deep_facts::extract(&first_arm, &first_cst, lang);
+    for (arm, cst) in iter {
+        let other = deep_facts::extract(&arm, &cst, lang);
+        merged = merge_branch_facts(merged, other);
+    }
+    Some((merged, total_errors, any_degraded))
+}
+
+/// Does the line the lexer says a definition starts on actually declare it?
+///
+/// The one-pass reader opens a symbol whenever a name is followed by `(` inside
+/// a statement it does not model — `for _, x := range []string{…}` yields a
+/// definition named `string`, `if err := f(); err != nil` one named `err`. Each
+/// language spells a definition with a keyword, so the source is the appeal: no
+/// keyword, no definition.
+/// Keywords that can never name a callee, per lexer tag. A call with one of
+/// these names is the one-pass reader's reconstruction of a statement it does
+/// not model, not a fact about the source.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_keyword_callee(tag: &str, name: &str) -> bool {
+    let keywords: &[&str] = match tag {
+        "PY" => &["assert", "del", "raise", "with", "lambda", "return", "yield", "await", "not"],
+        // A TypeScript type is written with words that never name a value:
+        // `<Self extends (new (…) => any)>` and `<K extends readonly ("a" |
+        // "b")[]>` put a keyword in front of a group, so the one-pass reader
+        // read each as a callee. The CST writes a constraint, not a call.
+        "TS" | "TSX" => &[
+            "function", "if", "for", "while", "return", "typeof", "delete", "await", "yield", "switch", "catch",
+            "extends", "keyof", "infer", "satisfies", "asserts", "unique", "readonly", "implements",
+        ],
+        "JS" => &["function", "if", "for", "while", "return", "typeof", "delete", "await", "yield", "switch", "catch"],
+        "GO" => &["func", "go", "defer", "range", "select", "switch", "if", "for", "type", "var", "const", "return"],
+        "JAVA" => &[
+            "new", "if", "while", "for", "switch", "return", "throw", "synchronized", "assert", "try", "catch", "instanceof",
+            // Java modifiers, annotation names and primitive types the one-pass
+            // reader folds into an anonymous class's value; the CST names the
+            // members instead.
+            "public", "private", "protected", "static", "final", "abstract", "Override", "Deprecated", "Object",
+            "boolean", "int", "long", "double", "float", "void", "class", "interface", "extends", "implements",
+        ],
+        // `val x = when (this) { … }`: the header of a control form is a
+        // keyword and a group, and the one-pass reader names the keyword a
+        // callee. The tree writes the entries' calls and cannot name `when`.
+        "KT" => &[
+            "if", "when", "while", "for", "do", "else", "try", "catch", "finally", "return", "throw", "is", "as", "in",
+        ],
+        // Scala's declaration and control words are not values. The one-pass
+        // reader folds a whole member header (`val`, `object`, `final`,
+        // `override`, `match`, `with`, …) into its value, and the CST names
+        // the underlying expression instead, so these words never denote a
+        // fact the CST dropped.
+        "SCALA" => &[
+            "if", "else", "while", "for", "do", "match", "case", "try", "catch", "finally", "return", "throw",
+            "new", "with", "extends", "val", "var", "def", "type", "class", "object", "trait", "implicit",
+            "final", "private", "protected", "override", "abstract", "sealed", "lazy", "this", "super",
+            // Infix method words (`n max 0`, `a to b`) are operator spellings;
+            // the one-pass reader folds them into the value, the CST names the
+            // operands. They are not a fact the CST dropped.
+            "max", "min", "to", "until", "mod", "xor",
+            // A literal the CST wrote as the constant 0 carries no name: both
+            // readers agree on the value, only one spells it as a word.
+            "null", "true", "false",
+        ],
+        // C#: the operator words are spellings, not callees. `unchecked(a + b)`,
+        // `default(DateTime)`, `nameof(x)`, `checked(n)` and `typeof(T)` put a
+        // keyword in front of a group, and the one-pass reader read the keyword
+        // as a callee; the CST writes the operator, so it names none of them.
+        // The statement headers (`using (var f = ...)`, `lock (gate)`,
+        // `switch (k)`, `when (p)`) are the same shape and are not calls either.
+        // `new`, `this` and `base` stay out: they head a target-typed
+        // construction or a chained constructor, which is a real call. No word
+        // here can name a value in C#, so no real call is excused (`unchecked`
+        // alone covered 284 files).
+        "CS" => &[
+            "if", "for", "foreach", "while", "do", "switch", "case", "catch", "when", "using", "lock", "fixed",
+            "unsafe", "is", "as", "in", "out", "ref", "params", "default", "checked", "unchecked", "nameof",
+            "typeof", "sizeof", "stackalloc", "return", "throw", "yield", "await", "else", "try", "finally",
+        ],
+        // C, C++ and Objective-C: a type word is never a callee. `int
+        // (*flush)(struct _rio *);` and `((int (*)(void *, void *))cmp)(…)`
+        // put a type in front of a group, and the one-pass reader read each as
+        // a call on the type's own word - the C corpus's single largest call
+        // cluster, 24 files. The source makes no call there, so the CST has
+        // none to name.
+        "C" | "CPP" | "OBJC" => &[
+            "int", "char", "void", "unsigned", "signed", "long", "short", "float", "double", "const", "struct",
+            "union", "enum", "static", "extern", "inline", "register", "volatile", "typedef", "auto", "sizeof",
+            "typeof", "__typeof", "__typeof__",
+        ],
+        // Elixir control and block keywords are never callees: `case (if x do ...)`
+        // and `receive(do: ...)` put a keyword before `(`.
+        "EX" => &["case", "cond", "else", "end", "fn", "for", "if", "receive", "try", "unless", "when", "with"],
+        // `iterator! {struct IterMut -> *mut T, …}`: inside a macro's token
+        // tree the one-pass reader keeps `struct` as a word and the CST, which
+        // names the tree's identifiers, does not. No value is called `struct`.
+        "RS" => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def", "struct"],
+        // Both readers build one tree, and `fn` or `def` is a name like any other.
+        "DART" | "PHP" | "ELM" => &[],
+        _ => &["if", "for", "while", "return", "switch", "function", "func", "fn", "def"],
+    };
+    keywords.contains(&name)
+}
+
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn claims_the_line(src: &Lines<'_>, tag: &str, line: u32, name: &str) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    if !text.contains(name) {
+        return false;
+    }
+    let keywords: &[&str] = match tag {
+        "PY" => &["def ", "class "],
+        "JS" | "TS" => &["function ", "class ", "const ", "let ", "var ", "=> "],
+        "RS" => &["fn ", "struct ", "enum ", "trait ", "impl ", "mod "],
+        "GO" => &["func ", "type ", "var ", "const "],
+        "JAVA" => &["class ", "interface ", "enum ", "record ", "void ", "public ", "private ", "protected "],
+        _ => &["def ", "function ", "func ", "fn ", "class ", "struct "],
+    };
+    // The name has to be introduced by the keyword, not merely share the line
+    // with one: on `pub(crate) struct Meter {` the lexer files a symbol named
+    // `pub`, and the line does declare something — just not that.
+    let declared = keywords.iter().any(|keyword| {
+        text.match_indices(keyword).any(|(at, _)| match text[at + keyword.len()..].find(name) {
+            Some(gap) => gap <= 24,
+            None => false,
+        })
+    });
+    // `exports.three = (z) => z`: a name bound by an assignment to a member is
+    // a definition the lexer names and the tree must keep, and it is written
+    // before the `=`, not after a keyword.
+    let assigned = text.match_indices(name).any(|(at, _)| {
+        text[at + name.len()..].trim_start().starts_with('=') || text[at + name.len()..].trim_start().starts_with(":=")
+    });
+    declared || assigned
+}
+
+// ---------------------------------------------------------------------------
+// Single-file live parse for the LSP's P5 mode.
+// ---------------------------------------------------------------------------
+
+/// Parse one file's bytes and return the same facts a build would record for
+/// it, as one JSON object. No filesystem scanning, no cache, no root.
+pub fn parse_file_json(path: &str, bytes: &[u8]) -> Result<String, String> {
+    let mut content = bytes.to_vec();
+    if content.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        content.drain(..3);
+    }
+    let language = language_of(path, &content)
+        .ok_or_else(|| format!("unknown language for {path}"))?;
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    let facts = parse_source_untimed(&content, path, language);
+    #[cfg(not(all(feature = "deep", feature = "parser")))]
+    let facts = parser::parse(&content, language);
+
+    let mut out = String::with_capacity(256 + facts.symbols.len() * 128);
+    out.push_str("{\"path\":");
+    push_string(&mut out, path);
+    out.push_str(",\"tag\":");
+    push_string(&mut out, &facts.tag);
+    out.push_str(&format!(",\"lines\":{}", facts.lines));
+
+    out.push_str(",\"symbols\":[");
+    let mut first = true;
+    for symbol in &facts.symbols {
+        if symbol.kind == KIND_MODULE && symbol.name.is_empty() && symbol.events.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&symbol_row(path, &facts.tag, symbol));
+    }
+    out.push(']');
+
+    out.push_str(",\"imports\":[");
+    let mut first_import = true;
+    for import in facts.imports.iter().filter(|import| import.kind != IMPORT_HIDE) {
+        if !first_import {
+            out.push(',');
+        }
+        first_import = false;
+        let mut row = String::from("{\"file\":");
+        push_string(&mut row, path);
+        row.push_str(&format!(",\"line\":{},\"module\":", import.line));
+        push_string(&mut row, &import.module);
+        row.push_str(",\"name\":");
+        push_string(&mut row, &import.name);
+        row.push_str(",\"alias\":");
+        push_string(&mut row, &import.alias);
+        row.push_str(&format!(",\"star\":{},\"target\":null,\"tag\":\"EXTRACTED\"}}", import.kind == IMPORT_STAR));
+        out.push_str(&row);
+    }
+    out.push(']');
+
+    out.push_str(",\"calls\":[");
+    let mut first_call = true;
+    for symbol in &facts.symbols {
+        let caller = format!("{path}:{}", symbol.key);
+        for call in &symbol.calls {
+            if !first_call {
+                out.push(',');
+            }
+            first_call = false;
+            out.push_str("{\"caller\":");
+            push_string(&mut out, &caller);
+            out.push_str(",\"name\":");
+            push_string(&mut out, &call.path);
+            out.push_str(&format!(",\"line\":{}}}", call.line));
+        }
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+
+
+#[cfg(all(test, feature = "deep", feature = "parser"))]
+mod eex_template_tests {
