@@ -1598,3 +1598,17 @@ fn extract_clj_syms(s: &str) -> Vec<&str> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'*' | b'+' | b'?' | b'!' | b'>' | b'<' | b'.' | b'/')) {
                 i += 1;
             }
+            let tok = &s[st..i];
+            if !tok.is_empty() && !tok.starts_with(':') {
+                out.push(tok);
+                if let Some((ns, nm)) = tok.split_once('/') {
+                    if !ns.is_empty() { out.push(ns); }
+                    if !nm.is_empty() { out.push(nm); }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
