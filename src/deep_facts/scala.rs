@@ -10,18 +10,58 @@ impl<'a> Walker<'a> {
         // Method names declared by `def` anywhere in the file. A zero-paren
         // selection on a typed value is a call only when its member is one of
         // these; a `val` field stays a plain field access.
-        let scala_defs: std::collections::HashSet<String> = {
-            let text = String::from_utf8_lossy(src);
-            let mut set = std::collections::HashSet::new();
-            for line in text.lines() {
-                if let Some(pos) = line.find("def ") {
-                    let rest = line[pos + 4..].trim_start();
-                    let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                    if !name.is_empty() { set.insert(name); }
+        let mut total_lines = 1usize;
+        let mut scala_defs: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        {
+            let mut pos = 0usize;
+            while pos < n {
+                let start = pos;
+                while pos < n && src[pos] != b'\n' {
+                    pos += 1;
+                }
+                let line = &src[start..pos];
+                if let Some(at) = line.windows(4).position(|w| w == b"def ") {
+                    let mut k = at + 4;
+                    while k < line.len() && matches!(line[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    let mut end = k;
+                    while end < line.len() && (line[end].is_ascii_alphanumeric() || line[end] == b'_') {
+                        end += 1;
+                    }
+                    if end > k {
+                        scala_defs.insert(&line[k..end]);
+                    }
+                }
+                if pos < n {
+                    pos += 1;
+                    total_lines += 1;
                 }
             }
-            set
-        };
+        }
+        // Precompute innermost enclosing symbol per 1-based line in O(lines + symbols)
+        // instead of scanning all symbols on every line.
+        let mut line_owner: Vec<usize> = vec![0; total_lines + 1];
+        let mut line_owner_start: Vec<u32> = vec![0; total_lines + 1];
+        for (idx, sym) in self.facts.symbols.iter().enumerate().skip(1) {
+            let s = (sym.line as usize).clamp(1, total_lines);
+            let e = (sym.end_line as usize).min(total_lines);
+            for ln in s..=e {
+                if sym.line >= line_owner_start[ln] {
+                    line_owner[ln] = idx;
+                    line_owner_start[ln] = sym.line;
+                }
+            }
+        }
+        let var_names: std::collections::HashSet<String> =
+            self.facts.vars.iter().map(|(v, _)| v.clone()).collect();
+        let mut fn_names: std::collections::HashSet<String> = self
+            .facts
+            .symbols
+            .iter()
+            .filter(|sym| sym.kind == 1)
+            .map(|sym| sym.name.clone())
+            .collect();
         let mut li = 0usize;
         let mut lno = 1u32;
         let mut in_block_comment = 0usize;
@@ -52,16 +92,7 @@ impl<'a> Walker<'a> {
                     while t0 < code.len() && matches!(code[t0], b' ' | b'\t') { t0 += 1; }
                     &code[t0..]
                 };
-                let owner_idx = self
-                    .facts
-                    .symbols
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter(|(_, sym)| sym.line <= lno && lno <= sym.end_line)
-                    .max_by_key(|(_, sym)| sym.line)
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
+                let owner_idx = line_owner.get(lno as usize).copied().unwrap_or(0);
 
                 // S1. Scala wildcard imports `import a.b.*` and `import a.b._`.
                 if trimmed.starts_with(b"import ") {
@@ -298,7 +329,17 @@ impl<'a> Walker<'a> {
                                 }
                                 let owner = self.facts.symbols.get(owner_idx).map(|s| s.key.clone()).unwrap_or_default();
                                 let key = if owner.is_empty() { dname.clone() } else { format!("{owner}.{dname}") };
+                                fn_names.insert(dname.clone());
+                                let new_idx = self.facts.symbols.len();
                                 self.facts.symbols.push(Symbol { key, name: dname, owner, kind: 1, line: lno, end_line: eline, ..Symbol::default() });
+                                let s_ln = (lno as usize).clamp(1, total_lines);
+                                let e_ln = (eline as usize).min(total_lines);
+                                for ln in s_ln..=e_ln {
+                                    if lno >= line_owner_start[ln] {
+                                        line_owner[ln] = new_idx;
+                                        line_owner_start[ln] = lno;
+                                    }
+                                }
                             }
                         }
                     }
@@ -321,7 +362,15 @@ impl<'a> Walker<'a> {
                                 if !self.facts.symbols.iter().any(|sym| sym.name == sname && sym.line == lno) {
                                     let owner = self.facts.symbols.get(owner_idx).map(|s| s.key.clone()).unwrap_or_default();
                                     let key = if owner.is_empty() { sname.clone() } else { format!("{owner}.{sname}") };
+                                    if skind == 1 { fn_names.insert(sname.clone()); }
+                                    let new_idx = self.facts.symbols.len();
                                     self.facts.symbols.push(Symbol { key, name: sname, owner, kind: skind, line: lno, end_line: lno, ..Symbol::default() });
+                                    if let Some(slot) = line_owner.get_mut(lno as usize) {
+                                        if lno >= line_owner_start[lno as usize] {
+                                            *slot = new_idx;
+                                            line_owner_start[lno as usize] = lno;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1000,17 +1049,17 @@ impl<'a> Walker<'a> {
                         let word_before = {
                             let mut w = back;
                             while w > 0 && (trimmed[w - 1].is_ascii_alphanumeric() || trimmed[w - 1] == b'_') { w -= 1; }
-                            String::from_utf8_lossy(&trimmed[w..back]).to_string()
+                            &trimmed[w..back]
                         };
-                        let declared = matches!(word_before.as_str(), "def" | "val" | "var" | "class" | "trait" | "object" | "type" | "given" | "enum");
+                        let declared = matches!(word_before, b"def" | b"val" | b"var" | b"class" | b"trait" | b"object" | b"type" | b"given" | b"enum");
                         let last = full.rsplit('.').next().unwrap_or("");
                         let head = full.split('.').next().unwrap_or("");
-                        let typed_head = self.facts.vars.iter().any(|(v, _)| v == head);
+                        let typed_head = var_names.contains(head);
                         let member_like = full.contains('.')
                             && last.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
                             && (head.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
-                                || (typed_head && scala_defs.contains(last)));
-                        let bare_def = !full.contains('.') && self.facts.symbols.iter().any(|sym| sym.name == full && sym.kind == 1);
+                                || (typed_head && scala_defs.contains(last.as_bytes())));
+                        let bare_def = !full.contains('.') && fn_names.contains(full.as_str());
                         if !full.is_empty()
                             && !after_dot
                             && !declared
@@ -1417,20 +1466,22 @@ impl<'a> Walker<'a> {
         // Pre-tokenize every line for events AND record call heads per line
         let mut per_line_tokens: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
         let mut per_line_call_heads: Vec<Vec<String>> = vec![Vec::new(); n_lines + 1];
+        let mut seen_l: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_ch: std::collections::HashSet<String> = std::collections::HashSet::new();
         for ln in 1..=n_lines {
             let line = code_lines[ln].as_str();
             if line.trim().is_empty() { continue; }
-            let sb = strip_brackets(line);
+            let sb_opt = line.contains('[').then(|| strip_brackets(line));
             let mut toks: Vec<String> = Vec::new();
             let mut cheads: Vec<String> = Vec::new();
-            let mut seen_l: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut seen_ch: std::collections::HashSet<String> = std::collections::HashSet::new();
+            seen_l.clear();
+            seen_ch.clear();
             let mut push_tok = |toks: &mut Vec<String>, t: String| {
                 if seen_l.insert(t.clone()) {
                     toks.push(t);
                 }
             };
-            for scan_s in [line, sb.as_str()] {
+            for scan_s in std::iter::once(line).chain(sb_opt.as_deref()) {
                 let bytes = scan_s.as_bytes();
                 let mut i = 0usize;
                 while i < bytes.len() {
