@@ -7038,3 +7038,94 @@ pub fn parse_file_json(path: &str, bytes: &[u8]) -> Result<String, String> {
 
 #[cfg(all(test, feature = "deep", feature = "parser"))]
 mod eex_template_tests {
+    use super::mask_eex_template;
+    use crate::deep_integration::{self, Lang};
+
+    #[test]
+    fn masks_valid_eex_tags_and_preserves_offsets_and_newlines() {
+        let src = b"foo <%= if true do %>bar.<% end %>\n";
+        let masked = mask_eex_template(src).expect("balanced eex tags");
+        assert_eq!(masked.len(), src.len());
+        let text = std::str::from_utf8(&masked).unwrap();
+        assert_eq!(text, "        if true do          end   \n");
+        let cst = deep_integration::parse_file(&masked, Lang::Elixir).expect("cst");
+        assert_eq!(cst.errors, 0, "expected 0 CST errors on masked EEx template");
+    }
+
+    #[test]
+    fn masks_eex_bindings_and_ignores_comments_and_escaped_tags() {
+        let src = b"<div>\n  <%# ignored %>\n  <%!-- heex comment --%>\n  <%% literal %%>\n  <%= bar %>\n</div>\n";
+        let masked = mask_eex_template(src).expect("balanced eex tags");
+        assert_eq!(masked.len(), src.len());
+        assert_eq!(masked.iter().filter(|&&b| b == b'\n').count(), 6);
+        let text = std::str::from_utf8(&masked).unwrap();
+        assert!(text.contains("bar"));
+        assert!(!text.contains("ignored"));
+        assert!(!text.contains("heex comment"));
+        assert!(!text.contains("literal"));
+        let cst = deep_integration::parse_file(&masked, Lang::Elixir).expect("cst");
+        assert_eq!(cst.errors, 0, "expected 0 CST errors on masked bindings template");
+    }
+
+    #[test]
+    fn respects_string_and_comment_delimiters_inside_eex_tag() {
+        let src = b"<% x = \"%>\" # %>\ny = x -%>\n";
+        let masked = mask_eex_template(src).expect("closing tag after string and comment");
+        assert_eq!(masked.len(), src.len());
+        let text = std::str::from_utf8(&masked).unwrap();
+        assert!(text.contains("x = \"%>\""));
+        assert!(text.contains("y = x"));
+        let cst = deep_integration::parse_file(&masked, Lang::Elixir).expect("cst");
+        assert_eq!(cst.errors, 0, "expected 0 CST errors with quoted %> and trim -%>");
+    }
+
+    #[test]
+    fn returns_none_for_unclosed_eex_tag() {
+        assert!(mask_eex_template(b"foo <%= bar").is_none());
+        assert!(mask_eex_template(b"foo <%# unclosed").is_none());
+        assert!(mask_eex_template(b"foo <%!-- unclosed").is_none());
+        assert!(mask_eex_template(b"foo <%% unclosed").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "deep", feature = "parser"))]
+mod pascal_utf16_tests {
+    use super::{decode_utf16_bom, loses_in};
+    use crate::deep_facts;
+    use crate::deep_integration::{self, Lang};
+    use crate::langs;
+    use crate::parser;
+
+    fn encode_utf16(text: &str, le: bool) -> Vec<u8> {
+        let mut out = if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if le { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_utf16le_and_utf16be_pascal_with_zero_errors_and_losses() {
+        let src = "program UnicodeEncoded;\r\nuses\r\n  System, Classes;\r\n\r\nbegin\r\n  writeln('Hello');\r\nend.\r\n";
+        let language = langs::by_content("pas", src.as_bytes()).expect("Pascal language");
+        for le in [true, false] {
+            let encoded = encode_utf16(src, le);
+            let decoded = decode_utf16_bom(&encoded).expect("valid UTF-16 BOM");
+            let cst = deep_integration::parse_file(&decoded, Lang::Pascal).expect("CST");
+            assert_eq!(cst.errors, 0, "expected 0 CST errors for UTF-16 (le={le})");
+            let lexer = parser::parse(&decoded, language);
+            let deep = deep_facts::extract(&decoded, &cst, Lang::Pascal);
+            let verdict = loses_in(&lexer, &deep, std::str::from_utf8(&decoded).unwrap());
+            assert!(!verdict.lost(), "unexpected loss for UTF-16 (le={le}): {verdict:?}");
+            assert!(deep.imports.iter().any(|imp| imp.module == "system"));
+            assert!(deep.imports.iter().any(|imp| imp.module == "classes"));
+        }
+    }
+
+    #[test]
+    fn ignores_utf8_and_utf32le_bom() {
+        assert!(decode_utf16_bom(b"program Plain; begin end.").is_none());
+        assert!(decode_utf16_bom(&[0xFF, 0xFE, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00]).is_none());
+        assert!(decode_utf16_bom(&[0xFF, 0xFE, 0x70]).is_none());
+    }
+}
