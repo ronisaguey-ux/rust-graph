@@ -9524,7 +9524,13 @@ fn dotted_piece(text: &str) -> bool {
     /// binding target is not read, and a name bound as a parameter or local
     /// shadows any function of the same name, so it is not a reference to it.
     pub(super) fn note_value_refs(&mut self, id: u32) {
-        if self.is_layout(id) {
+        // Java has no bare first-class function values: callables passed as
+        // arguments are `method_reference` (`Foo::bar`, recorded by the tree
+        // walker), `lambda_expression`, or anonymous classes (both walked
+        // directly). Descending into Java arguments turned every non-local
+        // variable, field, lambda parameter, `var` keyword, and type argument
+        // into a bogus call.
+        if self.language.name == "java" || self.is_layout(id) {
             return;
         }
         let kind = self.kind(id);

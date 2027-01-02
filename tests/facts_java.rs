@@ -284,3 +284,92 @@ fn pure_dotted_paths_and_this_emit_single_name() {
     assert!(!deep.contains(r#"["m",[["n","self.f"]"#), "no triple merge for this::f:\n{deep}");
     assert!(deep.contains(r#"["n","Box"]"#), "cast receiver still keeps cast type:\n{deep}");
 }
+
+#[test]
+fn arguments_and_lambda_locals_emit_no_bogus_calls() {
+    let body = r#"import java.util.*;
+class A {
+    int field;
+    void f(Map<String, Set<String>> map, String pn, String obj) {
+        map.compute(pn, (_, values) -> {
+            var targets = new HashSet<String>();
+            for (var x : targets) {
+                System.out.println(x);
+            }
+            return targets;
+        });
+        sink(field, obj.length, new HashSet<String>());
+    }
+}
+"#;
+    let audited = build("no_bogus_arg_calls", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "no_bogus_arg_calls falls back:\n{audited}");
+    let deep = build("no_bogus_arg_calls", body, Some("--deep"));
+    let calls_start = deep
+        .rfind(r#""calls":["#)
+        .expect("missing calls array for A.f");
+    let calls = &deep[calls_start..];
+    for want in [
+        r#"["map.compute",5"#,
+        r#"["HashSet",6"#,
+        r#"["System.out.println",8"#,
+        r#"["sink",12"#,
+        r#"["HashSet",12"#,
+        r#"["field",12,"A.java:A.field""#,
+    ] {
+        assert!(calls.contains(want), "missing real call {want}:\n{calls}");
+    }
+    for bogus in [
+        r#"["pn",5"#,
+        r#"["_",5"#,
+        r#"["values",5"#,
+        r#"["var",6"#,
+        r#"["targets",6"#,
+        r#"["String",6"#,
+        r#"["var",7"#,
+        r#"["x",7"#,
+        r#"["obj",12"#,
+        r#"["length",12"#,
+        r#"["String",12"#,
+    ] {
+        assert!(!calls.contains(bogus), "bogus value-ref call {bogus} emitted:\n{calls}");
+    }
+}
+
+#[test]
+fn method_references_keep_callable_without_bare_type_calls() {
+    let body = r#"import java.util.*;
+class A {
+    String handle(String s) { return s; }
+    void f(List<String> list) {
+        list.stream().map(String::trim).map(this::handle).map(Util::<String>name);
+    }
+}
+"#;
+    let audited = build("method_refs", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "method_refs falls back:\n{audited}");
+    let deep = build("method_refs", body, Some("--deep"));
+    for want in [r#"["trim",5"#, r#"["handle",5"#, r#"["name",5"#] {
+        assert!(deep.contains(want), "missing method reference call {want}:\n{deep}");
+    }
+    for bogus in [r#"["String",5"#, r#"["Util",5"#] {
+        assert!(!deep.contains(bogus), "bogus bare type call {bogus} emitted:\n{deep}");
+    }
+}
+
+#[test]
+fn complex_generic_declarator_targets_stop_at_equals() {
+    let body = r#"import java.util.*;
+class A {
+    void f(int c, int d) {
+        Map<Class<?>, List<String>> first = new HashMap<>(), second = make();
+        int a, b = compute(c, d);
+    }
+}
+"#;
+    let audited = build("generic_targets", body, None);
+    assert!(audited.contains(r#""fallbacks":0"#), "generic_targets falls back:\n{audited}");
+    let deep = build("generic_targets", body, Some("--deep"));
+    assert!(deep.contains(r#"["a",4,["first"]"#), "generic target should be first:\n{deep}");
+    assert!(deep.contains(r#"["a",5,["a","b"]"#), "multi declarator targets should be a,b:\n{deep}");
+}
