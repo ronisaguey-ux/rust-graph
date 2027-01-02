@@ -230,3 +230,67 @@ fn an_export_exposes_local_and_named_imported_symbols() {
         assert!(found.contains("a.nim:exposed"), "{reader}: export before proc should expose it: {found}");
     }
 }
+
+#[test]
+fn std_namespace_imports_resolve_across_stdlib_subdirs() {
+    for reader in readers() {
+        let dir = std::env::temp_dir().join(format!("rg-nim-{}-std{reader}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lib/pure/collections")).unwrap();
+        std::fs::create_dir_all(dir.join("lib/core")).unwrap();
+        std::fs::create_dir_all(dir.join("lib/std")).unwrap();
+        std::fs::create_dir_all(dir.join("app/compat")).unwrap();
+
+        std::fs::write(dir.join("lib/pure/strutils.nim"), "proc strip*(s: string): string = s\n").unwrap();
+        std::fs::write(dir.join("lib/pure/collections/tables.nim"), "proc initTable*(): int = 0\n").unwrap();
+        std::fs::write(dir.join("lib/core/macros.nim"), "proc error*(msg: string) = discard\n").unwrap();
+        std::fs::write(dir.join("lib/std/compilesettings.nim"), "proc querySetting*(): string = \"\"\n").unwrap();
+        std::fs::write(dir.join("lib/pure/os.nim"), "proc getEnv*(k: string): string = k\n").unwrap();
+        std::fs::write(dir.join("app/compat/os.nim"), "proc compatEnv*(k: string): string = k\n").unwrap();
+        std::fs::write(
+            dir.join("app/compat/helper.nim"),
+            "import os\nproc run*(k: string): string = compatEnv(k)\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("app/main.nim"),
+            concat!(
+                "import std/[strutils, tables, macros, os, compileSettings]\n",
+                "proc main*(s: string) =\n",
+                "  let _ = strip(s)\n",
+                "  let _ = initTable()\n",
+                "  error(s)\n",
+                "  let _ = getEnv(s)\n",
+                "  let _ = querySetting()\n",
+            ),
+        ).unwrap();
+        std::fs::write(
+            dir.join("app/bare.nim"),
+            "import os\nproc run*(k: string): string = getEnv(k)\n",
+        ).unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+            .args(["build", dir.to_str().unwrap(), "--no-cache", reader, "--stdout"])
+            .output()
+            .expect("the binary runs");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{reader} ends with {}", out.status);
+        let graph = String::from_utf8(out.stdout).expect("UTF-8 output");
+        let calls: String = graph.lines().filter(|line| line.contains("\"caller\":")).collect::<Vec<_>>().join("\n");
+
+        for expected in [
+            "lib/pure/strutils.nim:strip",
+            "lib/pure/collections/tables.nim:initTable",
+            "lib/core/macros.nim:error",
+            "lib/pure/os.nim:getEnv",
+            "lib/std/compilesettings.nim:querySetting",
+            "app/compat/os.nim:compatEnv",
+        ] {
+            assert!(calls.contains(expected), "{reader}: missing edge to {expected} in:\n{calls}");
+        }
+        assert_eq!(
+            calls.matches("lib/pure/os.nim:getEnv").count(),
+            2,
+            "{reader}: both std/os and bare os should resolve to lib/pure/os.nim in:\n{calls}"
+        );
+    }
+}

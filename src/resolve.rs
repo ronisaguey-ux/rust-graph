@@ -1002,6 +1002,9 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if self.index.families[from as usize] == family("AWK") {
             return self.awk_file(module, from);
         }
+        if self.index.families[from as usize] == family("NIM") {
+            return self.nim_file(module, from);
+        }
         if self.index.families[from as usize] == family("PHP") && !module.contains('/') && !module.ends_with(".php") {
             return None;
         }
@@ -1239,6 +1242,67 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
     fn awk_file(&self, path: &str, from: u32) -> Option<u32> {
         let near = join(parent(self.index.paths[from as usize].as_str()), path).and_then(|path| self.exact(&path, from));
         near.or_else(|| self.exact(path, from)).or_else(|| self.by_suffix(path, from))
+    }
+
+    /// Nim module resolution: relative (`./`, `../`), sibling/exact/unique-suffix,
+    /// then the `std/` virtual namespace across Nim's standard library directories
+    /// (and bare stdlib module names when an unscoped suffix lookup is ambiguous).
+    fn nim_file(&self, module: &str, from: u32) -> Option<u32> {
+        const STD_DIRS: &[&str] = &[
+            "std",
+            "pure",
+            "pure/collections",
+            "pure/concurrency",
+            "pure/unidecode",
+            "core",
+            "posix",
+            "windows",
+            "js",
+            "impure",
+            "wrappers",
+            "wrappers/linenoise",
+            "deprecated/pure",
+            "packages/docutils",
+        ];
+        let dir = parent(self.index.paths[from as usize].as_str());
+        if module.starts_with("./") || module.starts_with("../") {
+            return join(dir, module).and_then(|path| self.exact(&path, from));
+        }
+        if let Some(hit) = join(dir, module).and_then(|path| self.exact(&path, from)) {
+            return Some(hit);
+        }
+        if let Some(hit) = self.exact(module, from).or_else(|| self.by_suffix(module, from)) {
+            return Some(hit);
+        }
+        let is_std = module.starts_with("std/");
+        let rest = module.strip_prefix("std/").unwrap_or(module);
+        if !is_std && module.contains('/') {
+            return None;
+        }
+        let mut buf = String::with_capacity(24 + rest.len());
+        let mut try_std = |tail: &str, skip_std_dir: bool| -> Option<u32> {
+            for &sub in STD_DIRS {
+                if skip_std_dir && sub == "std" {
+                    continue;
+                }
+                buf.clear();
+                buf.push_str(sub);
+                buf.push('/');
+                buf.push_str(tail);
+                if let Some(hit) = self.exact(&buf, from).or_else(|| self.by_suffix(&buf, from)) {
+                    return Some(hit);
+                }
+            }
+            None
+        };
+        if let Some(hit) = try_std(rest, is_std) {
+            return Some(hit);
+        }
+        if rest.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = rest.to_ascii_lowercase();
+            return try_std(&lower, false);
+        }
+        None
     }
 
     /// The Dart file that `uri` names in `from`: next to it, or in the `lib` of
