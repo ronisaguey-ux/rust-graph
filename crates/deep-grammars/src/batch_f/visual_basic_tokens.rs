@@ -250,6 +250,7 @@ struct Statement {
     modified: bool,
     /// It has a head and no body: `MustOverride`, `Declare`, `Delegate`.
     bare: bool,
+    dim: bool,
     custom: bool,
     /// The next word names what is declared.
     naming: bool,
@@ -279,6 +280,7 @@ impl Statement {
             inline,
             modified: false,
             bare: false,
+            dim: false,
             custom: false,
             naming: false,
             headed: false,
@@ -300,6 +302,7 @@ impl Statement {
         self.inline = inline;
         self.modified = false;
         self.bare = false;
+        self.dim = false;
         self.custom = false;
         self.naming = false;
         self.headed = false;
@@ -576,7 +579,7 @@ impl Cutter {
                 self.now.brackets.push(Place { leads, ..Place::new(Bracket::Attribute) });
                 (Class::Open(Bracket::Attribute), one)
             }
-            b'<' if !self.operand && (next.is_ascii_alphabetic() || matches!(next, b'!' | b'?')) => self.xml(src, start),
+            b'<' if !self.operand && (next.is_ascii_alphabetic() || matches!(next, b'!' | b'?' | b'_') || (next == b'<' && at(src, start + 2) == b'%')) => self.xml(src, start),
             b'>' if self.now.place().bracket == Bracket::Attribute => (self.close(src, byte, one), one),
             // Trailing `;` or command `,` at end of line on `Print` never continues.
             b';' if ends_line(src, one) => (Class::Blank, one),
@@ -943,6 +946,7 @@ impl Cutter {
                 now.starts(Mode::Names, None);
                 now.modified = true;
                 now.bare |= matches!(word, b"mustoverride" | b"declare" | b"delegate");
+                now.dim |= word == b"dim";
                 now.custom |= word == b"custom";
                 self.keep = true;
                 Class::Modifier
@@ -978,7 +982,11 @@ impl Cutter {
                 now.starts(Mode::Head, Some(Block::Accessor));
                 Class::Routine
             }
-            b"constructor" | b"destructor" if now.bare || starts_word(src, next) || at(src, code(src, next).0) == b'(' => {
+            b"constructor" | b"destructor"
+                if !now.dim
+                    && matches!(within, None | Some(Block::Type | Block::Interface | Block::Namespace))
+                    && &next_text[..next_length] != b"as"
+                    && (now.bare || starts_word(src, next) || at(src, code(src, next).0) == b'(') => {
                 let block = (!now.bare && within != Some(Block::Interface)).then_some(Block::Routine);
                 now.starts(Mode::Head, block);
                 now.naming = starts_word(src, next);
@@ -1081,7 +1089,7 @@ impl Cutter {
             (b"else", Mode::Case) => {}
             (b"else", _) if self.now.inline => self.begin(),
             (b"each", Mode::For) if self.last == Class::Keyword && starts_word(src, next) => {}
-            (b"in", Mode::For) => self.now.base.assigns = false,
+            (b"in", Mode::For) if !self.now.base.query => self.now.base.assigns = false,
             (b"while" | b"until", Mode::Do) | (b"when", Mode::Catch) | (b"preserve", Mode::ReDim) => {}
             (b"lib" | b"alias", Mode::Head) => {}
             (b"handles" | b"implements", Mode::Head) => self.now.headed = true,
@@ -1321,7 +1329,11 @@ fn declares(src: &[u8], start: usize) -> bool {
     let (text, length) = lower(src, word);
     match &text[..length] {
         b"get" | b"set" => false,
-        b"sub" | b"function" | b"property" | b"operator" | b"constructor" | b"destructor" | b"class" | b"module" | b"structure"
+        b"constructor" | b"destructor" => {
+            let after = blanks_end(src, word + length);
+            !is(src, start, b"dim") && starts_word(src, after) && !is(src, after, b"as")
+        }
+        b"sub" | b"function" | b"property" | b"operator" | b"class" | b"module" | b"structure"
         | b"interface" | b"enum" | b"namespace" => starts_word(src, blanks_end(src, word + length)),
         _ => exposed,
     }

@@ -589,3 +589,38 @@ End Class
     ];
     both_many("vb_module_bare", &files, &facts, &[]);
 }
+
+#[test]
+fn xml_literals_constructor_var_and_for_each_query_agree() {
+    let body = r####"Public Class Builder
+    Private constructor As Object
+    Public Sub Build(items As Object, tag As String)
+        Dim constructor As Object = MakeCtor()
+        Debug.Assert(constructor IsNot Nothing)
+        Dim doc =
+<compilation>
+    <file><![CDATA[
+        <Attr>
+        Class Inner
+        End Class
+    ]]></file>
+</compilation>
+        Dim pi = <?xml-stylesheet type="text/xsl" href="a.xsl"?>
+        Dim dyn = <<%= tag %>/>
+        Dim nested = <items><%= From i In items Select <item><%= i.@id %></item> %></items>
+        For Each item In From i In items
+                         Where i.Count > 0
+                         Select i
+            Consume(item)
+        Next
+    End Sub
+End Class
+"####;
+    let facts = [
+        r#""a.vb:builder.build""#,
+        r#"["makector",4,null,null,0]"#,
+        r#"["debug.assert",5,null,null,0]"#,
+        r#"["consume",20,null,null,0]"#,
+    ];
+    both("xml_ctor_for_query", body, &facts, &[r#""a.vb:builder.constructor""#]);
+}
