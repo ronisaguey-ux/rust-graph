@@ -3518,3 +3518,323 @@ fn uncovered(
     let debug_guard = std::env::var_os("RG_GUARD_DEBUG").is_some();
     let mut want_near: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(wanted.len() * 3);
     for &(_, ref sh) in &wanted {
+        want_near.insert(sh.line.saturating_sub(1));
+        want_near.insert(sh.line);
+        want_near.insert(sh.line.saturating_add(1));
+    }
+    let shape_key = |symbol: &crate::facts::Symbol| -> String {
+        if shared_keys.contains(&symbol.key) {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            symbol.events.hash(&mut hasher);
+            format!("{}\u{1}{:x}", symbol.key, hasher.finish())
+        } else {
+            symbol.key.clone()
+        }
+    };
+    let ensure_rows = |symbol: &crate::facts::Symbol, shapes: &mut std::collections::HashMap<String, Vec<(u8, u32, usize, usize)>>| -> String {
+        let key = shape_key(symbol);
+        if !shapes.contains_key(&key) {
+            // The rows are listed once and shaped where a comparison asks for
+            // them: the payload's range in the event string is all a row needs
+            // to be read later, and the event list is never parsed twice.
+            let rows: Vec<(u8, u32, usize, usize)> = raw_events(&symbol.events)
+                .into_iter()
+                .filter(|event| matches!(event.tag, b'a' | b'r' | b'x'))
+                .map(|event| (event.tag, event.line, event.start, event.end))
+                .collect();
+            shapes.insert(key.clone(), rows);
+        }
+        key
+    };
+    /// Shapes the rows of `symbol` that sit on a line this comparison can pair
+    /// with, in the pool's order. A row no want can reach is never shaped, and
+    /// the derivation is the guard's largest cost - a module symbol's pool is
+    /// the whole file.
+    fn shape_rows(
+        symbol: &crate::facts::Symbol,
+        rows: &[(u8, u32, usize, usize)],
+        want_near: &std::collections::HashSet<u32>,
+        debug_guard: bool,
+        lines: &Lines<'_>,
+        macro_lines: &[bool],
+        found: &mut Vec<(u8, Shape)>,
+    ) {
+        for &(tag, line, start, end) in rows {
+            if !debug_guard && !want_near.contains(&line) {
+                continue;
+            }
+            let mut none = Accepted::default();
+            found.push((tag, shape_event(tag, line, &symbol.events[start..end], &symbol.calls, &mut none, lines, macro_lines)));
+        }
+    }
+    let mut found: Vec<(u8, Shape)> = Vec::new();
+    let paired_rows = ensure_rows(paired, shapes);
+    shape_rows(paired, &shapes[&paired_rows], &want_near, debug_guard, lines, macro_lines, &mut found);
+    for other in extra.iter().filter(|row| row.key != paired.key) {
+        let other_rows = ensure_rows(other, shapes);
+        shape_rows(other, &shapes[&other_rows], &want_near, debug_guard, lines, macro_lines, &mut found);
+    }
+    // The exact matches are taken first, all of them, before any statement is
+    // re-read as an artefact. Pairing greedily one want at a time let a
+    // resembling event on the next line consume the row a later want needed,
+    // and the file was blamed for an event that was in the record all along.
+    if debug_guard {
+        eprintln!("[rgdebug] built found rows={} wanted={}", found.len(), wanted.len());
+        for row in &found {
+            eprintln!("[rgdebug]   found {} line {} targets {} value {}", row.0 as char, row.1.line, row.1.targets, row.1.value);
+        }
+        for want in &wanted {
+            eprintln!("[rgdebug]   want {} line {} targets {} value {}", want.0 as char, want.1.line, want.1.targets, want.1.value);
+        }
+    }
+    cmp!(1);
+    // A line that both readers wrote is matched first, for every statement,
+    // before any statement is allowed to take a row from another line. Pairing
+    // in one loop let an event with the right marker and a covering value on a
+    // later line be consumed by an earlier want, and the statement that owned
+    // that line was then reported as lost while it sat in the record all along.
+    let wants: Vec<(u8, Shape)> = wanted;
+    let mut leftover: Vec<usize> = Vec::new();
+    let mut twice: Vec<usize> = Vec::new();
+    // The pool is indexed by marker and line once instead of rescanned per
+    // statement. A module symbol carries every symbol's events, so the scan was
+    // O(events²) and the guard was 68% of build time on the JS corpus; the
+    // index makes each lookup the rows on one line.
+    let mut used = vec![false; found.len()];
+    // The want each claimed row was given to.
+    let mut owner: Vec<usize> = vec![usize::MAX; found.len()];
+    let mut by_line: std::collections::HashMap<(u8, u32), Vec<usize>> = std::collections::HashMap::new();
+    for (at, row) in found.iter().enumerate() {
+        by_line.entry((row.0, row.1.line)).or_default().push(at);
+    }
+    let lines_near = |line: u32| [line.saturating_sub(1), line, line + 1];
+    /// The lowest-index unused row among the candidates that `accept` takes.
+    /// Index order is the order the pool was built in, which is the order the
+    /// old scan found, so the choice of partner is unchanged.
+    fn pick<'a>(
+        found: &[(u8, Shape)],
+        used: &[bool],
+        candidates: impl Iterator<Item = &'a usize>,
+        accept: impl Fn(&(u8, Shape)) -> bool,
+    ) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for &at in candidates {
+            if used[at] || !accept(&found[at]) {
+                continue;
+            }
+            best = match best {
+                Some(previous) if previous < at => Some(previous),
+                _ => Some(at),
+            };
+        }
+        best
+    }
+    for (index, want) in wants.iter().enumerate() {
+        // Two events on one line is normal (`if (x) y();` is a condition and a
+        // call), and a row that covers a want is not always its partner: the
+        // condition's value is a name the call's value also contains, so taking
+        // the first covering row pair the condition with the call and left the
+        // call with nothing — a file blamed for an event that was in the record.
+        // The identical row is the partner; a covering row is the fallback.
+        let bucket = by_line.get(&(want.0, want.1.line)).map(|rows| rows.as_slice()).unwrap_or(&[]);
+        let identical_matches: Vec<usize> = bucket
+            .iter()
+            .copied()
+            .filter(|&at| {
+                let row = &found[at];
+                !used[at] && row.1.targets == want.1.targets && row.1.value == want.1.value
+            })
+            .collect();
+        if identical_matches.len() > 1 {
+            // Two rows the record cannot tell apart. One is paired — the choice
+            // is arbitrary and deterministic — and the rest are counted, so the
+            // tie shows up in the report instead of disappearing into a
+            // position() call.
+            accepted.ambiguous_pairs += (identical_matches.len() - 1) as u32;
+        }
+        let identical = identical_matches.first().copied();
+        // `strict-pair` keeps only the identical row: the covering and the
+        // one-line tiers are what make a comparison forgiving, and a
+        // measurement has to say what they buy before trusting them.
+        let paired_at = identical.or_else(|| {
+            if cfg!(feature = "strict-pair") {
+                return None;
+            }
+            pick(found.as_slice(), &used, bucket.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok())
+        });
+        match paired_at {
+            Some(at) => {
+                used[at] = true;
+                owner[at] = index;
+            }
+            None => twice.push(index),
+        }
+    }
+    for index in twice {
+        #[cfg(feature = "strict-pair")]
+        {
+            leftover.push(index);
+            continue;
+        }
+        let want = &wants[index];
+        // A statement the lexer read as a bare expression is the CST's
+        // assignment on the same line (`for (var name in all)` against the
+        // CST's `a … name = all`), so that row is the right partner and is
+        // tried before a same-marker row from a neighbouring line: that row
+        // belongs to the statement on its own line.
+        let near: Vec<usize> = lines_near(want.1.line)
+            .iter()
+            .flat_map(|line| by_line.get(&(want.0, *line)).map(|rows| rows.as_slice()).unwrap_or(&[]))
+            .copied()
+            .collect();
+        let exact = (want.0 == b'x' && want.1.targets.is_empty())
+            .then(|| {
+                let targets: Vec<usize> = lines_near(want.1.line)
+                    .iter()
+                    .flat_map(|line| by_line.get(&(b'a', *line)).map(|rows| rows.as_slice()).unwrap_or(&[]))
+                    .copied()
+                    .collect();
+                pick(found.as_slice(), &used, targets.iter(), |row| a_row_covers(&row.1, &want.1, lines, &lexer.tag))
+            })
+            .flatten()
+            .or_else(|| pick(found.as_slice(), &used, near.iter(), |row| covers(&row.1, &want.1, lines, &lexer.tag).is_ok()));
+        match exact {
+            Some(at) => {
+                used[at] = true;
+                owner[at] = index;
+            }
+            None => leftover.push(index),
+        }
+    }
+    // `if (a != 0) list.add(a);` on five lines in a row: a statement may have
+    // taken the row of its neighbour while its own is free, and the neighbour
+    // fits no other. Hand rows on until each statement has one of its own.
+    if !cfg!(feature = "strict-pair") {
+        let accepted_rows = |want: &(u8, Shape)| -> Vec<usize> {
+            let binds = want.0 == b'x' && want.1.targets.is_empty();
+            let mut out: Vec<usize> = Vec::new();
+            for line in lines_near(want.1.line) {
+                let same = by_line.get(&(want.0, line)).map(|rows| rows.as_slice()).unwrap_or(&[]);
+                out.extend(same.iter().copied().filter(|&at| covers(&found[at].1, &want.1, lines, &lexer.tag).is_ok()));
+                let bound = by_line.get(&(b'a', line)).filter(|_| binds).map(|rows| rows.as_slice()).unwrap_or(&[]);
+                out.extend(bound.iter().copied().filter(|&at| a_row_covers(&found[at].1, &want.1, lines, &lexer.tag)));
+            }
+            out
+        };
+        leftover.retain(|&index| !hand_on(index, &mut owner, |want| accepted_rows(&wants[want])));
+        for (at, &index) in owner.iter().enumerate() {
+            used[at] = index != usize::MAX;
+        }
+    }
+    // The pool the later checks see is the rows nothing claimed.
+    let mut found: Vec<(u8, Shape)> = found
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| !used[*at])
+        .map(|(_, row)| row)
+        .collect();
+    cmp!(2);
+    // Every loss, not just the first: the caller reports one and counts the
+    // rest, which is the only way a per-event metric can move while the
+    // file-level count stands still.
+    let mut losses: Vec<String> = Vec::new();
+    for want in leftover.into_iter().map(|index| &wants[index]) {
+        // A target list that names an imported type instead of a binder is the
+        // lexer reading `x: Dict[...] = ...` as an assignment to `Dict`. Its
+        // statement is still in the CST's record, with the real name and the
+        // same value, so the fact is there and only the invented binder is set
+        // aside.
+        if annotation_targets(lexer, &want, &found, lines)
+            || type_as_target(lines, &want, &found, &lexer.tag)
+            || scala_typed_val_target(lines, &want, &found, &lexer.tag)
+            || is_fsharp_decl_or_artifact(lines, &want, &lexer.tag)
+        {
+            accepted.annotation_targets += 1;
+            // Both checks require a covering row before they say yes, so the
+            // statement is in the record either way; the row is retired when it
+            // is still there so a second invented binder cannot claim it.
+            if let Some(at) = found.iter().position(|row| {
+                row.0 == want.0 && (row.1.line as i64 - want.1.line as i64).abs() <= 1 && covers_value(&row.1, &want.1, lines, &lexer.tag).is_ok()
+            }) {
+                found.swap_remove(at);
+            }
+            continue;
+        }
+        // A tail `match`: the lexer writes one event for all of it, the CST the
+        // scrutinee's row and then each arm's inside the block it opens.
+        if lexer.tag == "RS" && want.0 == b'x' && want.1.value.starts_with("m:[n:match,") {
+            if let Some(range) = block_after(&paired.events, want.1.line) {
+                let rows = raw_events(&paired.events[range.clone()]);
+                let mut parts: Vec<String> = Vec::with_capacity(rows.len());
+                for row in rows.iter().filter(|row| matches!(row.tag, b'a' | b'r' | b'x')) {
+                    let mut none = Accepted::default();
+                    parts.push(shape_event(row.tag, row.line, row.payload, &paired.calls, &mut none, lines, macro_lines).value);
+                }
+                let whole = Shape { line: want.1.line, targets: String::new(), value: format!("m:[{}]", parts.join(",")) };
+                let wanted = Shape {
+                    line: want.1.line,
+                    targets: String::new(),
+                    value: want.1.value.replacen("n:match,", "", 1),
+                };
+                if covers_value(&whole, &wanted, lines, &lexer.tag).is_ok() {
+                    accepted.positional_events += 1;
+                    continue;
+                }
+            }
+        }
+        // The candidate a reader would compare against: a nearby event with the
+        // same marker and targets when there is one, so the reason names the
+        // closest thing the CST wrote rather than an event on another statement.
+        let near = found
+            .iter()
+            .find(|row| row.0 == want.0 && row.1.targets == want.1.targets && (row.1.line as i64 - want.1.line as i64).abs() <= 1)
+            .or_else(|| found.iter().find(|row| row.0 == want.0 && (row.1.line as i64 - want.1.line as i64).abs() <= 1));
+        let (other, why) = match near {
+            Some(row) => {
+                let miss = match covers(&row.1, &want.1, lines, &lexer.tag) {
+                    Ok(()) => Miss::Line,
+                    Err(miss) => miss,
+                };
+                let why = match miss {
+                    Miss::Line => "no event on a line both readers can mean",
+                    Miss::Targets => "the statement's target list differs (names or order)",
+                    Miss::Constant => "the CST wrote the value as the constant 0",
+                    Miss::Name => "a name the lexer read is not in the CST's value",
+                    Miss::Call => "a call or constant the lexer read is not in the CST's value",
+                };
+                (format!("line {} targets {} value {}", row.1.line, row.1.targets, row.1.value), why)
+            }
+            None => {
+                if std::env::var("RG_GUARD_DEBUG").is_ok() {
+                    eprintln!(
+                        "[rgdebug] no near row for {} line {} marker {} in symbol {} (paired {}/{} line {})",
+                        symbol.name, want.1.line, want.0 as char, symbol.key, paired.name, paired.key, paired.line
+                    );
+                    eprintln!("[rgdebug]   paired raw events: {}", paired.events);
+                    for row in &found {
+                        eprintln!("[rgdebug]   found {} line {} targets {} value {}", row.0 as char, row.1.line, row.1.targets, row.1.value);
+                    }
+                }
+                ("no event of that marker within one line".to_string(), "no event on a line both readers can mean")
+            }
+        };
+        // Three rows, named: the lexer event that wanted a partner, the CST
+        // symbol it was compared inside, and the closest CST event found. A
+        // reader can then see the miss without a debug rebuild — the wanted row
+        // and the found row are the whole diagnosis.
+        losses.push(format!(
+            "event {} line {} targets {} in {} (paired {} line {}): {why}; wanted line {} targets {} value {}; found {}",
+            want.0 as char,
+            want.1.line,
+            want.1.targets,
+            symbol.name,
+            paired.name,
+            paired.line,
+            want.1.line,
+            want.1.targets,
+            want.1.value,
+            other
+        ));
+    }
+    losses
