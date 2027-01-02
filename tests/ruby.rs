@@ -525,3 +525,37 @@ end
         r#""caller":"main.rb:driver","callee":"worker.rb:Custom.new","line":9,"kind":"call","tag":"EXTRACTED","strategy":"star-import""#,
     ]);
 }
+
+#[test]
+fn backslash_continuation_and_heredoc_lead_preserve_line_numbers() {
+    let body = r##"class Runner
+  def current_version
+    "1.0"
+  end
+
+  def report
+    warn \
+      "running #{current_version}"
+    finish
+  end
+
+  def heredoc_call
+    msg = <<~TXT
+      v=#{current_version}
+    TXT
+    finish
+  end
+
+  def finish
+    1
+  end
+end
+"##;
+    holds(&record("continuations.rb", body), &[
+        r#""caller":"continuations.rb:Runner.report","callee":"continuations.rb:Runner.current_version","line":8,"#,
+        r#""caller":"continuations.rb:Runner.report","callee":"continuations.rb:Runner.finish","line":9,"#,
+        r#""caller":"continuations.rb:Runner.heredoc_call","callee":"continuations.rb:Runner.current_version","line":14,"#,
+        r#""caller":"continuations.rb:Runner.heredoc_call","callee":"continuations.rb:Runner.finish","line":16,"#,
+        r#""name":"finish","owner":"Runner","file":"continuations.rb","line":19,"end_line":21,"kind":"function""#,
+    ]);
+}

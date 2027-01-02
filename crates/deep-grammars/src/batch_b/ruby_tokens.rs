@@ -325,7 +325,11 @@ impl Cutter {
                 (Class::Comment, block_comment(src, start).unwrap_or(src.len()))
             }
             b'_' if first && src[start..line_end(src, start)].trim_ascii_end() == b"__END__" => (Class::Comment, src.len()),
-            _ if blanks_end(src, start) > start => {
+            byte if is_blank(byte)
+                || (byte == b'\\'
+                    && (at(src, start + 1) == b'\n'
+                        || (at(src, start + 1) == b'\r' && at(src, start + 2) == b'\n'))) =>
+            {
                 let end = blanks_end(src, start);
                 if self.takes(src, end) {
                     self.declares |= self.defines;
