@@ -29,11 +29,13 @@ pub(crate) struct Writer<'s, S: Sink> {
     modules: HashSet<String>,
     /// The names that the objects around what is read have for themselves.
     own: Vec<Option<String>>,
+    /// Reusable buffer for formatting single flow events without per-event heap allocations.
+    buf: String,
 }
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &[Expr]) {
-        let mut writer = Writer { sink, modules: HashSet::new(), own: Vec::new() };
+        let mut writer = Writer { sink, modules: HashSet::new(), own: Vec::new(), buf: String::with_capacity(64) };
         writer.lines(program, Place::Module);
     }
 
@@ -52,7 +54,15 @@ impl<'s, S: Sink> Writer<'s, S> {
                 }
             }
             Node::Module(module) => self.module(module, item, place),
-            Node::Open(path, whole) => self.import(path, if *whole { "" } else { path }, IMPORT_STAR, item.line),
+            Node::Open(path, whole) => {
+                if *whole && place == Place::Module && self.sink.owner().is_empty() && self.modules.contains(path.split('.').next().unwrap_or(path)) {
+                    let bases = &mut self.sink.facts().symbols[0].bases;
+                    if !bases.iter().any(|b| b == path) {
+                        bases.push(path.clone());
+                    }
+                }
+                self.import(path, if *whole { "" } else { path }, IMPORT_STAR, item.line);
+            }
             Node::Structure(items) => self.lines(items, place),
             Node::Class(class) => self.class(class, item, place),
             Node::External(name) => {
@@ -198,7 +208,9 @@ impl<'s, S: Sink> Writer<'s, S> {
             self.value(value, &mut atoms);
             let merged = merged(atoms);
             if merged != "0" {
-                self.sink.event(&format!("[\"r\",{},{merged}]", value.line));
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{},{merged}]", value.line);
+                self.sink.event(&self.buf);
             }
         }
         self.sink.close(binding.end);
@@ -234,20 +246,16 @@ impl<'s, S: Sink> Writer<'s, S> {
     }
 
     fn assign(&mut self, names: &[String], value: &str, line: u32, weak: u8) {
-        if names.len() == 1 {
-            self.sink.event(&format!("[\"a\",{line},[{}],{value},{weak}]", quoted(&names[0])));
-            return;
-        }
-        let mut buf = String::with_capacity(24 + value.len());
-        let _ = write!(buf, "[\"a\",{line},[");
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
-                buf.push(',');
+                self.buf.push(',');
             }
-            buf.push_str(&quoted(name));
+            self.buf.push_str(&quoted(name));
         }
-        let _ = write!(buf, "],{value},{weak}]");
-        self.sink.event(&buf);
+        let _ = write!(self.buf, "],{value},{weak}]");
+        self.sink.event(&self.buf);
     }
 
     fn bind(&mut self, names: &[String], value: &str, line: u32) {
@@ -258,7 +266,9 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(&self.buf);
         }
     }
 

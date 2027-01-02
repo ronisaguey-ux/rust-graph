@@ -374,7 +374,11 @@ impl ImportSource for PackReader<'_> {
 
 /// Each class of a file and its bases.
 fn classes_of(symbols: &[Symbol]) -> Vec<(String, Vec<String>)> {
-    symbols.iter().filter(|s| s.kind == KIND_CLASS).map(|s| (s.name.clone(), s.bases.clone())).collect()
+    symbols
+        .iter()
+        .filter(|s| s.kind == KIND_CLASS || (s.kind == KIND_MODULE && !s.bases.is_empty()))
+        .map(|s| (s.name.clone(), s.bases.clone()))
+        .collect()
 }
 
 /// One section of the document, spooled so memory stays flat. A resolve
