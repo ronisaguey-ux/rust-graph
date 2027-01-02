@@ -247,14 +247,53 @@ pub(crate) enum Code {
     Value(Expr),
 }
 
-/// `function name(params) { ... }`, and `fn (params) => a` without a name.
-pub(crate) fn routine(word: Option<&[u8]>, params: Vec<Expr>, code: Option<Code>, line: u32, end: u32) -> Expr {
+/// `function name(params): ret { ... }`, and `fn (params) => a` without a name.
+pub(crate) fn routine(
+    word: Option<&[u8]>,
+    params: Vec<Expr>,
+    ret: Option<&[u8]>,
+    code: Option<Code>,
+    line: u32,
+    end: u32,
+) -> Expr {
     let (body, silent) = match code {
         Some(Code::Block(items)) => (items, true),
         Some(Code::Value(value)) => (vec![value], false),
         None => (Vec::new(), true),
     };
-    Expr::new(Node::Routine(Box::new(Routine { name: word.map(text), params, body, silent })), line, end)
+    let fn_name = word.map(text);
+    let func = Expr::new(Node::Routine(Box::new(Routine { name: fn_name.clone(), params, body, silent })), line, end);
+    if let (Some(fn_name), Some(ret)) = (fn_name, ret.and_then(class_of)) {
+        if !fn_name.is_empty() {
+            let decl = Expr::new(
+                Node::Declared(Some(Box::new(name(ret.as_bytes(), line))), format!("returns {fn_name}")),
+                line,
+                line,
+            );
+            return Expr::new(Node::Body(vec![decl, func]), line, end);
+        }
+    }
+    func
+}
+
+/// Marks a routine expression as public (`shown = true`), even when wrapped in
+/// a `[returns-decl, routine]` body.
+pub(crate) fn mark_shown(mut expr: Expr, public: bool) -> Expr {
+    if !public {
+        return expr;
+    }
+    match &mut expr.node {
+        Node::Routine(_) => expr.shown = true,
+        Node::Body(items) if items.len() == 2 => {
+            if let Node::Declared(_, ref name) = items[0].node {
+                if name.starts_with("returns ") && matches!(items[1].node, Node::Routine(_)) {
+                    items[1].shown = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    expr
 }
 
 /// `get => a;`, `set(A $value) { ... }`
@@ -286,7 +325,7 @@ pub(crate) fn hooked(items: &mut Vec<Expr>, hooks: Vec<Hook>) {
             }
             code => code,
         };
-        items.push(Expr { shown: true, ..routine(Some(word.as_bytes()), params, code, line, end) });
+        items.push(Expr { shown: true, ..routine(Some(word.as_bytes()), params, None, code, line, end) });
     }
 }
 

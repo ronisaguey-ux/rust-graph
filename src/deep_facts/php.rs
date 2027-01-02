@@ -7,7 +7,7 @@ use crate::parser::d_tree::{Expr, Node, Try};
 use crate::parser::fortran::MAX_DEPTH;
 use crate::parser::php_record::Writer;
 use crate::parser::php_tree::{
-    argument, assign, branches, callee, declared, handler, header, hooked, imported, included, infix, is_shown, item, made, matched, member, name,
+    argument, assign, branches, callee, declared, handler, header, hooked, imported, included, infix, is_shown, item, made, mark_shown, matched, member, name,
     namespace, parameter, prefixed, property, reference, routine, string, thrown, traits, typed, walked, Arm, Code, Hook, Key,
 };
 
@@ -121,8 +121,7 @@ impl Walker<'_> {
                 "modifier" => modifiers.push(self.text(part)),
                 "attributes" => {}
                 _ if self.php_is_value(part) => {
-                    let mut item = self.php_nested(part, depth);
-                    item.shown |= kind == "function_declaration" && is_shown(&modifiers);
+                    let item = mark_shown(self.php_nested(part, depth), kind == "function_declaration" && is_shown(&modifiers));
                     items.push(item);
                     modifiers.clear();
                 }
@@ -230,6 +229,19 @@ impl Walker<'_> {
         self.php_block(parts, "block", depth).map(Code::Block).or_else(value)
     }
 
+    /// The `: ReturnType` modifier of a function declaration, if present.
+    fn php_return_type(&self, parts: &[u32]) -> Option<&[u8]> {
+        let mut ret = None;
+        for &part in parts {
+            if self.kind(part) == "modifier" {
+                if let Some(ty) = self.text(part).strip_prefix(b":") {
+                    ret = Some(ty);
+                }
+            }
+        }
+        ret
+    }
+
     fn php_params(&self, parts: &[u32], depth: u32) -> Vec<Expr> {
         let (mut params, mut modifiers) = (Vec::new(), Vec::new());
         let found = self.php_find(parts, "parameters").map_or_else(Vec::new, |found| self.children(found));
@@ -304,8 +316,17 @@ impl Walker<'_> {
                 return typed(first, word.map(|word| self.text(word)), line, word.map_or(end, |word| self.line(word)));
             }
             "argument" => return argument(first, self.php_last(&parts[1..], depth), line),
-            "function_declaration" => return routine(word("function_name"), self.php_params(&parts, depth), self.php_code(&parts, depth), line, end),
-            "function_expression" | "arrow_function" => return routine(None, self.php_params(&parts, depth), self.php_code(&parts, depth), line, end),
+            "function_declaration" => {
+                return routine(
+                    word("function_name"),
+                    self.php_params(&parts, depth),
+                    self.php_return_type(&parts),
+                    self.php_code(&parts, depth),
+                    line,
+                    end,
+                );
+            }
+            "function_expression" | "arrow_function" => return routine(None, self.php_params(&parts, depth), None, self.php_code(&parts, depth), line, end),
             "match_expression" => return matched(self.php_test(&parts, depth), self.php_arms(&parts, depth), line, end),
             "throw_expression" => return thrown(self.php_last(&parts, depth), line, end),
             "include_expression" => return included(self.php_last(&parts, depth), line, end),
