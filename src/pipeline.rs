@@ -4158,3 +4158,323 @@ fn is_declaration_line(src: &Lines<'_>, line: u32) -> bool {
         // words as an expression.
         "mod",
         // `function atob(data: string): string;` in a .d.ts and
+        // `constructor(code: string)` in a class body are declarations: the
+        // lexer reads the header as a call on the declared name.
+        "function", "declare", "constructor",
+    ];
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    // `pub(super) struct Rng(u64);`: the visibility's own parentheses come
+    // before the introducer, so splitting at the first `(` hid the word that
+    // says the line is a declaration at all.
+    let text = match text.strip_prefix("pub") {
+        Some(rest) => rest
+            .strip_prefix('(')
+            .and_then(|rest| rest.split_once(')'))
+            .map(|(_, tail)| tail)
+            .unwrap_or(rest),
+        None => text,
+    };
+    let header = text.split(['(', '{', '=']).next().unwrap_or(text);
+    header.split_whitespace().any(|word| INTRODUCERS.contains(&word))
+}
+
+/// `let (mut a, mut b);` binds names and writes no value. The one-pass lexer
+/// files the tuple as a value event; the CST records the binding and no event,
+/// so the value had nothing to pair with.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_bare_let_line(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    let Some(rest) = text.strip_prefix("let ") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+    let end = rest.find([';', '\n']).unwrap_or(rest.len());
+    !rest[..end].contains('=')
+}
+
+/// A type property: `filename?: string | undefined;` and `id: string;` in a
+/// `.d.ts` declare a field. The one-pass lexer reads the words as an expression
+/// and writes an event the CST has nothing to match.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_type_property_line(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    // The declaration may stop at the colon or at the opening of an object
+    // type: `importModuleDynamically?:` and `attributes?: {` continue on the
+    // next lines, and the one-pass lexer reads the words after them anyway.
+    if !(text.ends_with(';') || text.ends_with(':') || text.ends_with('{')) || assigns(text) {
+        return false;
+    }
+    let Some(colon) = text.find(':').or_else(|| Some(text.len())) else {
+        return false;
+    };
+    let mut head = text[..colon].trim_end_matches('?').trim();
+    // `private _isDirty;` has a modifier and a name and no type at all.
+    let modified = ["private ", "protected ", "public ", "static ", "readonly ", "declare ", "abstract "]
+        .iter()
+        .any(|keyword| text.starts_with(keyword));
+    // `#private;` declares a private field with no type and no modifier word.
+    if colon == text.len() && !modified && !head.starts_with('#') {
+        return false;
+    }
+    // Modifiers come in any order — `private static`, `public readonly` — and
+    // one pass over the list strips only the first it happens to meet, because
+    // the later keyword has already been tested. Strip until nothing changes.
+    loop {
+        let before = head;
+        for keyword in ["declare ", "var ", "let ", "const ", "readonly ", "static ", "public ", "private ", "protected "] {
+            if let Some(rest) = head.strip_prefix(keyword) {
+                head = rest.trim();
+            }
+        }
+        if head == before {
+            break;
+        }
+    }
+    // `private _isDirty;` has no colon at all, so the semicolon is the end of
+    // the head rather than the type. The optional marker can sit on either side
+    // of it — `private _sseResponse?;` writes `?` then `;`, and trimming only
+    // the semicolon left a head ending in `?`, which named nothing and made the
+    // line a fallback.
+    head = head.trim_end_matches(|ch| ch == ';' || ch == '?').trim();
+    // A property name may be a string literal — `"DELETE /app/{id}":
+    // Operation<…>;` is a signature in an interface, and the path in the name is
+    // not an expression. Three `.d.ts` files in the corpus write about a
+    // thousand of these each, which made them the largest loss bucket by far.
+    let quoted = (head.starts_with('"') && head.ends_with('"')) || (head.starts_with('\'') && head.ends_with('\''));
+    // `#private;` is a private field: the `#` is part of the name.
+    let hashed = head.starts_with('#') && head[1..].chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$');
+    let computed = head.starts_with('[') && head.ends_with(']');
+    !head.is_empty()
+        && (hashed
+            || quoted
+            || computed
+            || head.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '.'))
+}
+
+/// A `=` that assigns, as opposed to the arrow `=>` a function type is written
+/// with or the `<=`/`>=`/`==` a comparison uses. `initializeImportMeta?: ((meta:
+/// ImportMeta) => void) | undefined;` in a `.d.ts` is a property whose type is a
+/// function — the guard read the arrow as an assignment and refused the line, so
+/// the lexer's event on it became a fallback.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn assigns(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (at, byte) in bytes.iter().enumerate() {
+        if *byte != b'=' {
+            continue;
+        }
+        let before = at.checked_sub(1).map(|index| bytes[index]);
+        let after = bytes.get(at + 1).copied();
+        if after == Some(b'>') || after == Some(b'=') || before == Some(b'=') || before == Some(b'<') || before == Some(b'>') {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// `yield None`, `yield name`: the one-pass lexer files the yielded name as an
+/// expression event, and the CST records the yield without it. The call inside a
+/// yielded value is still compared through the call table.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_yield_line(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    text.trim_start().starts_with("yield ")
+}
+
+/// The last expression of a block: `x.wrapping_mul(K)` written with no
+/// semicolon is the block's value. The one-pass lexer reads it as a statement
+/// event and the CST records the call without one, which is the same fact told
+/// two ways: the call table still compares the call itself.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_tail_expression_line(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_end();
+    if text.ends_with(';') || text.ends_with('{') || text.ends_with('}') || text.ends_with(',') {
+        return false;
+    }
+    let indent = text.len() - text.trim_start().len();
+    let mut rest = src.rows_from(line as usize).filter(|next| !next.trim().is_empty());
+    let Some(next) = rest.next() else {
+        return false;
+    };
+    let next_indent = next.len() - next.trim_start().len();
+    next.trim_start().starts_with('}') && next_indent <= indent
+}
+
+/// A line that continues a type across lines: `| DynamicModuleLoader<Script>`.
+/// The union is one declaration, and the one-pass lexer reads each branch as an
+/// expression of its own.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_type_continuation_line(tag: &str, src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    // A Scala heritage clause continues with `with` over several lines:
+    // `class X extends A` / `  with B with C {`. The lexer reads each `with`
+    // line as an expression, but the CST records the whole clause on the
+    // header, so the fragment states no fact of its own (21 rows in
+    // JavaCollectionWrappers.scala alone).
+    if tag == "SCALA" && text.starts_with("with ") {
+        return true;
+    }
+    // `interface A` on one line and `extends B, Pick<C, "x">` on the next: the
+    // heritage clause is not a statement, and no statement starts with
+    // `extends` or `implements`, so the lexer's event on that line is its own
+    // reading of a declaration it could not see the header of. Type unions and
+    // intersections continue the same way.
+    if text.starts_with("| ") || text.starts_with("& ") || text.starts_with("extends ") || text.starts_with("implements ") {
+        return true;
+    }
+    if matches!(tag, "TS" | "TSX") {
+        // A conditional type's branches carry words no statement has:
+        // `extends` is not an expression operator, and a mapped type's member
+        // is a bracket holding ` in ` and closed by `]:` or `] ?`. The head of
+        // each is a bracket, a modifier or a type name, so the punctuation rule
+        // above misses them.
+        if text.contains(" extends ") {
+            return true;
+        }
+        let rest = text
+            .strip_prefix("-readonly ")
+            .or_else(|| text.strip_prefix("+readonly "))
+            .or_else(|| text.strip_prefix("readonly "))
+            .unwrap_or(text);
+        // `[K in keyof Arg]: …` is a mapped-type member; a runtime array
+        // literal `[x in y]` is not followed by a colon or a question mark.
+        if rest.starts_with('[')
+            && rest.contains(" in ")
+            && rest.split_once(']').is_some_and(|(_, tail)| {
+                let tail = tail.trim_start();
+                tail.starts_with(':') || tail.starts_with('?')
+            })
+        {
+            return true;
+        }
+    }
+    // A type wrapped over several lines continues with punctuation no statement
+    // starts with: the arrow of a function-typed property (`) => Effect<…>`), the
+    // close of a type argument list (`>`), a conditional's branch (`? infer _ :
+    // never`). The lexer reads those fragments as expressions and the CST is
+    // right to record nothing, so the line is set aside here rather than counted
+    // as a loss.
+    let head: String = text.chars().take_while(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '$' | '"' | '\'' | '(')).collect();
+    let head = head.trim();
+    if matches!(head, ")" | "=>" | ">" | "]" | "?" | ":" | ") =>" | "):") {
+        return true;
+    }
+    // A generic parameter list wrapped over several lines closes with a brace
+    // and then carries on with the service type: `}>(`, `}): Layer<…>`,
+    // `}) => Effect<…>`, `}, never, Store>`. The lexer reads the tail as an
+    // expression and the CST records nothing on the line, so the fragment is a
+    // type continuation like the arms above, not a statement.
+    if let Some(rest) = head.strip_prefix('}') {
+        return matches!(rest.trim_start().chars().next(), Some('>' | ')' | ',' | '?' | ':'));
+    }
+    false
+}
+
+/// `import clearImmediate = globalThis.clearImmediate;`: a TypeScript import
+/// alias. The lexer reads it as an assignment to `clearImmediate` and the CST
+/// records an import, so the assignment is the lexer's invention and the import
+/// itself is compared through the import table.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_import_alias_line(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    text.starts_with("import ") && text.contains(" = ") && text.trim_end().ends_with(';')
+}
+
+/// `export = escape;` and `export {};`: the lexer writes an assignment or an
+/// expression for the line, and an export statement is neither.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_export_statement_line(src: &Lines<'_>, line: u32) -> bool {
+    let Some(text) = src.get(line) else {
+        return false;
+    };
+    let text = text.trim_start();
+    text.starts_with("export ") || text == "export"
+}
+
+/// A method header with no introducer: `create(id: string): APIPromise<T>;` in
+/// a `.d.ts` declares a method, and the one-pass lexer reads the name and its
+/// parameter list as a call. The shape is what tells it apart from a call
+/// statement: the line ends `;`, the text after the closing parenthesis is a
+/// return type starting with `:`, and neither side of it holds `=` — which is
+/// what keeps `const f = (a: string): string => a;` an expression.
+#[cfg(all(feature = "deep", feature = "parser"))]
+fn is_method_declaration_line(tag: &str, src: &Lines<'_>, line: u32) -> bool {
+    let limit = if matches!(tag, "JS" | "JSX" | "TS" | "TSX") { 64 } else { 16 };
+    let lines: Vec<&str> = src.rows_from(line.saturating_sub(1) as usize).take(limit).collect();
+    let Some(first) = lines.first() else {
+        return false;
+    };
+    let text = first.trim_start();
+    // The name in front of the parameter list: `create(`, `runInNewContext(`.
+    let Some(open) = text.find('(') else {
+        return false;
+    };
+    let head = text[..open].trim();
+    // A modifier can stand in front of the name: `static [Symbol.hasInstance](x)`
+    // and `get [key]()` declare a method under a computed name, the same way
+    // `[Symbol.dispose](): void;` does. The bracket is part of the name, so none
+    // of them is a call — the lexer reads the modifier and the key's first
+    // identifier as a callee, and nothing was lost.
+    let name = match head.split_once(char::is_whitespace) {
+        Some((word, rest)) if matches!(word, "static" | "get" | "set" | "async") => rest.trim_start(),
+        _ => head,
+    };
+    let computed = name.starts_with('[') && head.ends_with(']');
+    // `static [(_parts = new WeakMap())](x) {` carries `=` inside the key
+    // expression; an assignment is part of the name here, not a declared value.
+    let outside_brackets = {
+        let mut depth = 0i32;
+        let mut out = String::new();
+        for ch in name.chars() {
+            match ch {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    };
+    // A generic method writes its parameters after the type list: `g<T extends
+    // B>(type: T): other is T;` ends with `>`, so the name test cannot see a
+    // name at all. The type arguments are part of the name here.
+    let generic = head.ends_with('>') && head.contains('<');
+    if name.is_empty()
+        || outside_brackets.contains('=')
+        || !(computed || generic || head.chars().next_back().is_some_and(|ch| ch.is_alphanumeric() || ch == '_'))
+    {
+        return false;
+    }
+    // A signature may wrap: `runInNewContext(` opens the paren on one line and
+    // `): any;` closes it several lines down. Walk the scanned lines counting
+    // parentheses only, then read what stands between the close and the `;`.
+    let joined: String = lines.iter().map(|l| l.trim_start()).collect::<Vec<_>>().join("\n");
+    let mut depth = 0i32;
+    let mut close = None;
+    for (index, ch) in joined.char_indices().skip(open) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
