@@ -206,7 +206,20 @@ pub(crate) fn routine(of: &[u8], word: &[u8], params: Vec<Expr>, before: Vec<Exp
         }
         None => silent = true,
     }
-    Expr::new(Node::Routine(Box::new(Routine { name: Some(routine_name(word)), params, body, silent })), line, end)
+    let fn_name = routine_name(word);
+    let ret = path_of(of);
+    let func = Expr::new(Node::Routine(Box::new(Routine { name: Some(fn_name.clone()), params, body, silent })), line, end);
+    if let Some(ret) = ret {
+        if !fn_name.is_empty() && fn_name != "this" {
+            let decl = Expr::new(
+                Node::Declared(Some(Box::new(Expr::new(Node::Name(ret), line, line))), format!("returns {fn_name}")),
+                line,
+                line,
+            );
+            return Expr::new(Node::Body(vec![decl, func]), line, end);
+        }
+    }
+    func
 }
 
 /// `(params) { ... }`, `(params) => a`

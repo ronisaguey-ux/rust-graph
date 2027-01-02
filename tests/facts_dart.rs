@@ -309,3 +309,93 @@ void run(WidgetTester tester, b.Controller ctrl, AliasCtrl alias) {
     ];
     all("open_imports_and_super", &files, &facts, &[]);
 }
+
+#[test]
+fn imported_top_level_vars_getters_chains_and_returns_resolve() {
+    let files = [
+        (
+            "finders.dart",
+            r#"class CommonFinders {
+  void byType() {}
+  void text() {}
+}
+const CommonFinders find = CommonFinders._();
+const CommonFinders _privateFind = CommonFinders._();
+void helper() {
+  final CommonFinders localOnly = CommonFinders._();
+  localOnly.text();
+}
+"#,
+        ),
+        (
+            "canvas.dart",
+            r#"class PaintPattern {
+  void rrect() {}
+}
+PaintPattern get paints => PaintPattern();
+PaintPattern makePattern() => PaintPattern();
+"#,
+        ),
+        (
+            "binding.dart",
+            r#"class Resolver {
+  void register() {}
+}
+class Binding {
+  static Binding get instance => Binding();
+  final Resolver resolver = Resolver();
+}
+class TestTextInput {
+  void receiveAction() {}
+}
+class WidgetTester {
+  TestTextInput get testTextInput => TestTextInput();
+}
+"#,
+        ),
+        (
+            "barrel.dart",
+            r#"export "finders.dart";
+export "canvas.dart";
+export "binding.dart";
+"#,
+        ),
+        (
+            "test.dart",
+            r#"import "barrel.dart";
+import "barrel.dart" as pref;
+import "finders.dart" hide find;
+void main(WidgetTester tester) {
+  find.byType();
+  paints.rrect();
+  pref.find.text();
+  tester.testTextInput.receiveAction();
+  Binding.instance.resolver.register();
+  makePattern().rrect();
+  _privateFind.byType();
+  localOnly.text();
+}
+"#,
+        ),
+        (
+            "hidden_test.dart",
+            r#"import "barrel.dart" hide find;
+void check() {
+  find.byType();
+}
+"#,
+        ),
+    ];
+    let facts = [
+        r#"["find.byType",5,"finders.dart:CommonFinders.byType",null,0]"#,
+        r#"["paints.rrect",6,"canvas.dart:PaintPattern.rrect",null,0]"#,
+        r#"["pref.find.text",7,"finders.dart:CommonFinders.text",null,0]"#,
+        r#"["tester.testTextInput.receiveAction",8,"binding.dart:TestTextInput.receiveAction",null,0]"#,
+        r#"["Binding.instance.resolver.register",9,"binding.dart:Resolver.register",null,0]"#,
+        r#"[".rrect",10,"canvas.dart:PaintPattern.rrect",null,0]"#,
+        r#"["_privateFind.byType",11,null,null,0]"#,
+        r#"["localOnly.text",12,null,null,0]"#,
+        r#"["find.byType",3,null,null,0]"#,
+    ];
+    all("dart_globals_and_chains", &files, &facts, &[]);
+}
