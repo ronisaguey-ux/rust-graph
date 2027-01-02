@@ -192,7 +192,7 @@ impl Cutter {
             if is_atom(src, name) {
                 let end = run(src, name, is_word);
                 if &src[name..end] == b"define" {
-                    self.unclosed = self.never_closed(src, end);
+                    self.never_closed(src, end);
                 }
                 return (Class::Attribute, end);
             }
@@ -230,9 +230,11 @@ impl Cutter {
     /// Where the form that goes on at `at` opens brackets or blocks that are
     /// still open at its stop. A macro that no build uses is cut into tokens
     /// and never parsed.
-    fn never_closed(&mut self, src: &[u8], mut at: usize) -> Vec<usize> {
+    fn never_closed(&mut self, src: &[u8], mut at: usize) {
         let mut form = Cutter { within: true, endless: std::mem::take(&mut self.endless), ..Cutter::default() };
-        let (mut open, mut blocks, mut unclosed) = (Vec::new(), Vec::<(usize, Vec<usize>)>::new(), Vec::new());
+        let (mut open, mut blocks) = (Vec::new(), Vec::<(usize, Vec<usize>)>::new());
+        let mut unclosed = std::mem::take(&mut self.unclosed);
+        unclosed.clear();
         // How many of each kind are open, so that a bracket without a partner
         // is not searched for.
         let mut count = [0u32; 4];
@@ -281,8 +283,10 @@ impl Cutter {
             unclosed.push(place);
             unclosed.extend(clauses);
         }
-        unclosed.sort_unstable_by(|one, other| other.cmp(one));
-        unclosed
+        if unclosed.len() > 1 {
+            unclosed.sort_unstable_by(|one, other| other.cmp(one));
+        }
+        self.unclosed = unclosed;
     }
 
     fn token(&mut self, src: &[u8], start: usize) -> (Class, usize) {

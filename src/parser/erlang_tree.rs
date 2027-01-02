@@ -185,10 +185,6 @@ impl<'a> Expr<'a> {
         Expr::new(Node::Remote(Box::new(left), Box::new(right)), line, end)
     }
 
-    pub(crate) fn call(callee: Expr<'a>, pieces: Vec<Piece<'a>>, end: u32) -> Expr<'a> {
-        Self::call_args(callee, listed(pieces), end)
-    }
-
     pub(crate) fn call_args(callee: Expr<'a>, args: Vec<Expr<'a>>, end: u32) -> Expr<'a> {
         let line = callee.line;
         Expr::new(Node::Call(Box::new(callee), args), line, end)
@@ -252,10 +248,6 @@ impl<'a> Expr<'a> {
     }
 
     /// `-name(a, b).`, `-name a.`: `text` is the `-` and the name.
-    pub(crate) fn attribute(text: &'a [u8], pieces: Vec<Piece<'a>>, line: u32, end: u32) -> Expr<'a> {
-        Self::attribute_items(text, listed(pieces), line, end)
-    }
-
     pub(crate) fn attribute_items(text: &'a [u8], mut items: Vec<Expr<'a>>, line: u32, end: u32) -> Expr<'a> {
         let trimmed = match text.iter().position(|&b| b != b'-' && b > b' ') {
             Some(at) => &text[at..],
@@ -358,7 +350,20 @@ impl<'a> Node<'a> {
     }
 
     pub(crate) fn constant(text: &[u8]) -> Node<'a> {
-        std::str::from_utf8(text).ok().and_then(|text| text.parse().ok()).map_or(Node::Constant, Node::Number)
+        if text.is_empty() || !text[0].is_ascii_digit() {
+            return Node::Constant;
+        }
+        let mut n = 0usize;
+        for &b in text {
+            if !b.is_ascii_digit() {
+                return Node::Constant;
+            }
+            match n.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as usize)) {
+                Some(next) => n = next,
+                None => return Node::Constant,
+            }
+        }
+        Node::Number(n)
     }
 
     pub(crate) fn text(text: &'a [u8]) -> Node<'a> {
