@@ -7,7 +7,8 @@
 
 use super::d_tree::{Expr, Module, Node, Routine, Try, Type};
 use super::fortran::merged;
-use super::r_record::{atom, quoted, Sink};
+use super::r_record::{atom, Sink};
+use crate::json::push_string;
 use crate::facts::{Import, IMPORT_MODULE, VIS_PUBLIC};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ pub(crate) struct Writer<'s, S: Sink> {
     /// What the `return`s of the closure being read have handed on. None in a
     /// function.
     handed: Option<Vec<String>>,
+    /// Scratch buffer reused for event formatting to avoid per-event heap allocations.
+    buf: String,
 }
 
 /// True for a closure of one value, which needs no block of its own.
@@ -116,7 +119,13 @@ fn origin(callee: &Expr) -> String {
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &Expr) {
-        let mut writer = Writer { sink, types: HashMap::new(), owners: Vec::new(), handed: None };
+        let mut writer = Writer {
+            sink,
+            types: HashMap::with_capacity(32),
+            owners: Vec::new(),
+            handed: None,
+            buf: String::with_capacity(128),
+        };
         writer.statement(program);
         let known = writer.types.into_iter().filter_map(|(name, class)| Some((name, class?)));
         writer.sink.facts().vars.extend(known);
@@ -173,7 +182,22 @@ impl<'s, S: Sink> Writer<'s, S> {
                 });
                 self.sink.facts().imports.extend(imports);
             }
-            Node::Declared(of, name) => self.typed(name, of.as_deref().and_then(Expr::path)),
+            Node::Declared(of, name) => {
+                if let Some(fn_name) = name.strip_prefix("returns ") {
+                    let owner = self.sink.owner();
+                    if owner.is_empty() {
+                        self.typed(name, of.as_deref().and_then(Expr::path));
+                    } else {
+                        self.buf.clear();
+                        let _ = write!(self.buf, "returns {owner}.{fn_name}");
+                        let key = std::mem::take(&mut self.buf);
+                        self.typed(&key, of.as_deref().and_then(Expr::path));
+                        self.buf = key;
+                    }
+                } else {
+                    self.typed(name, of.as_deref().and_then(Expr::path));
+                }
+            }
             Node::Case(_) => {}
             _ => self.plain(expr),
         }
@@ -185,7 +209,11 @@ impl<'s, S: Sink> Writer<'s, S> {
         match &mut self.handed {
             Some(handed) if value != "0" => handed.push(value),
             Some(_) => {}
-            None => self.sink.event(&format!("[\"r\",{line},{value}]")),
+            None => {
+                self.buf.clear();
+                let _ = write!(self.buf, "[\"r\",{line},{value}]");
+                self.sink.event(&self.buf);
+            }
         }
     }
 
@@ -215,7 +243,9 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     fn effect(&mut self, value: &str, line: u32) {
         if value != "0" {
-            self.sink.event(&format!("[\"x\",{line},{value}]"));
+            self.buf.clear();
+            let _ = write!(self.buf, "[\"x\",{line},{value}]");
+            self.sink.event(&self.buf);
         }
     }
 
@@ -223,16 +253,16 @@ impl<'s, S: Sink> Writer<'s, S> {
         if names.is_empty() {
             return self.effect(value, line);
         }
-        let mut buf = String::with_capacity(24 + value.len() + names.len() * 12);
-        let _ = write!(buf, "[\"a\",{line},[");
+        self.buf.clear();
+        let _ = write!(self.buf, "[\"a\",{line},[");
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
-                buf.push(',');
+                self.buf.push(',');
             }
-            buf.push_str(&quoted(name));
+            push_string(&mut self.buf, name);
         }
-        let _ = write!(buf, "],{value},{}]", u8::from(weak));
-        self.sink.event(&buf);
+        let _ = write!(self.buf, "],{value},{}]", u8::from(weak));
+        self.sink.event(&self.buf);
     }
 
     fn merge(&mut self, expr: &Expr) -> String {
@@ -359,13 +389,25 @@ impl<'s, S: Sink> Writer<'s, S> {
             _ => (item, None),
         };
         if let Node::Declared(of, name) = &field.node {
+            if name.starts_with("returns ") {
+                return;
+            }
             let Some(class) = of.as_deref().map_or(value, Expr::path) else { return };
             let owner = self.owners.last().filter(|owner| !owner.is_empty()).cloned();
+            self.buf.clear();
+            let _ = write!(self.buf, "self.{name}");
+            let self_key = std::mem::take(&mut self.buf);
             if let Some(owner) = owner {
-                self.typed(&format!("self.{name}"), Some(class.clone()));
-                self.typed(&format!("{owner}.{name}"), Some(class));
+                self.typed(&self_key, Some(class.clone()));
+                self.buf = self_key;
+                self.buf.clear();
+                let _ = write!(self.buf, "{owner}.{name}");
+                let owner_key = std::mem::take(&mut self.buf);
+                self.typed(&owner_key, Some(class));
+                self.buf = owner_key;
             } else {
-                self.typed(&format!("self.{name}"), Some(class));
+                self.typed(&self_key, Some(class));
+                self.buf = self_key;
             }
         }
     }
@@ -472,7 +514,13 @@ impl<'s, S: Sink> Writer<'s, S> {
             Node::Pair(key, value) => match &key.node {
                 Node::Declared(_, name) => {
                     let value = self.argument(value, callee, from);
-                    format!("[\"k\",{},{value}]", quoted(name))
+                    let mut out = String::with_capacity(name.len() + value.len() + 10);
+                    out.push_str("[\"k\",");
+                    push_string(&mut out, name);
+                    out.push(',');
+                    out.push_str(&value);
+                    out.push(']');
+                    out
                 }
                 _ => self.merge(arg),
             },
@@ -497,6 +545,40 @@ impl<'s, S: Sink> Writer<'s, S> {
             }
         }
         let rhs_type = made(value).or_else(|| {
+            if let Node::Call(callee, _) = &value.node {
+                if let Some(path) = callee.path() {
+                    let key = own(&path);
+                    if let Some((head, tail)) = key.rsplit_once('.') {
+                        let owner = if head == "self" {
+                            self.owners.last().map(|o| o.as_str()).unwrap_or("")
+                        } else if let Some(Some(t)) = self.types.get(head) {
+                            t.as_str()
+                        } else {
+                            head
+                        };
+                        if !owner.is_empty() {
+                            self.buf.clear();
+                            let _ = write!(self.buf, "returns {owner}.{tail}");
+                            if let Some(Some(ret)) = self.types.get(self.buf.as_str()) {
+                                return Some(ret.clone());
+                            }
+                        }
+                    } else {
+                        if let Some(owner) = self.owners.last().filter(|o| !o.is_empty()) {
+                            self.buf.clear();
+                            let _ = write!(self.buf, "returns {owner}.{key}");
+                            if let Some(Some(ret)) = self.types.get(self.buf.as_str()) {
+                                return Some(ret.clone());
+                            }
+                        }
+                        self.buf.clear();
+                        let _ = write!(self.buf, "returns {key}");
+                        if let Some(Some(ret)) = self.types.get(self.buf.as_str()) {
+                            return Some(ret.clone());
+                        }
+                    }
+                }
+            }
             let path = value.path()?;
             let key = own(&path);
             self.types.get(key.as_ref()).and_then(|known| known.clone())

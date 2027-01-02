@@ -134,6 +134,19 @@ impl Walker<'_> {
             )
     }
 
+    /// Last value-bearing direct child of `id` (excluding attributes), without allocating a `Vec`.
+    fn s_last_value_child(&self, id: u32) -> Option<u32> {
+        let mut last = None;
+        let mut child = self.node(id).first_child;
+        while child != NONE {
+            if self.s_is_value(child) && self.kind(child) != "attribute" {
+                last = Some(child);
+            }
+            child = self.node(child).next_sibling;
+        }
+        last
+    }
+
     fn s_find(&self, parts: &[u32], kind: &str) -> Option<u32> {
         parts.iter().find(|part| self.kind(**part) == kind).copied()
     }
@@ -217,6 +230,34 @@ impl Walker<'_> {
             "import_declaration" => return Expr::new(import(self.text(id)), line, self.end_line(id)),
             "constant" | "string" | "bad_string" | "type" | "key_path" | "alias_declaration" => {
                 return Expr::new(Node::Constant, line, self.end_line(id));
+            }
+            "expression_statement" => {
+                return self.s_last_value_child(id).map_or_else(|| Expr::nothing(line, self.end_line(id)), |c| self.s_nested(c, depth));
+            }
+            "unary" => {
+                let end = self.end_line(id);
+                return self.s_last_value_child(id).map_or_else(|| Expr::nothing(line, end), |c| self.s_nested(c, depth).marked(b"", line, end));
+            }
+            "return_statement" => {
+                let val = self.s_last_value_child(id).map(|c| Box::new(self.s_nested(c, depth)));
+                return Expr::new(Node::Return(val), line, self.end_line(id));
+            }
+            "throw_statement" => {
+                let val = self.s_last_value_child(id).map(|c| self.s_nested(c, depth));
+                let end = self.end_line(id);
+                return Expr::new(thrown(val, line, end), line, end);
+            }
+            "defer_statement" => {
+                let end = self.end_line(id);
+                let blk = self.child_of_kind(id, "block").map_or_else(|| Expr::nothing(line, line), |b| self.s_nested(b, depth));
+                return Expr::new(Node::Body(vec![blk]), line, end);
+            }
+            "attribute" => {
+                let args = self
+                    .child_of_kind(id, "given_arguments")
+                    .map(|g| self.s_items(&self.children(g), depth))
+                    .unwrap_or_default();
+                return Expr::new(Node::Merge(args), line, self.end_line(id));
             }
             _ => {}
         }
