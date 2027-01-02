@@ -369,6 +369,8 @@ pub struct Links {
     searches: RefCell<HashMap<Vec<Start>, Search, BuildHasherDefault<Mixer>>>,
     /// Per name with its namespace, what a tree of PHP declares as that.
     php: RefCell<HashMap<String, Rc<[Row]>>>,
+    /// Per PHP file, compact sorted `(hash(key), type)` table for cross-file returns/field lookup.
+    php_vars: RefCell<HashMap<u32, Rc<[(u64, Box<str>)]>, BuildHasherDefault<Mixer>>>,
     /// Per class-name hash, the sorted deduplicated Swift files declaring that type or extension.
     swift_types: RefCell<HashMap<u64, Rc<[u32]>>>,
     /// Per Swift file, `(vars, hash -> index)` for O(1) zero-clone cross-file field/return lookup.
@@ -531,6 +533,9 @@ pub struct Resolver<'a, S: ImportSource> {
     /// Per (owner_file, hash(class), hash(field)) the resolved `(type_file, type_leaf)`
     /// of a Dart field or getter (including inherited bases), avoiding repeated base walks.
     dart_member_types: HashMap<(u32, u64, u64), Option<(u32, Box<str>)>, BuildHasherDefault<Mixer>>,
+    /// Per (owner_file, hash(class), hash(prop)) the resolved `(type_file, type_class)`
+    /// of a PHP property (including inherited bases/traits), avoiding repeated base walks.
+    php_member_types: HashMap<(u32, u64, u64), Option<(u32, Box<str>)>, BuildHasherDefault<Mixer>>,
     /// Per (importing D file, hash(class_ref)) the file that declares that
     /// class/struct/interface via open or qualified imports.
     d_type_owners: HashMap<(u32, u64), Option<u32>, BuildHasherDefault<Mixer>>,
@@ -692,6 +697,7 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             dart_type_owners: HashMap::default(),
             dart_imported_vars: HashMap::default(),
             dart_member_types: HashMap::default(),
+            php_member_types: HashMap::default(),
             d_type_owners: HashMap::default(),
             ruby_type_owners: HashMap::default(),
         }
@@ -3853,6 +3859,13 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             let receiver = self.receiver_call(file, symbol, position)?;
             let (class_file, class, _) = self.call_class(symbol, receiver as usize, file, facts, scope, depth + 1)?;
             let method = self.method(class_file, &class, name, 0)?;
+            if self.index.families[method.file as usize] == family("PHP") {
+                if let Some((owner_file, owner)) =
+                    self.php_returned_from_row(facts, &method, file, Some((class_file, &class)))
+                {
+                    return Some((owner_file, owner, "receiver-return"));
+                }
+            }
             let (owner_file, owner) = self.returned_from_row(facts, &method, file, scope, depth + 1)?;
             return Some((owner_file, owner, "receiver-return"));
         }
@@ -3877,6 +3890,17 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             // `make()`: a function produces an instance only when its body
             // says so, and the body is its own row, not the caller's.
             Outcome::Bound(bound) => {
+                if self.index.families[bound.row.file as usize] == family("PHP") {
+                    let receiver = self.php_call_receiver(&path, file, Self::class_around(symbol, facts), facts);
+                    if let Some((owner_file, class)) = self.php_returned_from_row(
+                        facts,
+                        &bound.row,
+                        file,
+                        receiver.as_ref().map(|(f, c)| (*f, c.as_str())),
+                    ) {
+                        return Some((owner_file, class, "receiver-return"));
+                    }
+                }
                 let (owner_file, class) = self.returned_from_row(facts, &bound.row, file, scope, depth + 1)?;
                 Some((owner_file, class, "receiver-return"))
             }
@@ -3895,6 +3919,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         scope: Scope,
         depth: usize,
     ) -> Option<(u32, String)> {
+        if self.index.families[row.file as usize] == family("PHP") {
+            if let Some(found) = self.php_returned_from_row(facts, row, file, None) {
+                return Some(found);
+            }
+        }
         if self.index.families[row.file as usize] == family("SOL") {
             let (owner, name) = self.row_parts(row)?;
             let ret_key = if owner.is_empty() {

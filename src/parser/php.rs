@@ -9,7 +9,7 @@ use super::d_tree::{Expr, Node, Try};
 use super::fortran::MAX_DEPTH;
 use super::php_record::Writer;
 use super::php_tree::{
-    argument, assign, branches, callee, declared, handler, header, hooked, imported, included, infix, is_shown, item, keyword, made, matched, member,
+    argument, assign, branches, callee, declared, handler, header, hooked, imported, included, infix, is_shown, item, keyword, made, mark_shown, matched, member,
     name, namespace, parameter, prefixed, property, reference, routine, string, thrown, traits, typed, walked, Arm, Code, Hook, Key, Word,
 };
 use super::Parser;
@@ -174,8 +174,7 @@ impl<'a> Reader<'a> {
                 modifiers.push(self.bump());
             } else if self.begins() {
                 let item = self.statement();
-                let shown = matches!(item.node, Node::Routine(_)) && is_shown(&modifiers);
-                items.push(Expr { shown: shown || item.shown, ..item });
+                items.push(mark_shown(item, is_shown(&modifiers)));
                 modifiers.clear();
             } else if let Some(item) = self.label().or_else(|| self.attributes()) {
                 items.push(item);
@@ -321,9 +320,15 @@ impl<'a> Reader<'a> {
     /// `(params): of { ... }`, from the parameters on.
     fn routine(&mut self, name: Option<&[u8]>, line: u32) -> Expr {
         let params = self.params();
-        while self.accept(Class::Modifier) {}
+        let mut ret = None;
+        while self.class() == Some(Class::Modifier) {
+            let text = self.bump();
+            if let Some(ty) = text.strip_prefix(b":") {
+                ret = Some(ty);
+            }
+        }
         let code = self.code();
-        routine(name, params, code, line, self.line)
+        routine(name, params, ret, code, line, self.line)
     }
 
     /// What a function does: a block, or the value after `=>`.
