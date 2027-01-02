@@ -286,3 +286,72 @@ apply fn func x = fn (func x)
     assert!(audited.contains(r#""fallbacks":0"#), "unexpected fallback:\n{audited}");
     assert!(audited.contains(r#""keyword_call":0"#), "unexpected keyword_call:\n{audited}");
 }
+
+#[test]
+fn parenthesized_builtin_operators_and_custom_dot_operators() {
+    let files = [
+        (
+            "src/Parser.elm",
+            "module Parser exposing ((|=), (|.), keeper, ignorer, succeed)
+infix left 5 (|=) = keeper
+infix left 6 (|.) = ignorer
+keeper a b = map2 (<|) a b
+ignorer = (|.)
+succeed x = x
+map2 f a b = f a b
+",
+        ),
+        (
+            "src/Main.elm",
+            "module Main exposing (parse)
+import Parser exposing ((|=), (|.), succeed)
+
+parse a b =
+    succeed 1
+        |. a
+        |= b
+        |> (|>)
+        |> (<<)
+        |> (//)
+",
+        ),
+    ];
+    let facts = [
+        r#"["|.",5,"src/Parser.elm:|.",null,0]"#,
+        r#"["|.",6,"src/Parser.elm:|.",null,0]"#,
+        r#"["|=",7,"src/Parser.elm:|=",null,0]"#,
+    ];
+    let absent = [r#"["<|""#, r#"["|>""#, r#"["<<""#, r#"["//""#];
+    all("operators", &files, &facts, &absent);
+}
+
+#[test]
+fn qualified_call_is_not_shadowed_by_submodule_import() {
+    let files = [
+        (
+            "src/Internal/Model.elm",
+            "module Internal.Model exposing (Style(..))
+type Style = Style String
+",
+        ),
+        (
+            "src/Internal/Style.elm",
+            "module Internal.Style exposing (classes)
+classes x = x
+",
+        ),
+        (
+            "src/Font.elm",
+            "module Font exposing (make)
+import Internal.Model as Internal
+import Internal.Style exposing (classes)
+make s = Internal.Style (Internal.Style.classes s)
+",
+        ),
+    ];
+    let facts = [
+        r#"["Internal.Style",4,"src/Internal/Model.elm:Style",null,1]"#,
+        r#"["Internal.Style.classes",4,"src/Internal/Style.elm:classes",null,0]"#,
+    ];
+    all("submodule_shadow", &files, &facts, &[]);
+}

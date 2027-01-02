@@ -707,7 +707,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
             match import.kind {
                 IMPORT_STAR => stars.push(idx),
                 IMPORT_MODULE => {
-                    let head = import.alias.split('.').next().unwrap_or("");
+                    let head = if facts.tag == "ELM" && is_elm_operator(&import.alias) {
+                        import.alias.as_str()
+                    } else {
+                        import.alias.split('.').next().unwrap_or("")
+                    };
                     by_head.entry(head.to_string()).or_default().push(idx);
                 }
                 IMPORT_HIDE => {
@@ -4359,7 +4363,11 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
                 None => Outcome::Unknown,
             };
         }
-        let mut parts: Vec<&str> = path.split('.').collect();
+        let mut parts: Vec<&str> = if facts.tag == "ELM" && is_elm_operator(path) {
+            vec![path]
+        } else {
+            path.split('.').collect()
+        };
         let bound = |row: Row, tag: Tag, strategy: &'static str, constructor: bool| {
             Outcome::Bound(Bound { row, tag, strategy, constructor })
         };
@@ -4537,9 +4545,16 @@ impl<'a, S: ImportSource> Resolver<'a, S> {
         if let Some(indices) = self.import_index.as_ref().and_then(|(_, _, by_head, _)| by_head.get(parts[0])) {
             for &idx in indices {
                 let import = &facts.imports[idx];
-                let width = import.alias.split('.').count();
+                let elm_op = facts.tag == "ELM" && is_elm_operator(&import.alias);
+                let width = if elm_op { 1 } else { import.alias.split('.').count() };
+                let matches = if elm_op {
+                    import.alias == parts[0]
+                } else {
+                    import.alias.split('.').zip(&parts).all(|(left, right)| left == *right)
+                };
                 if width <= parts.len()
-                    && import.alias.split('.').zip(&parts).all(|(left, right)| left == *right)
+                    && !(facts.tag == "ELM" && import.name.is_empty() && width == parts.len())
+                    && matches
                     && best.is_none_or(|(_, seen)| width > seen)
                 {
                     best = Some((import, width));
@@ -5263,4 +5278,9 @@ mod tests {
             Some(("repo/packages/ui/src/badge.tsx:Badge".into(), "import"))
         );
     }
+}
+
+#[inline]
+fn is_elm_operator(text: &str) -> bool {
+    text.bytes().next().is_some_and(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
 }
