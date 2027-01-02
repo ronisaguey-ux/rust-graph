@@ -2238,3 +2238,323 @@ pub(crate) fn reason_code(reason: &str) -> String {
 /// one thread. The per-file record is written beside the pack, because the pack
 /// holds facts and a pak of facts cannot say which parser wrote them.
 #[cfg(all(feature = "deep", feature = "parser"))]
+mod deep_run {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::PathMode;
+
+    static MODE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn set(mode: PathMode) {
+        MODE.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub(super) fn get() -> PathMode {
+        match MODE.load(Ordering::Relaxed) {
+            1 => PathMode::Deep,
+            2 => PathMode::Lexer,
+            3 => PathMode::Compare,
+            _ => PathMode::Auto,
+        }
+    }
+
+    /// The mode's slot in the pack header's version word: a pack written by one
+    /// parser is never served to another, which is what keeps a lexer-built
+    /// cache from silently standing in for a requested CST parse.
+    pub(super) fn bits() -> u32 {
+        let mode = match get() {
+            PathMode::Auto => 1,
+            PathMode::Deep => 2,
+            PathMode::Lexer => 3,
+            // A comparison run is never a cache producer or consumer: its own
+            // word means the pack and the provenance file it meets are both
+            // void, so an audit always reads the tree as it stands.
+            PathMode::Compare => 4,
+        };
+        // The record's layout depends on the Coroner feature too: a pack
+        // written with it must never be served to a build without it.
+        mode | if cfg!(feature = "coroner-facts") { 1 << 7 } else { 0 }
+    }
+
+    /// What one file's facts went through.
+    #[derive(Clone, Default)]
+    pub(super) struct Taken {
+        /// The emitted record is the CST's.
+        pub(super) deep: bool,
+        /// Both records existed and were weighed against each other.
+        pub(super) compared: bool,
+        /// The CST's own count of `ERROR` nodes: recovery, not a fallback.
+        pub(super) errors: u32,
+        /// Written only when the deep path was expected and not taken.
+        pub(super) fallback: Option<String>,
+        /// Why the emitted record won: `"tie"`, `"lexer"` (the lexer had more
+        /// facts) or `""` (the CST had more, or there was nothing to compare).
+        pub(super) why: &'static str,
+        /// Lexer artefacts accepted in place of a reproduction: a named call
+        /// that is not in the source, or a statement read as an expression.
+        pub(super) accepted: super::Accepted,
+        /// How many facts this file's comparison lost. One for an import, a
+        /// symbol, a call or a variable — those checks stop at their first miss
+        /// — and the full count for events, because the comparison already
+        /// walks every one of them. A file-level fallback count cannot show
+        /// per-event progress; this can.
+        pub(super) losses: u32,
+    }
+
+    thread_local! {
+        // Pass one decides and pass two renders; a `String` and a flag per
+        // parsed file is the whole cost.
+        static RECORDS: RefCell<Vec<(String, Taken)>> = const { RefCell::new(Vec::new()) };
+        // The file being parsed, for the `RG_LOSSES` dump: a loss line is only
+        // actionable if it names the file it came from.
+        static CURRENT: RefCell<String> = const { RefCell::new(String::new()) };
+        // Only `--compare` writes here: one row per file with both weights.
+        static COMPARED: RefCell<Vec<Compared>> = const { RefCell::new(Vec::new()) };
+        // Wall time per file, in microseconds. Recorded even when the row is
+        // cached: a coverage fix that cost throughput is only visible when the
+        // time beside the facts is too.
+        static MICROS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn enter(path: &str) {
+        CURRENT.with(|cell| *cell.borrow_mut() = path.to_string());
+    }
+
+    pub(super) fn current() -> String {
+        CURRENT.with(|cell| cell.borrow().clone())
+    }
+
+    /// One file's parse time, in microseconds.
+    pub(super) fn note_micros(path: &str, micros: u64) {
+        MICROS.with(|rows| rows.borrow_mut().insert(path.to_string(), micros));
+    }
+
+    pub(super) fn micros_for(path: &str) -> Option<u64> {
+        MICROS.with(|rows| rows.borrow().get(path).copied())
+    }
+
+    pub(super) fn record(path: &str, taken: Taken) {
+        RECORDS.with(|records| records.borrow_mut().push((path.to_string(), taken)));
+    }
+
+    /// The thread-local provenance a parse worker accumulated, lifted out for
+    /// the caller to merge into the main thread.
+    pub(super) struct ThreadDrain {
+        records: Vec<(String, Taken)>,
+        micros: HashMap<String, u64>,
+        compared: Vec<Compared>,
+    }
+
+    pub(super) fn drain_thread() -> ThreadDrain {
+        ThreadDrain {
+            records: RECORDS.with(|records| std::mem::take(&mut *records.borrow_mut())),
+            micros: MICROS.with(|rows| std::mem::take(&mut *rows.borrow_mut())),
+            compared: COMPARED.with(|rows| std::mem::take(&mut *rows.borrow_mut())),
+        }
+    }
+
+    pub(super) fn merge_thread(state: ThreadDrain) {
+        RECORDS.with(|records| records.borrow_mut().extend(state.records));
+        MICROS.with(|rows| rows.borrow_mut().extend(state.micros));
+        COMPARED.with(|rows| rows.borrow_mut().extend(state.compared));
+    }
+
+    /// One file's audit row: its weight on each path, and the CST's errors.
+    pub(super) struct Compared {
+        path: String,
+        /// `None` when this build has no CST for the language, or the CST
+        /// returned no tree: the lexer stood alone and there is nothing to
+        /// compare.
+        deep: Option<[u64; 3]>,
+        lexer: [u64; 3],
+        errors: u32,
+    }
+
+    pub(super) fn record_compare(path: &str, deep: Option<([u64; 3], u32)>, lexer: [u64; 3]) {
+        let row = Compared { path: path.to_string(), deep: deep.map(|pair| pair.0), lexer, errors: deep.map_or(0, |pair| pair.1) };
+        COMPARED.with(|rows| rows.borrow_mut().push(row));
+    }
+
+    pub(super) fn compare_mode() -> bool {
+        get() == PathMode::Compare
+    }
+
+    /// Print the audit: one line per file with both paths' counts and the
+    /// difference, then the totals. No winner is picked and nothing is built.
+    pub(super) fn print_compare() -> io::Result<()> {
+        let mut rows = COMPARED.with(|rows| std::mem::take(&mut *rows.borrow_mut()));
+        rows.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        let stdout = io::stdout();
+        let mut out = io::BufWriter::new(stdout.lock());
+        let mut totals = [0u64; 6];
+        let mut compared = 0usize;
+        for row in &rows {
+            match row.deep {
+                Some(deep) => {
+                    compared += 1;
+                    for side in 0..3 {
+                        totals[side * 2] += deep[side];
+                        totals[side * 2 + 1] += row.lexer[side];
+                    }
+                    write!(
+                        out,
+                        "{}\tsymbols deep={} lexer={} ({:+})\tcalls deep={} lexer={} ({:+})\timports deep={} lexer={} ({:+})",
+                        row.path,
+                        deep[0],
+                        row.lexer[0],
+                        deep[0] as i64 - row.lexer[0] as i64,
+                        deep[1],
+                        row.lexer[1],
+                        deep[1] as i64 - row.lexer[1] as i64,
+                        deep[2],
+                        row.lexer[2],
+                        deep[2] as i64 - row.lexer[2] as i64
+                    )?;
+                    if row.errors > 0 {
+                        write!(out, "\tcst errors={}", row.errors)?;
+                    }
+                    writeln!(out)?;
+                }
+                None => {
+                    for side in 0..3 {
+                        totals[side * 2 + 1] += row.lexer[side];
+                    }
+                    writeln!(
+                        out,
+                        "{}\tno CST record\tsymbols lexer={}\tcalls lexer={}\timports lexer={}",
+                        row.path, row.lexer[0], row.lexer[1], row.lexer[2]
+                    )?;
+                }
+            }
+        }
+        writeln!(out, "compare: {} files, {compared} with a CST record, {} lexer-only", rows.len(), rows.len() - compared)?;
+        writeln!(
+            out,
+            "compare totals: symbols deep={} lexer={} ({:+}), calls deep={} lexer={} ({:+}), imports deep={} lexer={} ({:+})",
+            totals[0],
+            totals[1],
+            totals[0] as i64 - totals[1] as i64,
+            totals[2],
+            totals[3],
+            totals[2] as i64 - totals[3] as i64,
+            totals[4],
+            totals[5],
+            totals[4] as i64 - totals[5] as i64
+        )?;
+        out.flush()
+    }
+
+    #[derive(Default)]
+    pub(super) struct State {
+        records: HashMap<String, Taken>,
+        /// Files whose emitted record is the CST's. This is `chosen_deep`.
+        deep: u64,
+        /// Files whose emitted record is the lexer's. This is `chosen_lexer`.
+        lexer: u64,
+        /// Files both paths ran on: `paths.deep`.
+        compared: u64,
+        /// Files only the lexer could take: `paths.lexer`.
+        lexer_only: u64,
+        fallbacks: u64,
+        reused: u64,
+        /// Lexer calls with no name in the source (`.call`).
+        accepted_anonymous_calls: u64,
+        /// Lexer calls to a statement keyword (`assert`).
+        accepted_keyword_calls: u64,
+        /// Lexer `x` events for a statement keyword read as an expression.
+        accepted_keyword_events: u64,
+        /// Lexer assignment events whose target is an imported type name.
+        accepted_annotation_targets: u64,
+        /// Lexer symbols with no name of their own (`<anonymous>@12`).
+        accepted_anonymous_symbols: u64,
+        /// Named symbols the lexer built out of an ordinary expression.
+        accepted_invented_symbols: u64,
+        /// Pairings that had two identical CST candidates and had to pick one.
+        accepted_ambiguous_pairs: u64,
+        /// Lexer calls that are a pattern in the source (`Some(x) =>`).
+        accepted_positional_calls: u64,
+        /// Lexer events on a line inside a macro body.
+        accepted_positional_events: u64,
+        /// Lexer symbols on a line inside a macro body.
+        accepted_positional_symbols: u64,
+    }
+
+    impl State {
+        /// Move pass one's records in, once pass one has finished.
+        pub(super) fn absorb(&mut self) {
+            self.records = RECORDS.with(|records| std::mem::take(&mut *records.borrow_mut())).into_iter().collect();
+        }
+
+        /// Fill in the files the pack supplied, from the provenance file that
+        /// was written with it. Without this a warm build could not say which
+        /// parser its facts came from and its output would differ from a cold
+        /// one for no reason a reader could see.
+        pub(super) fn merge(&mut self, old: Option<HashMap<String, Taken>>) {
+            if let Some(old) = old {
+                for (path, taken) in old {
+                    self.records.entry(path).or_insert(taken);
+                }
+            }
+        }
+
+        /// The provenance for every file in the pack, for the next build. The
+        /// header carries the format number, so a file from an older writer is
+        /// void rather than half-read.
+        pub(super) fn save(&self, dir: &Path) -> io::Result<()> {
+            let mut text = format!("rust-graph facts.meta 9 {}\n", bits());
+            let mut rows: Vec<(&String, &Taken)> = self.records.iter().collect();
+            rows.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            for (path, taken) in rows {
+                let parser = match (taken.deep, taken.fallback.is_some()) {
+                    (true, _) => "deep",
+                    (false, true) => "lexer(fallback)",
+                    (false, false) => "lexer",
+                };
+                text.push_str(&format!(
+                    "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                    escape(path),
+                    parser,
+                    taken.errors,
+                    u8::from(taken.compared),
+                    taken.why,
+                    escape(taken.fallback.as_deref().unwrap_or("")),
+                    taken.accepted.anonymous_calls,
+                    taken.accepted.keyword_calls,
+                    taken.accepted.keyword_events,
+                    taken.accepted.annotation_targets,
+                    taken.accepted.anonymous_symbols,
+                    taken.accepted.invented_symbols,
+                    taken.accepted.positional_calls,
+                    taken.accepted.positional_events,
+                    taken.accepted.positional_symbols,
+                    taken.accepted.ambiguous_pairs,
+                    taken.losses
+                ));
+            }
+            let temporary = dir.join("facts.meta.tmp");
+            std::fs::write(&temporary, text)?;
+            std::fs::rename(&temporary, dir.join("facts.meta"))
+        }
+
+        /// Write one file's provenance into its `sources` row.
+        pub(super) fn note(&mut self, row: &mut String, path: &str) {
+            let taken = self.records.get(path);
+            let parsed_by = match taken {
+                Some(taken) if taken.deep => {
+                    self.deep += 1;
+                    "deep"
+                }
+                Some(_) => {
+                    self.lexer += 1;
+                    "lexer"
+                }
+                // Only when a cache predates the provenance file: the facts are
+                // the pack's and which parser wrote them is not recorded.
+                None => {
+                    self.reused += 1;
+                    "cache"
+                }
