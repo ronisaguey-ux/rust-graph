@@ -638,3 +638,323 @@ fn push_comment_metrics(row: &mut String, metrics: &CommentMetrics, name: &str) 
 fn top(map: HashMap<String, u64>) -> Vec<(String, u64)> {
     let mut rows: Vec<(String, u64)> = map.into_iter().collect();
     rows.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    rows.truncate(TOP_LIST);
+    rows
+}
+
+fn report(totals: &Totals, stats: Stats, files: usize, symbols: u64) -> String {
+    let mut text = String::from("# rust-graph report\n\n");
+    text.push_str(&format!(
+        "{files} files, {symbols} symbols, {} call edges ({} EXTRACTED, {} INFERRED).\n",
+        stats.extracted + stats.inferred,
+        stats.extracted,
+        stats.inferred
+    ));
+    text.push_str(&format!(
+        "{} calls left the tree through an import, {} named nothing the tree defines, {} were ambiguous.\n",
+        stats.external,
+        stats.unknown,
+        stats.ambiguous.values().sum::<u64>()
+    ));
+    if totals.too_large > 0 {
+        text.push_str(&format!("{} files were over the size limit and not read.\n", totals.too_large));
+    }
+    if totals.truncated {
+        text.push_str("The file limit was reached: this graph does not cover the whole tree.\n");
+    }
+    text.push_str("\n## Languages\n\n| language | files | symbols |\n| --- | ---: | ---: |\n");
+    for (tag, (count, defined)) in &stats.languages {
+        text.push_str(&format!("| {tag} | {count} | {defined} |\n"));
+    }
+    text.push_str("\n## How calls were resolved\n\n| strategy | edges |\n| --- | ---: |\n");
+    for (strategy, count) in &stats.strategies {
+        text.push_str(&format!("| {strategy} | {count} |\n"));
+    }
+    text.push_str("\n## Most called\n\n");
+    for (name, count) in top(stats.called) {
+        text.push_str(&format!("- {count} × `{name}`\n"));
+    }
+    let ambiguous = top(stats.ambiguous);
+    if !ambiguous.is_empty() {
+        text.push_str("\n## Most ambiguous names\n\n");
+        for (name, count) in ambiguous {
+            text.push_str(&format!("- {count} × `{name}`\n"));
+        }
+    }
+    text
+}
+
+/// Whether a file's package publishes a library API or is an application.
+/// This is what a consumer needs to decide whether a public declaration is a
+/// root: a library's public API is reachable from outside, an application's
+/// public members are not automatically. Inferred from the manifests and
+/// entry files around the path; a path with no manifest is unknown.
+/// What a file is for, read from its path: test and example code exists to be
+/// run by a runner, so its definitions are roots rather than dead code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileRole {
+    Production,
+    Test,
+    Example,
+    Bench,
+    Story,
+    Fixture,
+}
+
+/// Classify a file by its directories and filename suffixes. Only whole path
+/// components and dotted suffixes count: `contest.ts` and `testing-utils.ts`
+/// are production files.
+fn file_role(path: &str) -> FileRole {
+    let parts: Vec<&str> = path.split('/').collect();
+    let file = parts.last().copied().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |pair| pair.0);
+    let in_dir = |names: &[&str]| parts[..parts.len().saturating_sub(1)].iter().any(|part| names.contains(part));
+    if in_dir(&["__tests__", "test", "tests", "cypress", "playwright", "e2e"])
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+    {
+        return FileRole::Test;
+    }
+    if in_dir(&["fixtures", "testdata", "__fixtures__"]) {
+        return FileRole::Fixture;
+    }
+    if in_dir(&["examples", "example"]) || stem.ends_with(".example") {
+        return FileRole::Example;
+    }
+    if in_dir(&["bench", "benchmark", "benchmarks"]) || stem.ends_with(".bench") {
+        return FileRole::Bench;
+    }
+    if stem.ends_with(".stories") {
+        return FileRole::Story;
+    }
+    FileRole::Production
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageKind {
+    Library,
+    Binary,
+    Unknown,
+}
+
+impl PackageKind {
+    fn text(self) -> &'static str {
+        match self {
+            PackageKind::Library => "library",
+            PackageKind::Binary => "binary",
+            PackageKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// The closest ancestor directory (relative, `""` is the root) holding `name`.
+fn manifest_dir(root: &Path, dir: &str, name: &str) -> Option<String> {
+    let mut at = dir.to_string();
+    loop {
+        let candidate = if at.is_empty() { name.to_string() } else { format!("{at}/{name}") };
+        if root.join(&candidate).is_file() {
+            return Some(at);
+        }
+        if at.is_empty() {
+            return None;
+        }
+        at = at.rsplit_once('/').map_or(String::new(), |pair| pair.0.to_string());
+    }
+}
+
+fn manifest_text(root: &Path, dir: &str, name: &str) -> String {
+    let path = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+    fs::read_to_string(root.join(path)).unwrap_or_default()
+}
+
+/// Rust: a lib target (`[lib]` or `src/lib.rs`) makes it a library even when a
+/// `main.rs` also exists; a crate with only a bin target is a binary.
+fn rust_package(root: &Path, at: &str) -> PackageKind {
+    let text = manifest_text(root, at, "Cargo.toml");
+    let src = if at.is_empty() { "src".to_string() } else { format!("{at}/src") };
+    let has = |field: &str| text.lines().any(|line| line.trim_start().starts_with(field));
+    if has("[lib]") || root.join(&src).join("lib.rs").is_file() {
+        PackageKind::Library
+    } else if has("[[bin]]") || root.join(&src).join("main.rs").is_file() {
+        PackageKind::Binary
+    } else {
+        PackageKind::Unknown
+    }
+}
+
+/// Node: an entry field (`main`, `module`, `exports`, `types`) is a published
+/// API; a package without one is an application, whose exports are internal.
+fn node_package(root: &Path, at: &str) -> PackageKind {
+    let text = manifest_text(root, at, "package.json");
+    let has = |key: &str| text.contains(&format!("\"{key}\""));
+    if ["main", "module", "exports", "types", "typings"].iter().any(|key| has(key)) {
+        PackageKind::Library
+    } else {
+        PackageKind::Binary
+    }
+}
+
+/// Go: `package main` is a command; any other package name is a library.
+fn go_package(root: &Path, path: &str) -> PackageKind {
+    let text = fs::read_to_string(root.join(path)).unwrap_or_default();
+    match text.lines().find_map(|line| line.trim().strip_prefix("package ")) {
+        Some("main") => PackageKind::Binary,
+        Some(_) => PackageKind::Library,
+        None => PackageKind::Unknown,
+    }
+}
+
+/// Python: a directory with `__init__.py` is an importable package; a lone
+/// `__main__.py` is an entry script; anything else is unknown.
+fn python_package(root: &Path, dir: &str) -> PackageKind {
+    let mut at = dir.to_string();
+    loop {
+        let init = if at.is_empty() { "__init__.py".to_string() } else { format!("{at}/__init__.py") };
+        if root.join(&init).is_file() {
+            return PackageKind::Library;
+        }
+        if at.is_empty() {
+            break;
+        }
+        at = at.rsplit_once('/').map_or(String::new(), |pair| pair.0.to_string());
+    }
+    let main = if dir.is_empty() { "__main__.py".to_string() } else { format!("{dir}/__main__.py") };
+    if root.join(main).is_file() {
+        PackageKind::Binary
+    } else {
+        PackageKind::Unknown
+    }
+}
+
+/// JVM: a build file does not state this in one way, so only an explicit
+/// application plugin (`com.android.application`, `id 'application'`,
+/// Spring Boot) or a library plugin (`java-library`, a jar packaging) decides;
+/// anything else is pinned unknown rather than guessed.
+fn jvm_package(root: &Path, at: &str, name: &str) -> PackageKind {
+    let text = manifest_text(root, at, name);
+    let app = ["com.android.application", "id 'application'", "id(\"application\")", "spring-boot"]
+        .iter()
+        .any(|word| text.contains(word));
+    let lib = ["java-library", "<packaging>jar"].iter().any(|word| text.contains(word));
+    if app {
+        PackageKind::Binary
+    } else if lib {
+        PackageKind::Library
+    } else {
+        PackageKind::Unknown
+    }
+}
+
+/// The package a file belongs to, cached per manifest directory: the entry
+/// fields are read once, not once per file.
+fn package_kind(root: &Path, path: &str, cache: &mut HashMap<String, PackageKind>) -> PackageKind {
+    let dir = Path::new(path).parent().map(|parent| parent.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let extension = path.rsplit_once('.').map_or("", |pair| pair.1);
+    let key = match extension {
+        "rs" => manifest_dir(root, &dir, "Cargo.toml").map(|at| format!("cargo:{at}")),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            manifest_dir(root, &dir, "package.json").map(|at| format!("node:{at}"))
+        }
+        "java" | "kt" | "kts" | "scala" | "groovy" => ["build.gradle.kts", "build.gradle", "pom.xml"]
+            .iter()
+            .find_map(|name| manifest_dir(root, &dir, name).map(|at| format!("jvm:{at}:{name}"))),
+        _ => None,
+    };
+    if let Some(key) = key {
+        if let Some(kind) = cache.get(&key) {
+            return *kind;
+        }
+        let kind = if let Some(at) = key.strip_prefix("cargo:") {
+            rust_package(root, at)
+        } else if let Some(at) = key.strip_prefix("node:") {
+            node_package(root, at)
+        } else if let Some(rest) = key.strip_prefix("jvm:") {
+            let (at, name) = rest.rsplit_once(':').unwrap_or(("", rest));
+            jvm_package(root, at, name)
+        } else {
+            PackageKind::Unknown
+        };
+        cache.insert(key, kind);
+        return kind;
+    }
+    match extension {
+        "go" => go_package(root, path),
+        "py" => python_package(root, &dir),
+        _ => PackageKind::Unknown,
+    }
+}
+fn scope_of(tag: &str) -> Scope {
+    let row = langs::LANGUAGES.iter().find(|language| language.tag == tag);
+    Scope {
+        globals: tag == "M" || row.is_some_and(|language| language.global_names),
+        members: row.is_some_and(|language| language.member_calls),
+    }
+}
+
+/// One file pass one kept after parsing it, ready to be written in path order.
+struct ParsedFile {
+    path: String,
+    sha: [u8; 32],
+    record: Record,
+    facts: Facts,
+    bytes: u64,
+}
+
+enum Record {
+    /// Where the record is in the old pack, and its length.
+    Kept(u64, u32),
+    Fresh(Vec<u8>),
+}
+
+enum FileOutcome {
+    Skip,
+    TooLarge,
+    Done(ParsedFile),
+}
+
+/// Parse a file. Pure with respect to everything except the thread-local record
+/// tables (deep_run, frce), so several workers can parse at once and the caller
+/// merges their state in path order.
+fn parse_file(options: &Options, path: &str, old: Option<&OldPack>, content: &mut Vec<u8>, record: &mut Vec<u8>) -> FileOutcome {
+    let full = options.root.join(path);
+    let Ok(metadata) = fs::metadata(&full) else { return FileOutcome::Skip };
+    if metadata.len() > options.max_file_bytes {
+        return FileOutcome::TooLarge;
+    }
+    content.clear();
+    if File::open(&full).and_then(|mut file| file.read_to_end(content)).is_err() {
+        return FileOutcome::Skip;
+    }
+    // A UTF-8 BOM is not source text. The one-pass lexer skipped it and the
+    // CST reader read it as an error node, so every BOM'd file lost its
+    // first line to the tree alone - `namespace X;` in most C# files. Strip
+    // it once, here, before either reader sees the bytes.
+    if content.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        content.drain(..3);
+    }
+    let sha = sha256::digest(content);
+    let kept = old.and_then(|old| {
+        let &(old_sha, offset, length) = old.rows.get(path)?;
+        let body = (old_sha == sha).then(|| old.pack.read(offset, length as usize, record).ok())??;
+        Some((Record::Kept(offset, length), Facts::decode(body)?))
+    });
+    let (record, facts) = match kept {
+        Some(kept) => kept,
+        None => {
+            let Some(language) = language_of(path, content) else { return FileOutcome::Skip };
+            #[cfg(not(all(feature = "deep", feature = "parser")))] let facts = parser::parse(content, language); #[cfg(all(feature = "deep", feature = "parser"))] let facts = parse_source(content, path, language);
+            (Record::Fresh(facts.encode()), facts)
+        }
+    };
+    FileOutcome::Done(ParsedFile { path: path.to_string(), sha, record, facts, bytes: content.len() as u64 })
+}
+
+struct WorkerState {
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    deep: deep_run::ThreadDrain,
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    frce: frce::FrceThread,
+}
+
+fn drain_worker_state() -> WorkerState {
+    WorkerState {
