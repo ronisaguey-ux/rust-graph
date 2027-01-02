@@ -577,4 +577,72 @@ end namespace
         assert!(result.complete);
         assert_eq!((result.root, result.errors, result.nested_errors), ("module", 0, 0));
     }
+
+    #[test]
+    fn xml_cdata_embedded_and_prolog_parse_cleanly() {
+        let src = br####"
+Module M
+    Sub Run(items As Object, tag As String)
+        Dim doc =
+<compilation>
+    <file><![CDATA[
+        <Attr>
+        Public Class C
+            Sub F(x As Integer)
+                If x < 1 AndAlso x > 0 Then
+                End If
+            End Sub
+        End Class
+    ]]></file>
+</compilation>
+        Dim nested =
+            <items>
+                <%= From it In items
+                    Select <item><%= it.@name %></item>
+                %>
+            </items>
+        Dim pi = <?xml-stylesheet type="text/xsl" href="style.xsl"?>
+        Dim dyn = <<%= tag %> attr=<%= tag.Length > 0 %>/>
+        Dim full =
+            <?xml version="1.0"?>
+            <!-- prolog comment -->
+            <root><child/></root>
+    End Sub
+End Module
+"####;
+        let result = harness::parse(&VISUAL_BASIC, src);
+        assert!(result.complete);
+        assert_eq!((result.root, result.errors, result.nested_errors), ("module", 0, 0));
+    }
+
+    #[test]
+    fn constructor_identifier_and_for_each_query_parse_cleanly() {
+        let src = br####"
+Class C
+    Private constructor As Object
+    Private destructor As Object
+    Sub Run(items As Object)
+        Dim constructor As Object = GetCtor()
+        Dim destructor As Object = GetDtor()
+        Debug.Assert(constructor IsNot Nothing)
+        For Each item In From x In items
+                         Where x > 0
+                         Select x
+            Debug.Assert(item > 0)
+        Next
+    End Sub
+End Class
+Type FbType
+    Declare Constructor()
+    Declare Destructor()
+End Type
+Constructor FbType()
+End Constructor
+Destructor FbType()
+End Destructor
+"####;
+        let result = harness::parse(&VISUAL_BASIC, src);
+        assert!(result.complete);
+        assert_eq!((result.root, result.errors, result.nested_errors), ("module", 0, 0));
+    }
 }

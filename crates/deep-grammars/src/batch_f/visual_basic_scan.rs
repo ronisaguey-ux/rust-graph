@@ -87,9 +87,24 @@ pub fn lower(src: &[u8], start: usize) -> ([u8; LONGEST], usize) {
 }
 
 /// True when the word at `start` is `word`, which is in lower case.
+#[inline]
 pub fn is(src: &[u8], start: usize, word: &[u8]) -> bool {
-    let (text, length) = lower(src, start);
-    &text[..length] == word
+    if word.is_empty() {
+        return false;
+    }
+    let end = start + word.len();
+    let Some(slice) = src.get(start..end) else {
+        return false;
+    };
+    if !slice.eq_ignore_ascii_case(word) {
+        return false;
+    }
+    let after = at(src, end);
+    if is_word(after) && blank(src, end) == 0 {
+        return false;
+    }
+    !matches!(after, b'$' | b'%' | b'@')
+        && !(matches!(after, b'&' | b'!' | b'#') && matches!(at(src, end + 1), b',' | b')' | b'\r' | b'\n' | 0))
 }
 
 /// Behind the number at `start`: `1`, `.5`, `1.5E+3`, `&HFF`, `10UL`, `1@`.
@@ -243,34 +258,92 @@ pub fn interpolated(src: &[u8], start: usize) -> (Result<usize, usize>, Vec<(usi
     (Err(line_end(src, start)), holes)
 }
 
+/// Behind the `%>` that closes the `<%` at `start`, counting nested `<% ... %>`.
+fn embedded_end(src: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1u32;
+    let mut end = start + 2;
+    while end + 1 < src.len() {
+        match (src[end], src[end + 1]) {
+            (b'<', b'%') => {
+                depth += 1;
+                end += 2;
+            }
+            (b'%', b'>') => {
+                depth -= 1;
+                end += 2;
+                if depth == 0 {
+                    return Some(end);
+                }
+            }
+            (b'"', _) => end = string_end(src, end).ok()?,
+            (b'\'', _) => end = line_end(src, end),
+            _ => end += 1,
+        }
+    }
+    None
+}
+
+/// Behind `mark` starting at or after `from`.
+#[inline]
+fn find_mark(src: &[u8], mut from: usize, mark: &[u8]) -> Option<usize> {
+    let first = *mark.first()?;
+    while let Some(offset) = src.get(from..)?.iter().position(|&b| b == first) {
+        let pos = from + offset;
+        if src.get(pos..pos + mark.len()) == Some(mark) {
+            return Some(pos + mark.len());
+        }
+        from = pos + 1;
+    }
+    None
+}
+
 /// Behind the XML literal at `start`, or `None` when it is none or never
-/// closes: `<a b="c"><d/></a>`, `<!-- a -->`.
+/// closes: `<a b="c"><d/></a>`, `<!-- a -->`, `<![CDATA[...]]>`.
 pub fn xml_end(src: &[u8], start: usize) -> Option<usize> {
-    let find = |from: usize, mark: &[u8]| {
-        let rest = src.get(from..)?;
-        rest.windows(mark.len()).position(|window| window == mark).map(|at| from + at + mark.len())
-    };
     let mut depth = 0u32;
     let mut end = start;
+    // `<?xml ...?>` starts an XML document prolog that continues through
+    // comments and processing instructions until its root element or `<%= ... %>`.
+    let mut prolog = src[start..].get(..5).is_some_and(|head| head.eq_ignore_ascii_case(b"<?xml"))
+        && !is_word(at(src, start + 5))
+        && at(src, start + 5) != b'-';
     loop {
         let next = at(src, end + 1);
         end = match next {
-            _ if src[end..].starts_with(b"<!--") => find(end, b"-->")?,
-            b'?' => find(end, b"?>")?,
-            b'%' => find(end, b"%>")?,
-            b'!' => find(end, b">")?,
+            _ if src[end..].starts_with(b"<!--") => find_mark(src, end + 4, b"-->")?,
+            _ if src[end..].starts_with(b"<![CDATA[") => find_mark(src, end + 9, b"]]>")?,
+            b'?' => find_mark(src, end + 2, b"?>")?,
+            b'%' => embedded_end(src, end)?,
+            b'!' => src.get(end + 2..)?.iter().position(|&b| b == b'>').map(|o| end + 2 + o + 1)?,
             b'/' => {
                 depth = depth.checked_sub(1)?;
-                find(end, b">")?
+                src.get(end + 2..)?.iter().position(|&b| b == b'>').map(|o| end + 2 + o + 1)?
+            }
+            b'<' if at(src, end + 2) == b'%' => {
+                let close = tag_end(src, end)?;
+                depth += u32::from(src[close - 2] != b'/');
+                prolog = false;
+                close
             }
             _ if next == b'_' || next.is_ascii_alphabetic() => {
                 let close = tag_end(src, end)?;
                 depth += u32::from(src[close - 2] != b'/');
+                prolog = false;
                 close
             }
             _ => return None,
         };
-        if depth == 0 && next != b'?' {
+        if depth == 0 {
+            if prolog {
+                let mut peek = end;
+                while matches!(at(src, peek), b' ' | b'\t' | b'\r' | b'\n') {
+                    peek += 1;
+                }
+                if at(src, peek) == b'<' {
+                    end = peek;
+                    continue;
+                }
+            }
             return Some(end);
         }
         end += src[end..].iter().position(|byte| *byte == b'<')?;
@@ -280,13 +353,27 @@ pub fn xml_end(src: &[u8], start: usize) -> Option<usize> {
 /// Behind the `>` of the tag at `start`.
 fn tag_end(src: &[u8], start: usize) -> Option<usize> {
     let mut quote = None;
-    for (index, byte) in src.iter().enumerate().skip(start + 1) {
-        match (quote, *byte) {
-            (Some(open), byte) if open == byte => quote = None,
-            (None, b'"' | b'\'') => quote = Some(*byte),
-            (None, b'>') if src[index - 1] != b'%' => return Some(index + 1),
-            (None, b'<') if at(src, index + 1) != b'%' => return None,
-            _ => {}
+    let mut index = start + 1;
+    while index < src.len() {
+        let byte = src[index];
+        match (quote, byte) {
+            (Some(open), b) if open == b => {
+                quote = None;
+                index += 1;
+            }
+            (None, b'"' | b'\'') => {
+                quote = Some(byte);
+                index += 1;
+            }
+            (None, b'>') => return Some(index + 1),
+            (None, b'<') => {
+                if at(src, index + 1) == b'%' {
+                    index = embedded_end(src, index)?;
+                } else {
+                    return None;
+                }
+            }
+            _ => index += 1,
         }
     }
     None
