@@ -308,8 +308,29 @@ impl Expr {
     pub(crate) fn path(&self) -> Option<String> {
         match &self.node {
             Node::Name(name) => Some(name.clone()),
-            Node::Member(base, field, _) => Some(format!("{}.{field}", base.path()?)),
+            Node::Member(..) => {
+                let mut out = String::new();
+                self.push_path(&mut out).then_some(out)
+            }
             _ => None,
+        }
+    }
+
+    fn push_path(&self, out: &mut String) -> bool {
+        match &self.node {
+            Node::Name(name) => {
+                out.push_str(name);
+                true
+            }
+            Node::Member(base, field, _) => {
+                if !base.push_path(out) {
+                    return false;
+                }
+                out.push('.');
+                out.push_str(field);
+                true
+            }
+            _ => false,
         }
     }
 

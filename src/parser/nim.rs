@@ -55,14 +55,16 @@ struct Reader<'a> {
 
 impl Parser<'_> {
     pub(super) fn run_nim(&mut self) {
-        let (mut cutter, mut toks) = (Cutter::default(), Vec::new());
+        let (mut cutter, mut toks) = (Cutter::default(), Vec::with_capacity(self.src.len() / 6));
         let (mut start, mut line) = (0, 1);
         while start < self.src.len() || cutter.owes() > 0 {
             let (class, end) = cutter.next(self.src, start);
             if !matches!(class, Class::Blank | Class::Comment) {
                 toks.push(Token { class, start, end, line });
             }
-            line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            if matches!(class, Class::Blank | Class::Comment | Class::Text | Class::Raw | Class::Broken) {
+                line += self.src[start..end].iter().filter(|byte| **byte == b'\n').count() as u32;
+            }
             start = end;
         }
         let mut reader = Reader { src: self.src, toks, at: 0, depth: 0, line: 1 };
@@ -93,7 +95,11 @@ impl<'a> Reader<'a> {
     fn bump(&mut self) -> &'a [u8] {
         let text = self.text();
         if let Some(token) = self.toks.get(self.at) {
-            self.line = token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32;
+            self.line = if matches!(token.class, Class::Text | Class::Raw | Class::Broken) {
+                token.line + text.iter().filter(|byte| **byte == b'\n').count() as u32
+            } else {
+                token.line
+            };
             self.at += 1;
         }
         text
