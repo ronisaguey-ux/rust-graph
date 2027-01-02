@@ -43,7 +43,11 @@ pub fn is_symbol(byte: u8) -> bool {
 }
 
 pub fn operator_end(src: &[u8], start: usize) -> usize {
-    start + src[start..].iter().take_while(|byte| is_symbol(**byte)).count()
+    let mut end = start;
+    while end < src.len() && is_symbol(src[end]) {
+        end += 1;
+    }
+    end
 }
 
 /// The end of the text at `start`, and whether it is closed.
@@ -88,15 +92,17 @@ pub fn shader_end(src: &[u8], start: usize) -> Option<(usize, bool)> {
 /// The end of what means nothing at `start`, and whether it is a remark.
 pub fn trivia_end(src: &[u8], start: usize) -> Option<(usize, bool)> {
     let rest = src.get(start..)?;
-    if rest.starts_with(b"\xef\xbb\xbf") {
-        return Some((start + 3, false));
+    match *rest.first()? {
+        b' ' | b'\t' | b'\r' | b'\n' => {
+            let mut end = start + 1;
+            while end < src.len() && matches!(src[end], b' ' | b'\t' | b'\r' | b'\n') {
+                end += 1;
+            }
+            Some((end, false))
+        }
+        b'-' if rest.get(1) == Some(&b'-') => Some((line_end(src, start), true)),
+        b'{' if rest.get(1) == Some(&b'-') => Some((block_end(src, start), true)),
+        0xef if rest.starts_with(b"\xef\xbb\xbf") => Some((start + 3, false)),
+        _ => None,
     }
-    let blanks = rest.iter().take_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')).count();
-    if blanks > 0 {
-        return Some((start + blanks, false));
-    }
-    if rest.starts_with(b"--") {
-        return Some((line_end(src, start), true));
-    }
-    rest.starts_with(b"{-").then(|| (block_end(src, start), true))
 }

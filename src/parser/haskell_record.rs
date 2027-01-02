@@ -37,6 +37,7 @@ enum Place<'a> {
 
 pub(crate) struct Writer<'s, S: Sink> {
     sink: &'s mut S,
+    elm: bool,
     /// The module hands on all it declares.
     open: bool,
     exports: HashSet<String>,
@@ -83,14 +84,18 @@ fn without_fields(name: &str) -> &str {
 
 /// True for an operator that no function of a program stands behind. The dots of
 /// a path are all that finds a function, so one with a dot in it cannot be found.
-fn is_plain(name: &str) -> bool {
+fn is_plain(name: &str, elm: bool) -> bool {
     let op = bare(name);
     matches!(
         op,
         "+" | "-" | "*" | "/" | "^" | "^^" | "**" | "==" | "/=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | ":" | "++" | "<>"
             | "!!" | "%" | "<|>" | ">>" | ">>=" | "=<<" | ">=>" | "<=<" | "$" | "$!" | "&" | "<$>" | "<$!>" | "<&>" | "<*>"
             | "<$" | "$>" | "<*" | "*>" | "->" | "=>" | "::" | "forall"
-    ) || op.contains('.') && !name.ends_with(char::is_alphanumeric)
+    ) || if elm {
+        matches!(op, "." | "..")
+    } else {
+        op.contains('.') && !name.ends_with(char::is_alphanumeric)
+    }
 }
 
 /// The parts between the operators that `splits` holds for, and those.
@@ -109,8 +114,10 @@ fn split<'e>(items: &'e [Expr], splits: impl Fn(&str) -> bool) -> (Vec<&'e [Expr
 
 impl<'s, S: Sink> Writer<'s, S> {
     pub(crate) fn write(sink: &'s mut S, program: &[Expr]) {
+        let elm = sink.facts().tag == "ELM";
         let mut writer = Writer {
             sink,
+            elm,
             open: true,
             exports: HashSet::new(),
             whole: HashSet::new(),
@@ -581,7 +588,7 @@ impl<'s, S: Sink> Writer<'s, S> {
     fn one<'e>(&mut self, expr: &'e Expr, given: Vec<Part<'e>>, atoms: &mut Vec<String>) {
         match &expr.node {
             Node::Name(name) => return self.named(name, expr.line, given, atoms),
-            Node::Operator(name) if !is_plain(name) => return self.named(name, expr.line, given, atoms),
+            Node::Operator(name) if !is_plain(name, self.elm) => return self.named(name, expr.line, given, atoms),
             Node::Chain(items) => return self.applied(items, given, atoms),
             Node::Items(items) if items.len() == 1 => return self.one(&items[0], given, atoms),
             Node::Lambda(params, body) => {
@@ -670,9 +677,14 @@ impl<'s, S: Sink> Writer<'s, S> {
             return atoms.push(atom(name));
         }
         let name = if given.is_empty() { base } else { name };
-        let receiver = match name.rsplit_once('.') {
-            Some((module, _)) if !module.is_empty() => Some(atom(module)),
-            _ => None,
+        let bare_elm_op = self.elm && !name.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        let receiver = if bare_elm_op {
+            None
+        } else {
+            match name.rsplit_once('.') {
+                Some((module, _)) if !module.is_empty() => Some(atom(module)),
+                _ => None,
+            }
         };
         // A call comes before those in what it is handed.
         let index = self.sink.call(name.to_string(), line);
@@ -787,7 +799,8 @@ impl<'s, S: Sink> Writer<'s, S> {
 
     /// `a + b`, `` a `f` b ``: a function of the program is handed both sides.
     fn combined<'e>(&mut self, parts: &[&'e [Expr]], operators: &[&'e Expr], given: Vec<Part<'e>>, atoms: &mut Vec<String>) {
-        let named = |by: &Expr| operator(by).is_some_and(|name| !is_plain(name));
+        let elm = self.elm;
+        let named = |by: &Expr| operator(by).is_some_and(|name| !is_plain(name, elm));
         let sides = parts.iter().map(|items| Part { items, given: Vec::new() });
         if let [by] = operators {
             if named(by) {
