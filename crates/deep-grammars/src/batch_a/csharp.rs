@@ -1808,7 +1808,11 @@ fn ends_guard(c: &Cursor) -> bool {
             b'w' if source[index..].starts_with(b"when") => {
                 let alone = !source.get(index + 4).is_some_and(|&byte| is_word_byte(byte));
                 let line = source[..index].iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
-                if alone && !(index > 0 && is_word_byte(source[index - 1])) && !source[line..index].windows(2).any(|pair| pair == b"//") {
+                if alone
+                    && !(index > 0 && is_word_byte(source[index - 1]))
+                    && !source[line..index].windows(2).any(|pair| pair == b"//")
+                    && !is_catch_when(source, index)
+                {
                     return true;
                 }
             }
@@ -1816,6 +1820,54 @@ fn ends_guard(c: &Cursor) -> bool {
         }
     }
     false
+}
+
+
+/// Whether the `when` at `when_pos` is an exception filter (`catch (...) when (...)`)
+/// rather than a switch-expression arm guard.
+fn is_catch_when(source: &[u8], when_pos: usize) -> bool {
+    let mut i = skip_ws_and_comments_back(source, when_pos);
+    if i > 0 && source[i - 1] == b')' {
+        let mut depth = 1u32;
+        i -= 1;
+        while i > 0 && depth > 0 {
+            i -= 1;
+            match source[i] {
+                b'/' if i > 0 && source[i - 1] == b'*' => {
+                    i = source[..i - 1].windows(2).rposition(|pair| pair == b"/*").unwrap_or(0);
+                }
+                b')' => depth += 1,
+                b'(' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return false;
+        }
+        i = skip_ws_and_comments_back(source, i);
+    }
+    i >= 5
+        && &source[i - 5..i] == b"catch"
+        && !(i > 5 && is_word_byte(source[i - 6]))
+}
+
+/// Skip ASCII whitespace and `/* ... */` / `// ...` comments backward from `pos`.
+fn skip_ws_and_comments_back(source: &[u8], mut pos: usize) -> usize {
+    loop {
+        while pos > 0 && source[pos - 1].is_ascii_whitespace() {
+            pos -= 1;
+        }
+        if pos >= 2 && source[pos - 2] == b'*' && source[pos - 1] == b'/' {
+            pos = source[..pos - 2].windows(2).rposition(|pair| pair == b"/*").unwrap_or(0);
+            continue;
+        }
+        let line_start = source[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |nl| nl + 1);
+        if let Some(rel) = source[line_start..pos].windows(2).position(|pair| pair == b"//") {
+            pos = line_start + rel;
+            continue;
+        }
+        return pos;
+    }
 }
 
 /// The first byte after `ahead` that is not white space or a comment, or 0.
@@ -2483,5 +2535,23 @@ mod tests {
         ] {
             assert!(fixtures::clean(&CSHARP, source), "{source}");
         }
+    }
+
+    #[test]
+    fn catch_when_followed_by_expression_bodied_local_function_parses() {
+        let source = r#"class C {
+    void Run() {
+        try {
+            Work();
+        } catch (System.Exception ex) when (IsTransient(ex)) {
+            int Helper(int x) => x + 1;
+            Use(Helper(1));
+        }
+    }
+    void Work() {}
+    bool IsTransient(System.Exception e) => true;
+    void Use(int v) {}
+}"#;
+        assert!(fixtures::clean(&CSHARP, source), "{source}");
     }
 }

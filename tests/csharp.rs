@@ -290,3 +290,126 @@ fn long_line_with_block_lambda_stays_deep() {
     let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
     assert!(stderr.contains("1 deep, 0 lexer"), "expected deep parser, got:\n{stderr}");
 }
+
+#[test]
+fn preprocessor_split_constructs_merge_both_arms_without_errors() {
+    let body = r##"#if NET
+public class SplitBox : BaseA
+#else
+internal class SplitBox : BaseB
+#endif
+{
+    public string Render(int value, int[] items)
+    {
+        string text =
+#if NET
+            string.Create(CultureA(),
+#else
+            FormattableString.Invariant(
+#endif
+                $"v={value}");
+
+#if NET
+        foreach (int item in items)
+#else
+        for (int i = 0; i < items.Length; i++)
+#endif
+        {
+            Accumulate(value);
+        }
+
+        return FinalizeText(text,
+#if NET
+            OptionA());
+#else
+            OptionB());
+#endif
+    }
+
+    public int AfterSplit(int x)
+    {
+        return Transform(x);
+    }
+}
+"##;
+    let facts = [
+        r#""name":"SplitBox""#,
+        r#""name":"Render""#,
+        r#""name":"AfterSplit""#,
+        r#"["string.Create","#,
+        r#"["CultureA","#,
+        r#"["FormattableString.Invariant","#,
+        r#"["Accumulate","#,
+        r#"["FinalizeText","#,
+        r#"["OptionA","#,
+        r#"["OptionB","#,
+        r#"["Transform","#,
+    ];
+    check("pp_split_merge", body, &facts, &[]);
+
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    {
+        let dir = std::env::temp_dir().join(format!("rg-csharp-{}-pp-split-audit", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        std::fs::write(dir.join("a.cs"), body).expect("the sample is written");
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+            .env("RG_AUDIT", "1")
+            .env("RG_LOSSES", "1")
+            .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+            .output()
+            .expect("the binary runs");
+        std::fs::remove_dir_all(&dir).expect("the directory is removed");
+        assert!(out.status.success(), "auto build ends with {}", out.status);
+        let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
+        assert!(stderr.contains("1 deep, 0 lexer"), "expected deep parser, got:\n{stderr}");
+        assert!(!stderr.contains("loss\t"), "unexpected loss row:\n{stderr}");
+    }
+}
+
+#[test]
+fn preprocessor_split_namespace_and_modifier_keeps_both_arm_events() {
+    let body = r##"#if PUBLIC_API
+namespace Demo.Public
+{
+    public
+#else
+using Demo.Public;
+namespace Demo.Internal
+{
+    internal
+#endif
+    enum Kind
+    {
+        None = BaseKind.None,
+        Fast = BaseKind.Fast,
+    }
+}
+"##;
+    let facts = [
+        r#"["n","internal"]"#,
+        r#"["n","enum"]"#,
+        r#"["n","Kind"]"#,
+        r#"["a",13,["None"],["n","BaseKind.None"],0]"#,
+    ];
+    check("pp_split_ns_mod", body, &facts, &[]);
+
+    #[cfg(all(feature = "deep", feature = "parser"))]
+    {
+        let dir = std::env::temp_dir().join(format!("rg-csharp-{}-pp-ns-mod-audit", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        std::fs::write(dir.join("a.cs"), body).expect("the sample is written");
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-graph"))
+            .env("RG_AUDIT", "1")
+            .env("RG_LOSSES", "1")
+            .args(["build", dir.to_str().expect("a UTF-8 path"), "--no-cache", "--stdout"])
+            .output()
+            .expect("the binary runs");
+        std::fs::remove_dir_all(&dir).expect("the directory is removed");
+        assert!(out.status.success(), "auto build ends with {}", out.status);
+        let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
+        assert!(stderr.contains("1 deep, 0 lexer"), "expected deep parser, got:\n{stderr}");
+        assert!(!stderr.contains("loss\t"), "unexpected loss row:\n{stderr}");
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8 stdout");
+        assert_eq!(stdout.matches(r#""id":"a.cs:Kind""#).count(), 1, "expected deduplicated Kind symbol:\n{stdout}");
+    }
+}
